@@ -8,7 +8,7 @@ description = "Local / YouTube / Stream providers (Phase 2)"
 
 [dependencies]
 hex.workspace = true
-libc = "0.2"
+libc = "0.2.191"
 mp-audio = { path = "../mp-audio" }
 mp-db = { path = "../mp-db" }
 rand.workspace = true
