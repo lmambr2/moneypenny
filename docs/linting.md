@@ -1,94 +1,54 @@
-# Linting & formatting (Biome)
+# Linting & formatting
 
-Moneypenny uses **[Biome](https://biomejs.dev/)** for lint + format on TypeScript/JavaScript
-(and Vue SFCs where Biome supports them). **Typechecking stays with `tsc` / `vue-tsc`.**
-**Behavior stays with Vitest.**
+Moneypenny enforces linting and formatting across both active codebases:
 
 | Layer | Tool | Command |
 |-------|------|---------|
-| Format + lint | Biome 2.x | `cd bot && npm run lint` |
-| Auto-fix | Biome | `cd bot && npm run lint:fix` |
-| Types (bot) | `tsc` | `cd bot && npx tsc --noEmit` |
-| Types (web) | `vue-tsc` | `cd bot/web && npm run build` (includes check) |
-| Tests | Vitest | `cd bot && npm run test:all` |
-| All local gates | — | `cd bot && npm run check` |
+| Rust lint (strict) | Clippy | `cargo clippy --manifest-path crates/Cargo.toml --workspace --all-targets -- -D warnings` |
+| Rust tests | Cargo | `cargo test --locked --manifest-path crates/Cargo.toml --workspace` |
+| Web format + lint | Biome 2.x | `cd bot/web && npm run lint` |
+| Web auto-fix | Biome | `cd bot/web && npm run lint:fix` |
+| Web types + bundle | `vue-tsc` + Vite | `cd bot/web && npm run build` |
+| Web tests | Vitest | `cd bot/web && npm test` |
+| Python sidecars | `py_compile` | `python3 -m py_compile services/*/*.py` |
 
-Config: [`bot/biome.json`](../bot/biome.json) (covers `bot/src` + `bot/web/src`).
+Web Biome config: [`bot/web/biome.json`](../bot/web/biome.json) (covers `bot/web/src/**`, `vite.config.ts`, `vitest.config.ts`, `package.json`).
 
 ---
 
 ## Commands
 
 ```bash
-cd bot
+# Rust workspace
+cargo clippy --manifest-path crates/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path crates/Cargo.toml --workspace
 
-npm run lint          # check only (CI / preflight)
+# Vue 3 SPA
+cd bot/web
+npm run lint          # check only (CI)
 npm run lint:fix      # apply safe fixes + format + organize imports
 npm run format        # format only
-npm run format:check  # format dry-run
-npm run check         # lint + tsc + test:all
-```
-
-Web package proxies to the same config:
-
-```bash
-cd bot/web
-npm run lint
-npm run lint:fix
+npm test              # vitest unit + happy-dom tests
+npm run build         # vue-tsc --noEmit && vite build
+npm audit --audit-level=moderate
 ```
 
 ---
 
 ## Where it runs
 
-| Gate | Biome? |
+| Gate | Checks |
 |------|--------|
-| `scripts/deploy-preflight.sh` | Yes — after `tsc`, before critical vitest |
-| `scripts/ci-validate.sh` (default full run) | Yes — exit code **5** on failure |
-| Pi deploy (rsync) | Via preflight only (not inside the container) |
-| Editor | VS Code/Cursor: Biome extension + [`.vscode/settings.json`](../.vscode/settings.json) |
+| `.github/workflows/ci.yml` | Rust `clippy -- -D warnings` + `cargo test --workspace`, Vue `lint` / `test` / `build` / `audit`, Python syntax, shell syntax, English-only guard |
+| `scripts/ci-validate.sh` | Same local verification sweep + compose config validation |
+| Editor | rust-analyzer + Biome VS Code extension |
 
 ---
 
-## Scope & limits
+## Web Biome scope & limits
 
-**In scope:** `bot/src/**`, `bot/web/src/**` (`.ts`, `.js`, `.vue`, package JSON).
-
-**Out of scope (ignored):** `dist/`, `node_modules/`, `data/`, SCSS/CSS assets, models,
-Python sidecars (`services/*` — use `ruff` if you care later).
-
-**Vue templates:** Biome is not a full `eslint-plugin-vue` replacement. Template/type
-correctness still comes from **`vue-tsc`** on web build. Script blocks are linted/formatted.
-
-**Style notes:**
-- Bot (`src/`): double quotes, 2-space indent, trailing commas
-- Web (`web/`): single quotes (override), same indent/width
-- `noExplicitAny` is **off** (gradual); `noUnusedImports` is **error**
-
----
-
-## First-time / new clone
-
-```bash
-cd bot && npm ci
-# Optional editor: install “Biome” extension (recommended via .vscode/extensions.json)
-npm run lint
-```
-
-If lint fails after a pull, prefer:
-
-```bash
-npm run lint:fix
-# then review the diff; re-run tests
-npm test
-```
-
----
-
-## Adding rules
-
-1. Edit `bot/biome.json` `linter.rules` (prefer `warn` first on large blasts).
-2. Run `npm run lint` and fix or adjust.
-3. Document intentional `// biome-ignore lint/...: reason` sparingly.
-
-Do **not** run Prettier alongside Biome on the same files.
+- **In scope:** `bot/web/src/**`, `vite.config.ts`, `vitest.config.ts`, `package.json`.
+- **Out of scope (ignored):** `dist/`, `node_modules/`, SCSS/CSS assets.
+- **Vue templates:** Biome formats/lints `<script>` blocks; full template and type checking comes from `vue-tsc --noEmit` in `npm run build`.
+- **Style:** single quotes, 2-space indent, trailing commas, `noUnusedImports` error.
+- Do **not** run Prettier alongside Biome on the same files.

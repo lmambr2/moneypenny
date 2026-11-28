@@ -32,18 +32,37 @@ try:
         "LOW": "low", "HIGH": "high", "LOSSLESS": "high_lossless", "HI_RES": "hi_res_lossless",
     }.get(QUALITY, "high_lossless"))
 except Exception:
+    # Fall back to tidalapi's default audio quality when the enum attribute differs.
     pass
+
+
+import time
 
 
 def _save() -> None:
     try:
-        with open(SESSION_FILE, "w") as f:
-            json.dump({
-                "token_type": session.token_type,
-                "access_token": session.access_token,
-                "refresh_token": session.refresh_token,
-                "expiry_time": session.expiry_time.isoformat() if session.expiry_time else None,
-            }, f)
+        parent = os.path.dirname(SESSION_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{SESSION_FILE}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({
+                    "token_type": session.token_type,
+                    "access_token": session.access_token,
+                    "refresh_token": session.refresh_token,
+                    "expiry_time": session.expiry_time.isoformat() if session.expiry_time else None,
+                }, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, SESSION_FILE)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                # Best-effort temp file cleanup before re-raising the save failure.
+                pass
+            raise
     except Exception as e:
         print(f"[tidal-bridge] could not save session: {e}", flush=True)
 
@@ -61,21 +80,29 @@ def login_thread() -> None:
                 return
         except Exception as e:
             print(f"[tidal-bridge] cached session invalid ({e}); re-authenticating", flush=True)
-    # 2) device-flow login (prints link.tidal.com URL, blocks THIS thread only)
-    print("[tidal-bridge] No valid session — starting Tidal device login below:", flush=True)
-    try:
-        session.login_oauth_simple()  # prints "visit link.tidal.com/XXXX ..."
-        _save()
-        print("[tidal-bridge] Tidal login complete; session cached.", flush=True)
-    except Exception as e:
-        print(f"[tidal-bridge] login failed: {e}", flush=True)
+    # 2) device-flow login (prints link.tidal.com URL, blocks THIS thread only; retries on timeout)
+    while not _logged_in():
+        print("[tidal-bridge] No valid session — starting Tidal device login below:", flush=True)
+        try:
+            session.login_oauth_simple()  # prints "visit link.tidal.com/XXXX ..."
+            _save()
+            print("[tidal-bridge] Tidal login complete; session cached.", flush=True)
+            return
+        except Exception as e:
+            print(f"[tidal-bridge] login failed ({e}); retrying in 30s", flush=True)
+            time.sleep(30)
 
 
 def track_id(ref: str) -> str | None:
-    m = re.search(r"track[:/](\d+)", ref) or re.search(r"/(\d+)(?:\?|$)", ref)
+    ref = (ref or "").strip()
+    m = re.search(r"track[:/](\d+)", ref)
     if m:
         return m.group(1)
-    return ref if ref.strip().isdigit() else None
+    if re.search(r"/(?:album|artist|playlist|playlists|video|mix)/", ref, re.IGNORECASE):
+        return None
+    if ref.isdigit():
+        return ref
+    return None
 
 
 def playlist_id(ref: str) -> str | None:

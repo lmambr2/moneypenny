@@ -3,7 +3,6 @@
 #
 #   ./scripts/voice-smoke.sh                    # probe localhost defaults
 #   ./scripts/voice-smoke.sh --up-mock          # stt-mock (CI)
-#   ./scripts/voice-smoke.sh --up edge          # voice-edge then probe
 #   ./scripts/voice-smoke.sh --up server        # voice-server then probe
 #   ./scripts/voice-smoke.sh --no-tts           # STT only
 #
@@ -18,9 +17,9 @@ NO_TTS=0
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/voice-smoke.sh [--up edge|server|mock] [--up-mock] [--no-tts] [--stt URL] [--tts URL]
+Usage: ./scripts/voice-smoke.sh [--up server|mock] [--up-mock] [--no-tts] [--stt URL] [--tts URL]
 
-Product voice is Whisper + Piper. Legacy sherpa/Kokoro were removed (V2).
+Product voice is Whisper (whisper.cpp) + Piper.
 EOF
 }
 
@@ -28,18 +27,13 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --up)
-      UP="${2:?edge|server|mock}"
+      UP="${2:?server|mock}"
       shift 2
       ;;
     --up-mock) UP=mock; shift ;;
     --no-tts) NO_TTS=1; shift ;;
     --stt) STT_URL="$2"; shift 2 ;;
     --tts) TTS_URL="$2"; shift 2 ;;
-    # Old flag: ignored (legacy sherpa path removed)
-    --up-sherpa|--sherpa)
-      echo "error: sherpa/Kokoro removed (V2). Use --up-mock, --up edge, or --up server." >&2
-      exit 1
-      ;;
     *) echo "unknown: $1" >&2; usage; exit 1 ;;
   esac
 done
@@ -47,18 +41,9 @@ done
 if [ -n "$UP" ]; then
   case "$UP" in
     mock|voice-dev)
-      STT_URL="${STT_URL:-http://127.0.0.1:9001}"
       echo "Starting voice-dev (stt-mock)…"
       docker compose -f docker-compose.yml --profile voice-dev up -d --build stt-mock
-      # mock publishes 9001
       STT_URL="http://127.0.0.1:9001"
-      ;;
-    edge)
-      echo "Starting voice-edge (stt-whisper + piper-tts)…"
-      docker compose -f docker-compose.yml -f docker-compose.sbc.yml \
-        --profile voice-edge up -d --build stt-whisper piper-tts
-      STT_URL="http://127.0.0.1:9000"
-      TTS_URL="http://127.0.0.1:8880"
       ;;
     server)
       echo "Starting voice-server (stt-whisper + piper-tts)…"
@@ -70,7 +55,7 @@ if [ -n "$UP" ]; then
       TTS_URL="http://127.0.0.1:8880"
       ;;
     *)
-      echo "Use --up edge|server|mock" >&2
+      echo "Use --up server|mock" >&2
       exit 1
       ;;
   esac
@@ -101,7 +86,7 @@ if [ "$NO_TTS" -eq 0 ]; then
     code=$(curl -sS -o /tmp/mp-tts-smoke.wav -w "%{http_code}" \
       -X POST "${TTS_URL}/v1/audio/speech" \
       -H "Content-Type: application/json" \
-      -d '{"model":"piper","input":"ok","voice":"en_GB-southern_english_female-low","response_format":"wav"}' \
+      -d '{"model":"piper","input":"ok","voice":"en_GB-cori-medium","response_format":"wav"}' \
       || true)
     if [ "$code" != "200" ] || [ ! -s /tmp/mp-tts-smoke.wav ]; then
       echo "FAIL: TTS speech (HTTP $code)" >&2

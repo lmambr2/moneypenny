@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Light RAG / org-memory eval (R3) — calls admin API or runs unit fixtures.
+ * Light RAG / org-memory eval (R3) — calls admin API or runs Rust unit fixtures.
  *
- *   node scripts/rag-eval.mjs --fixtures   # offline unit path via vitest
- *   node scripts/rag-eval.mjs --url http://127.0.0.1:3000 --cookie 'mp_session=…'
+ *   node scripts/rag-eval.mjs --fixtures   # offline unit path via cargo test
+ *   node scripts/rag-eval.mjs --url http://127.0.0.1:3000 --cookie 'moneypenny_session=…'
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -13,11 +13,11 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 
 if (args.includes("--fixtures") || args.length === 0) {
-  console.log("Running eval-loop unit fixtures…");
+  console.log("Running mp-rag eval unit fixtures…");
   const r = spawnSync(
-    "npx",
-    ["vitest", "run", "src/rag/eval-loop.test.ts"],
-    { cwd: join(root, "bot"), stdio: "inherit", shell: true },
+    "cargo",
+    ["test", "--manifest-path", join(root, "crates/Cargo.toml"), "-p", "mp-rag", "eval::tests"],
+    { cwd: root, stdio: "inherit" },
   );
   process.exit(r.status ?? 1);
 }
@@ -31,6 +31,7 @@ const res = await fetch(`${base.replace(/\/$/, "")}/api/bot/rag/eval`, {
   method: "POST",
   headers: {
     "Content-Type": "application/json",
+    Origin: base.replace(/\/$/, ""),
     ...(cookie ? { Cookie: cookie } : {}),
   },
   body: "{}",

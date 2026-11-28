@@ -162,6 +162,9 @@ def fit_vector(v: list[float], dim: int) -> np.ndarray:
 
 def index_path(name: str) -> Path:
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+    if safe != name or not safe:
+        suffix = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+        safe = f"{safe}_{suffix}" if safe else suffix
     return DATA_DIR / f"{safe}.tvim"
 
 
@@ -240,13 +243,18 @@ def upsert_points(name: str, points: list[dict[str, Any]]) -> None:
     idx = load_or_create_index(name, dim)
     conn = db()
 
-    vectors: list[np.ndarray] = []
-    ids: list[int] = []
+    # Keep last entry per uint64 ID so duplicate IDs in one batch never collide in add_with_ids.
+    deduped: dict[int, tuple[str, np.ndarray, Any]] = {}
     for p in points:
         id_str = str(p["id"])
         uid = str_to_u64(id_str) & 0xFFFFFFFFFFFFFFFF
         vec = fit_vector(p["vector"], dim)
         payload = p.get("payload") or {}
+        deduped[uid] = (id_str, vec, payload)
+
+    vectors: list[np.ndarray] = []
+    ids: list[int] = []
+    for uid, (id_str, vec, payload) in deduped.items():
         # Remove existing id if re-upsert
         try:
             if uid in idx:
@@ -467,12 +475,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    MAX_BODY_BYTES = 50 * 1024 * 1024
+
     def _read_json(self) -> Any:
-        n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len == "":
+            return {}
+        try:
+            n = int(raw_len)
+        except ValueError as e:
+            raise ValueError("invalid Content-Length") from e
+        if n < 0:
+            raise ValueError("negative Content-Length")
+        if n > self.MAX_BODY_BYTES:
+            raise OverflowError("request body too large")
+        if n == 0:
             return {}
         raw = self.rfile.read(n)
-        return json.loads(raw.decode() or "{}")
+        parsed = json.loads(raw.decode() or "{}")
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
 
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[turbovec] {self.address_string()} {fmt % args}", flush=True)
@@ -499,6 +522,9 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in u.path.split("/") if p]
         try:
             body = self._read_json()
+        except OverflowError as e:
+            self._json(413, {"error": str(e)})
+            return
         except Exception as e:
             self._json(400, {"error": str(e)})
             return
@@ -511,11 +537,19 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(body.get("vectors"), dict)
                 else body.get("size")
             )
-            if not size:
+            if size is None or isinstance(size, bool):
                 self._json(400, {"error": "vectors.size required"})
                 return
+            try:
+                dim = int(size)
+            except (TypeError, ValueError):
+                self._json(400, {"error": "vectors.size must be a positive integer"})
+                return
+            if dim <= 0 or dim > 65536:
+                self._json(400, {"error": "vectors.size out of range"})
+                return
             with _lock:
-                out = ensure_collection(name, int(size))
+                out = ensure_collection(name, dim)
             self._json(200, out)
             return
 
@@ -523,6 +557,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "collections" and parts[2] == "points":
             name = parts[1]
             points = body.get("points") or []
+            if not isinstance(points, list):
+                self._json(400, {"error": "points must be a list"})
+                return
             try:
                 with _lock:
                     upsert_points(name, points)
@@ -539,6 +576,9 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in u.path.split("/") if p]
         try:
             body = self._read_json()
+        except OverflowError as e:
+            self._json(413, {"error": str(e)})
+            return
         except Exception as e:
             self._json(400, {"error": str(e)})
             return
@@ -552,7 +592,20 @@ class Handler(BaseHTTPRequestHandler):
         ):
             name = parts[1]
             vector = body.get("vector") or []
-            limit = int(body.get("limit") or 10)
+            raw_limit = body.get("limit", 10)
+            if raw_limit is None:
+                raw_limit = 10
+            if isinstance(raw_limit, bool):
+                self._json(400, {"error": "limit must be a positive integer"})
+                return
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                self._json(400, {"error": "limit must be a positive integer"})
+                return
+            if limit <= 0 or limit > 10000:
+                self._json(400, {"error": "limit out of range"})
+                return
             filt = body.get("filter")
             try:
                 with _lock:

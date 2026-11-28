@@ -4,19 +4,30 @@
 //! Direct HTTP/Icecast streams. YouTube/X/Bandcamp go through yt-dlp.
 
 use crate::track::{Platform, Track};
-use crate::url_guard::{assert_public_playback_url, is_public_playback_url};
+use crate::url_guard::{
+    assert_public_playback_url, is_configured_librespot_url, is_public_playback_url,
+};
 
 fn host_of(input: &str) -> Option<String> {
     let t = input.trim();
-    let rest = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))?;
+    let lower = t.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &t[8..]
+    } else if lower.starts_with("http://") {
+        &t[7..]
+    } else {
+        return None;
+    };
     let hostport = rest.split('/').next()?.split('?').next()?.trim();
     let host = if hostport.starts_with('[') {
         let end = hostport.find(']')?;
         hostport[1..end].to_ascii_lowercase()
     } else {
-        let h = hostport.split(':').next()?.to_ascii_lowercase();
+        let h = hostport
+            .split(':')
+            .next()?
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         h.strip_prefix("www.").unwrap_or(&h).to_string()
     };
     Some(host)
@@ -76,9 +87,7 @@ pub fn name_from_url(url: &str) -> String {
     };
     let path = path.split('?').next().unwrap_or(path);
     let last = path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .next_back()
+        .split('/').rfind(|s| !s.is_empty())
         .unwrap_or("");
     if last.is_empty() {
         host_of(url).unwrap_or_else(|| "Stream".into())
@@ -163,10 +172,20 @@ impl StreamBridge {
         None
     }
 
+    fn allowed_bridge_stream_url(input: &str, url: &str) -> bool {
+        if url.is_empty() {
+            return false;
+        }
+        if assert_public_playback_url(url) {
+            return true;
+        }
+        is_spotify_ref(input) && is_configured_librespot_url(url)
+    }
+
     pub fn resolve_track(&self, input: &str) -> Option<crate::track::Track> {
         let meta = self.resolve(input)?;
         let url = meta.get("streamUrl")?.as_str()?.to_string();
-        if url.is_empty() || !assert_public_playback_url(&url) {
+        if !Self::allowed_bridge_stream_url(input, &url) {
             return None;
         }
         let svc = if is_tidal_url(input) {
@@ -206,7 +225,7 @@ impl StreamBridge {
     pub fn resolve_url(&self, input: &str) -> Option<String> {
         let meta = self.resolve(input)?;
         let url = meta.get("streamUrl")?.as_str()?.to_string();
-        if url.is_empty() || !assert_public_playback_url(&url) {
+        if !Self::allowed_bridge_stream_url(input, &url) {
             None
         } else {
             Some(url)
@@ -217,11 +236,11 @@ impl StreamBridge {
         let base = self.base_for(input)?;
         let uri = urlencoding_query(input.trim());
         let url = format!("{base}/resolve?uri={uri}");
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .ok()?;
-        let run = || {
+        let run = move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(8))
+                .build()
+                .ok()?;
             let res = client.get(&url).send().ok()?;
             if !res.status().is_success() {
                 return None;
@@ -229,7 +248,10 @@ impl StreamBridge {
             res.json::<serde_json::Value>().ok()
         };
         match tokio::runtime::Handle::try_current() {
-            Ok(_) => tokio::task::block_in_place(run),
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run)
+            }
+            Ok(_) => std::thread::spawn(run).join().ok().flatten(),
             Err(_) => run(),
         }
     }

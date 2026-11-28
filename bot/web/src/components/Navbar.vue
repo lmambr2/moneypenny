@@ -7,10 +7,17 @@
       <RouterLink to="/search" class="nav-link" active-class="active">Search</RouterLink>
       <RouterLink to="/library" class="nav-link" active-class="active">Library</RouterLink>
       <RouterLink to="/history" class="nav-link" active-class="active">History</RouterLink>
-      <RouterLink to="/harness" class="nav-link" active-class="active">Harness</RouterLink>
+      <RouterLink v-if="session.isAdmin.value" to="/harness" class="nav-link" active-class="active">Harness</RouterLink>
       <RouterLink to="/live" class="nav-link" active-class="active">Live</RouterLink>
-      <RouterLink to="/recordings" class="nav-link" active-class="active">Recordings</RouterLink>
+      <RouterLink v-if="session.isAdmin.value" to="/recordings" class="nav-link" active-class="active">Recordings</RouterLink>
       <RouterLink to="/economy" class="nav-link" active-class="active">Economy</RouterLink>
+      <RouterLink
+        v-if="session.isAdmin.value"
+        to="/handset"
+        class="nav-link"
+        active-class="active"
+        >Handset</RouterLink
+      >
     </div>
 
     <div class="nav-right">
@@ -61,7 +68,7 @@
                 v-if="bot.playing || bot.paused"
                 class="bot-ctrl-btn"
                 :disabled="!bot.connected || store.isRateLimited"
-                @click.stop="store.pause()"
+                @click.stop="store.stop(bot.id)"
               >
                 <Icon icon="mdi:stop" /> Stop
               </button>
@@ -69,14 +76,14 @@
                 v-else
                 class="bot-ctrl-btn"
                 :disabled="!bot.connected"
-                @click.stop="store.resume()"
+                @click.stop="store.resume(bot.id)"
               >
                 <Icon icon="mdi:play" /> Play
               </button>
               <button
                 class="bot-ctrl-btn"
                 :disabled="!bot.connected || (!bot.playing && !bot.paused) || store.isRateLimited"
-                @click.stop="store.next()"
+                @click.stop="store.next(bot.id)"
                 title="Next"
               >
                 <Icon icon="mdi:skip-next" />

@@ -13,7 +13,7 @@
 //! Env: TS6_HOST, TS6_PORT (9987), TS6_NICK / BOT_NICKNAME, TS6_SERVER_PASSWORD,
 //!      DEFAULT_CHANNEL, TS6_QUERY_HOST, TS6_QUERY_PORT (10080), TS6_API_KEY.
 
-use mp_ts::{MockSession, OpusPacket, Target, TsEvent, TsSession, CODEC_OPUS_MUSIC};
+use mp_ts::{CODEC_OPUS_MUSIC, MockSession, OpusPacket, Target, TsEvent, TsSession};
 
 #[tokio::main]
 async fn main() {
@@ -58,8 +58,8 @@ async fn mock_only() {
 
 #[cfg(feature = "tsclient-rs")]
 mod live {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
     use mp_audio::NativeOpus;
@@ -80,21 +80,23 @@ mod live {
 
         println!("generating identity (level 8)…");
         let identity = tsclient_rs::generateIdentity(8);
-        let mut opts = ClientOptions::default();
-        opts.server_password = std::env::var("TS6_SERVER_PASSWORD")
-            .ok()
-            .filter(|s| !s.is_empty());
-        opts.default_channel = std::env::var("DEFAULT_CHANNEL")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let opts = ClientOptions {
+            server_password: std::env::var("TS6_SERVER_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            default_channel: std::env::var("DEFAULT_CHANNEL")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            ..Default::default()
+        };
 
         let mut client = Client::new(identity, addr, nick, opts);
 
         let connected = Arc::new(AtomicBool::new(false));
         let voice_n = Arc::new(AtomicU32::new(0));
         let chat_n = Arc::new(AtomicU32::new(0));
-        let last_voice: Arc<std::sync::Mutex<Option<(i32, i32, Vec<u8>)>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        type VoiceSlot = Arc<std::sync::Mutex<Option<(i32, i32, Vec<u8>)>>>;
+        let last_voice: VoiceSlot = Arc::new(std::sync::Mutex::new(None));
         {
             let c = connected.clone();
             client.on_connected(Arc::new(move || {
@@ -125,7 +127,7 @@ mod live {
             client.on_voice_data(Arc::new(move |ev| {
                 if let EventMap::VoiceData(v) = ev {
                     let i = n.fetch_add(1, Ordering::SeqCst) + 1;
-                    if i <= 8 || i % 50 == 0 {
+                    if i <= 8 || i.is_multiple_of(50) {
                         println!(
                             "[4] voiceData #{i} clid={} codec={} bytes={}",
                             v.client_id,
@@ -190,17 +192,19 @@ mod live {
         }
         let inbound = voice_n.load(Ordering::SeqCst);
         println!("[4] inbound voice frames={inbound}");
-        if let Some((clid, codec, data)) = last_voice.lock().ok().and_then(|g| g.clone()) {
-            if let Some(ref mut dec) = decoder {
+        if let Some((clid, codec, data)) = last_voice.lock().ok().and_then(|g| g.clone())
+            && let Some(ref mut dec) = decoder {
                 match dec.decode_voice(&data) {
                     Ok(r) => println!(
                         "[4] decode last packet clid={clid} codec={codec} ok={} reason={} pcm={} frames={}",
-                        r.ok, r.reason, r.pcm.len(), r.frames
+                        r.ok,
+                        r.reason,
+                        r.pcm.len(),
+                        r.frames
                     ),
                     Err(e) => println!("[4] decode last packet FAILED: {e}"),
                 }
             }
-        }
 
         // Short Opus music send (2s) after listen so it does not eat the talk window.
         println!("[3] encoding 2s Opus music (CODEC_OPUS_MUSIC={CODEC_OPUS_MUSIC})…");
@@ -221,8 +225,14 @@ mod live {
         query_spike().await;
 
         println!("--- scorecard ---");
-        println!("  1 connect/nick/channel : {}", connected.load(Ordering::SeqCst) || client.client_id() != 0);
-        println!("  2 chat send            : attempted (recv count={})", chat_n.load(Ordering::SeqCst));
+        println!(
+            "  1 connect/nick/channel : {}",
+            connected.load(Ordering::SeqCst) || client.client_id() != 0
+        );
+        println!(
+            "  2 chat send            : attempted (recv count={})",
+            chat_n.load(Ordering::SeqCst)
+        );
         println!("  3 10s Opus music send  : {sent} frames");
         println!("  4 inbound voiceData    : {inbound}");
         println!("  5 HTTP Query           : see above");

@@ -4,7 +4,7 @@
 
 [mcp_servers.moneypenny]
 # LAN / Tailscale hostname of the bot host. Port is the web UI port (default 3000).
-url = "http://opi5:3000/mcp"
+url = "http://<bot-host>:3000/mcp"
 headers = { Authorization = "Bearer ${MONEYPENNY_MCP_TOKEN}" }
 enabled = true
 tool_timeout_sec = 120

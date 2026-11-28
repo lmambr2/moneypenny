@@ -17,6 +17,7 @@ pub struct YtLibrary {
     music_dir: PathBuf,
     youtube: YoutubeClient,
     in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
+    on_saved: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl YtLibrary {
@@ -26,16 +27,21 @@ impl YtLibrary {
             music_dir: music_dir.as_ref().to_path_buf(),
             youtube,
             in_flight: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            on_saved: None,
         }
+    }
+
+    pub fn with_on_saved(mut self, f: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_saved = Some(f);
+        self
     }
 
     pub fn lookup(&self, video_id: &str) -> Option<String> {
         let video_id = extract_video_id(video_id)?;
-        if let Ok(Some(p)) = self.db.yt_saved().lookup(&video_id) {
-            if Path::new(&p).is_file() {
+        if let Ok(Some(p)) = self.db.yt_saved().lookup(&video_id)
+            && Path::new(&p).is_file() {
                 return Some(p);
             }
-        }
         find_saved_on_disk(&self.music_dir, &video_id)
     }
 
@@ -63,6 +69,7 @@ impl YtLibrary {
         let music_dir = self.music_dir.clone();
         let youtube = self.youtube.clone();
         let inflight = Arc::clone(&self.in_flight);
+        let on_saved = self.on_saved.clone();
         let vid = video_id.clone();
         std::thread::spawn(move || {
             let out_dir = music_dir.join(SAVE_SUBDIR);
@@ -76,6 +83,9 @@ impl YtLibrary {
                         tracing::warn!(error = %e, video_id = %vid, "YT save: db insert failed");
                     } else {
                         tracing::info!(video_id = %vid, path = %path, "YT save: saved to library");
+                    }
+                    if let Some(cb) = on_saved {
+                        cb();
                     }
                 }
                 None => tracing::warn!(video_id = %vid, "YT save failed (kept streaming)"),

@@ -19,18 +19,16 @@ pub fn parse_economy_args(args: &str) -> EconomyFlags {
         if let Some((k, v)) = p.split_once(':') {
             match k.to_ascii_lowercase().as_str() {
                 "scu" => {
-                    if let Ok(n) = v.parse::<f64>() {
-                        if n > 0.0 {
+                    if let Ok(n) = v.parse::<f64>()
+                        && n > 0.0 {
                             scu = Some(n);
                         }
-                    }
                 }
                 "qty" => {
-                    if let Ok(n) = v.parse::<f64>() {
-                        if n > 0.0 {
+                    if let Ok(n) = v.parse::<f64>()
+                        && n > 0.0 {
                             qty = Some(n);
                         }
-                    }
                 }
                 "method" | "m" => method = Some(v.to_string()),
                 _ => subject.push(p),
@@ -195,37 +193,32 @@ pub fn parse_workorder_args(args: &str) -> WorkOrderArgs {
     }
     let mut parts = raw.split_whitespace();
     let first = parts.next().unwrap_or("");
-    if first.eq_ignore_ascii_case("done")
+    if (first.eq_ignore_ascii_case("done")
         || first.eq_ignore_ascii_case("rm")
         || first.eq_ignore_ascii_case("del")
         || first.eq_ignore_ascii_case("delete")
-        || first.eq_ignore_ascii_case("remove")
-    {
-        if let Some(id) = parts.next().and_then(|s| s.parse::<i64>().ok()) {
-            if id > 0 {
+        || first.eq_ignore_ascii_case("remove"))
+        && let Some(id) = parts.next().and_then(|s| s.parse::<i64>().ok())
+            && id > 0 {
                 return WorkOrderArgs {
                     sub: WorkOrderSub::Done { id },
                 };
             }
-        }
-    }
     let mut qty = 1i64;
     let mut item = raw.to_string();
     if let Some(idx) = lower.rfind(" qty:") {
-        if let Ok(n) = raw[idx + 5..].trim().parse::<i64>() {
-            if n > 0 {
+        if let Ok(n) = raw[idx + 5..].trim().parse::<i64>()
+            && n > 0 {
                 qty = n.clamp(1, 999);
                 item = raw[..idx].trim().to_string();
             }
-        }
     } else if let Some(idx) = raw.rfind(['x', '×']) {
         let after = raw[idx + after_x_len(&raw[idx..])..].trim();
-        if let Ok(n) = after.parse::<i64>() {
-            if n > 0 && idx > 0 && raw[..idx].ends_with(char::is_whitespace) {
+        if let Ok(n) = after.parse::<i64>()
+            && n > 0 && idx > 0 && raw[..idx].ends_with(char::is_whitespace) {
                 qty = n.clamp(1, 999);
                 item = raw[..idx].trim().to_string();
             }
-        }
     }
     if item.is_empty() {
         return WorkOrderArgs {

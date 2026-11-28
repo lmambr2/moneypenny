@@ -1,6 +1,6 @@
-# Voice backends — dual-track Whisper + Piper
+# Voice backends — Whisper (`whisper.cpp`) + Piper
 
-Moneypenny does **not** embed STT/TTS. The bot only calls HTTP sidecars.
+Moneypenny does **not** embed STT/TTS. The Rust bot (`crates/mp-voice`) calls HTTP sidecars.
 
 | Role | Client | Contract |
 |------|--------|----------|
@@ -10,60 +10,24 @@ Moneypenny does **not** embed STT/TTS. The bot only calls HTTP sidecars.
 **Canonical TTS:** Piper **`en_GB-cori-medium`** (British female, medium quality).  
 Samples: [rhasspy.github.io/piper-samples](https://rhasspy.github.io/piper-samples/) · models: [huggingface.co/rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) (`en/en_GB/…`).  
 Download helper: `./scripts/download-piper-voice.sh [en_GB-cori-medium]`.  
-Compose mounts a **`piper-models` volume** at `/models` (overrides image-baked
-weights). After a voice upgrade, put the `.onnx` + `.onnx.json` into that volume
-(or rebuild and copy them in), then recreate `piper-tts`.  
-After changing voice: Settings → **Clear TTS bumper cache**, then **Pre-generate bumpers**.
+Compose mounts a **`piper-models` volume** at `/models` (overrides image-baked weights). After a voice upgrade, place the `.onnx` + `.onnx.json` into that volume, recreate `piper-tts`, then in Settings click **Clear TTS bumper cache** → **Pre-generate bumpers**.
 
-**Canonical STT:** Whisper dual-track (below).  
+**Canonical STT:** `services/stt-whisper-cpp` (Vulkan on AMD / CPU fallback).  
 **No** English-word → command alias tables.  
-**No** KWS on Whisper path → enable `voice.textWakeFallback`.
-
-**Removed (V2, 2026-07):** Moonshine **sherpa-stt**, **Kokoro** TTS, compose profile `voice`.
+**No** KWS on the Whisper path → enable `voice.textWakeFallback`.
 
 ---
 
-## Dual track (product default)
+## Services & profiles
 
-| Edition | Image | Engine | Default model | Accelerator |
-|---------|-------|--------|---------------|-------------|
-| **SBC** | `services/stt-rknn` | **RKNN** NPU (faster-whisper CPU if weights missing) | **`base`** (INT8) | **NPU** (`STT_DEVICE=npu`) |
-| **Server** | `services/stt-whisper-cpp` | **whisper.cpp** | `medium` (optional `large-v3`) | **Vulkan** (AMD) / CPU |
-| **Dev** | `services/stt-mock` / faster-whisper | mock / CPU | **`tiny`** | CPU |
-
-Defaults match `resolveSttModelSelection` in `bot/src/voice/stt-models.ts`
-(`sbc` → base/rknn/int8 · `server` → medium/whisper-cpp · `dev` → tiny).
-
-Same compose service name: **`stt-whisper`** → bot always uses  
-`http://stt-whisper:9000`. Overlays swap the build context.
-
-```text
-                    ┌─ docker-compose.sbc.yml ──► stt-rknn (NPU base)
- bot ──sttUrl──► stt-whisper
-                    └─ docker-compose.server.yml ► stt-whisper-cpp (Vulkan medium)
-```
-
-Rockchip zoo RKNN Whisper ladder: **tiny / base / medium** (no `small`). Product
-default on the Pi is **base** — validated as snappier and cleaner than CPU
-`small` on RK3588. Optional: `tiny` (lighter) or `medium` (heavier NPU RAM).
-
----
-
-## Profiles
-
-| Profile | Edition | STT image | TTS |
-|---------|---------|-----------|-----|
-| **`voice-edge`** | SBC | stt-rknn | piper-tts |
-| **`voice-server`** | Server | stt-whisper-cpp | piper-tts |
-| **`voice-dev`** | CI | stt-mock | — |
+| Profile | Service | Image | Default model | Accelerator |
+|---------|---------|-------|---------------|-------------|
+| **`voice-server`** | `stt-whisper` | `services/stt-whisper-cpp` | `medium` (optional `large-v3`) | **Vulkan** (AMD) / CPU |
+| **`voice-server`** | `piper-tts` | `services/piper-tts` | `en_GB-cori-medium` | CPU |
+| **`voice-dev`** | `stt-mock` | `services/stt-mock` | mock | CI only |
 
 ```bash
-# SBC — base on NPU (export .rknn first; else CPU fallback)
-export STT_MODEL=base STT_BACKEND=rknn STT_DEVICE=npu
-docker compose -f docker-compose.yml -f docker-compose.sbc.yml \
-  --profile voice-edge up -d --build
-
-# Server (AMD / CachyOS) — medium on Vulkan
+# Server (AMD Vulkan — medium default)
 export STT_MODEL=medium STT_DEVICE=vulkan WHISPER_VULKAN=1
 export RENDER_GID=$(getent group render | cut -d: -f3)
 export VIDEO_GID=$(getent group video | cut -d: -f3)
@@ -76,41 +40,10 @@ Smoke: `./scripts/voice-smoke.sh` · `./scripts/voice-profile.sh`
 
 ---
 
-## Model assets
-
-### Server (whisper.cpp)
+## Model assets (`whisper.cpp`)
 
 Volume / bind `models/whisper-cpp` → `/models`: `ggml-tiny.bin`, `ggml-base.bin`,
-`ggml-small.bin`, `ggml-medium.bin`, …
-
-### SBC (RKNN)
-
-Runtime opts (see `services/stt-rknn/README.md`): multi-core init
-(`RKNN_CORE_MASK`, prefer all three cores), faster log-mel, reused buffers,
-decoder step cap. Quant is in the `.rknn` export — not `STT_COMPUTE_TYPE`.
-
-`/models/rknn/` (product default **base**):
-
-```text
-whisper-base-encoder.rknn
-whisper-base-decoder.rknn
-vocab_en.txt
-mel_80_filters.txt
-```
-
-Export on an x86 host with rknn-toolkit2:
-
-```bash
-MODEL_TYPE=base ./models/convert/export-whisper-rknn.sh
-# → models/rknn/whisper-base-{encoder,decoder}.rknn (+ vocab, mel)
-# rsync to the Pi, copy into the whisper-models volume if used
-```
-
-Optional overrides: `RKNN_ENCODER` / `RKNN_DECODER`. Tiny/medium pairs use the
-same naming (`whisper-tiny-*`, `whisper-medium-*`).
-
-Without weights the service falls back to **faster-whisper** on CPU
-(`STT_FALLBACK=faster-whisper`, often `STT_MODEL=base` or `small`).
+`ggml-small.bin`, `ggml-medium.bin`, `ggml-large-v3.bin`.
 
 ---
 
@@ -128,17 +61,3 @@ Without weights the service falls back to **faster-whisper** on CPU
   }
 }
 ```
-
----
-
-## Migrating off legacy sherpa/Kokoro
-
-If an old host still has `COMPOSE_PROFILES=…,voice` or `sherpa-stt` / `kokoro` containers:
-
-```bash
-docker compose --profile voice stop sherpa-stt kokoro 2>/dev/null || true
-docker rm -f moneypenny-sherpa-stt-1 moneypenny-kokoro-1 2>/dev/null || true
-# Set profiles to voice-edge (Pi) or voice-server (x86); sttUrl/ttsUrl as above
-```
-
-Install flag `--with-voice-legacy` now **errors** with a pointer to edge/server.

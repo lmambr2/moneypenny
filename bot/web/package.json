@@ -8,20 +8,22 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "lint": "biome check --config-path=.. src vite.config.ts vitest.config.ts package.json",
-    "lint:fix": "biome check --write --config-path=.. src vite.config.ts vitest.config.ts package.json",
-    "format": "biome format --write --config-path=.. src vite.config.ts vitest.config.ts package.json"
+    "lint": "biome check src vite.config.ts vitest.config.ts package.json",
+    "lint:fix": "biome check --write src vite.config.ts vitest.config.ts package.json",
+    "format": "biome format --write src vite.config.ts vitest.config.ts package.json"
   },
   "dependencies": {
     "@iconify/vue": "^5.0.1",
     "pinia": "^4.0.3",
+    "uqr": "0.1.2",
     "vue": "^3.5.41",
     "vue-router": "^5.2.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.5.7",
     "@vitejs/plugin-vue": "^6.0.8",
     "@vue/test-utils": "^2.4.11",
-    "happy-dom": "^20.11.2",
+    "happy-dom": "^21.0.4",
     "sass": "^1.102.0",
     "typescript": "^6.0.3",
     "vite": "^8.2.1",
@@ -30,7 +32,8 @@
   },
   "overrides": {
     "brace-expansion": "^5.0.9",
-    "minimatch": "^10.2.6"
+    "glob": "^14.0.2",
+    "minimatch": "^11.0.1"
   },
   "allowScripts": {
     "@parcel/watcher": false

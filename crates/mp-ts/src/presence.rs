@@ -3,12 +3,14 @@
 
 //! Server-wide channel occupancy (Node `channel-presence.ts` / auto-follow).
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PresenceClient {
     pub id: i32,
     pub channel_id: u64,
     pub client_type: i32,
     pub nickname: String,
+    pub uid: String,
+    pub server_groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,13 +93,11 @@ pub fn resolve_own_channel_id(
     library_channel_id: u64,
     all: &[PresenceClient],
 ) -> u64 {
-    if self_client_id > 0 {
-        if let Some(row) = all.iter().find(|c| c.id == self_client_id) {
-            if row.channel_id != 0 {
+    if self_client_id > 0
+        && let Some(row) = all.iter().find(|c| c.id == self_client_id)
+            && row.channel_id != 0 {
                 return row.channel_id;
             }
-        }
-    }
     if library_channel_id != 0 {
         return library_channel_id;
     }
@@ -154,6 +154,8 @@ mod tests {
             channel_id: channel,
             client_type: typ,
             nickname: format!("u{id}"),
+            uid: String::new(),
+            server_groups: Vec::new(),
         }
     }
 
@@ -195,6 +197,7 @@ mod tests {
         assert_eq!(count_channel_humans(&all, BOT, cid), 2);
     }
 
+    #[test]
     fn humans_in_own_channel() {
         let all = [
             c(BOT, LOBBY, 0),

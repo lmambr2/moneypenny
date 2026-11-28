@@ -2,7 +2,7 @@
 
 **whisper.cpp** sidecar for the **Server edition** (AMD Vulkan preferred).
 
-Same HTTP contract as `stt-rknn` / legacy `stt-whisper` (`bot/src/voice/stt.ts`).
+Same HTTP contract as `services/stt-whisper` (`crates/mp-voice/src/stt.rs`).
 
 ## Env
 
@@ -49,9 +49,3 @@ docker run --rm -p 19000:9000 --device /dev/dri \
 # curl -s localhost:19000/health  → device: vulkan
 ```
 
-## Dual track
-
-| Edition | Service image | Engine |
-|---------|---------------|--------|
-| Server | **this** | whisper.cpp (+ Vulkan) |
-| SBC | `services/stt-rknn` | RKNN NPU (+ faster-whisper CPU fallback) |

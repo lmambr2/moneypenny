@@ -10,6 +10,5 @@ description = "cache, work orders, UEX (Phase 8)"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

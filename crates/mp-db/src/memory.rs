@@ -17,7 +17,7 @@ pub struct MemoryStore<'a> {
 
 impl MemoryStore<'_> {
     pub fn add(&self, user_uid: &str, fact: &str) -> Result<()> {
-        let fact = if fact.len() > 500 { &fact[..500] } else { fact };
+        let fact = &fact[..fact.floor_char_boundary(500.min(fact.len()))];
         let now = now_ms();
         self.db.with_conn(|conn| {
             conn.execute(

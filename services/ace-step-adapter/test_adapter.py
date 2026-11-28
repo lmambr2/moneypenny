@@ -34,7 +34,7 @@ def test_mock_generate_writes_stub(tmp_path: Path):
     jid = "abc12345deadbeef"
     with adapter._LOCK:
         adapter._JOBS[jid] = {"id": jid, "status": "queued", "path": None, "error": None}
-    adapter._run_mock_job(jid, "test prompt", 30)
+    adapter._run_mock_job(jid, "test prompt", 30, {})
     with adapter._LOCK:
         job = adapter._JOBS[jid]
     assert job["status"] == "done"
@@ -128,7 +128,7 @@ def test_non_mock_proxies_worker(tmp_path: Path):
         jid = "proxyjob01"
         with adapter._LOCK:
             adapter._JOBS[jid] = {"id": jid, "status": "queued", "path": None, "error": None}
-        adapter._proxy_worker_job(jid, "hello", 10)
+        adapter._proxy_worker_job(jid, "hello", 10, {})
         with adapter._LOCK:
             job = adapter._JOBS[jid]
         assert job["status"] == "done"

@@ -34,7 +34,7 @@ export function renderMarkdownPreview(md: string): string {
     s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
     s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, href) => {
       const safeHref = /^https?:\/\//i.test(href) ? href : '#';
-      return `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     });
     return s;
   };

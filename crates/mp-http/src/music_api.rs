@@ -1,16 +1,16 @@
 // Copyright (c) 2026 Lane Ambrose
 // SPDX-License-Identifier: MIT
 
+use axum::Json;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::authz::{deny_unless, AdminUser, AuthUser};
-use crate::json_song::track_json;
 use crate::AppState;
+use crate::authz::{AdminUser, AuthUser, deny_unless};
+use crate::json_song::track_json;
 use mp_db::{TagSource, TrackTags};
 
 #[derive(Deserialize)]
@@ -45,9 +45,9 @@ pub async fn search(
         return Json(json!({ "songs": [], "playlists": [], "albums": [] })).into_response();
     }
     let lim = if query.is_empty() && plat == "local" {
-        clamp(q.limit, 500, 2000)
+        clamp(q.limit, 100_000, 100_000)
     } else {
-        clamp(q.limit, 20, 50)
+        clamp(q.limit, 20, 250)
     };
     let songs: Vec<Value> = match plat.as_str() {
         "local" => station
@@ -93,7 +93,7 @@ pub async fn search_all(
         )
             .into_response();
     }
-    let lim = clamp(q.limit, 20, 50) as usize;
+    let lim = clamp(q.limit, 20, 250) as usize;
     let mut songs = st
         .station
         .as_ref()
@@ -105,8 +105,8 @@ pub async fn search_all(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if let Some(stn) = st.station.as_ref() {
-        if songs.len() < lim {
+    if let Some(stn) = st.station.as_ref()
+        && songs.len() < lim {
             let need = lim - songs.len();
             for t in stn
                 .youtube
@@ -116,7 +116,6 @@ pub async fn search_all(
                 songs.push(track_json(&t));
             }
         }
-    }
     Json(json!({ "songs": songs, "albums": [], "playlists": [] })).into_response()
 }
 
@@ -125,7 +124,13 @@ pub async fn library(
     _user: AuthUser,
     Query(q): Query<SearchQuery>,
 ) -> Json<Value> {
-    let lim = clamp(q.limit, 2000, 2000) as usize;
+    let total = st
+        .station
+        .as_ref()
+        .map(|s| s.local.track_count())
+        .unwrap_or(0);
+    let default_lim = (total.max(1) as u32).min(100_000);
+    let lim = clamp(q.limit, default_lim, 100_000) as usize;
     let songs = st
         .station
         .as_ref()
@@ -137,12 +142,15 @@ pub async fn library(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let count = songs.len();
-    Json(json!({ "songs": songs, "count": count }))
+    Json(json!({ "songs": songs, "count": total, "total": total }))
 }
 
 pub async fn stats(State(st): State<AppState>, _user: AuthUser) -> Json<Value> {
-    let n = st.station.as_ref().map(|s| s.local.track_count()).unwrap_or(0);
+    let n = st
+        .station
+        .as_ref()
+        .map(|s| s.local.track_count())
+        .unwrap_or(0);
     Json(json!({ "trackCount": n, "platform": "local" }))
 }
 
@@ -174,7 +182,10 @@ pub async fn blacklist_get(State(st): State<AppState>, _admin: AdminUser) -> Jso
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let keys: Vec<Value> = entries.iter().filter_map(|e| e.get("trackKey").cloned()).collect();
+    let keys: Vec<Value> = entries
+        .iter()
+        .filter_map(|e| e.get("trackKey").cloned())
+        .collect();
     Json(json!({ "entries": entries, "keys": keys }))
 }
 
@@ -229,7 +240,10 @@ pub async fn blacklist_post(
         Some(&admin.0.username),
     ) {
         Ok(e) => Json(json!({"ok": true, "trackKey": e.track_key})).into_response(),
-        Err(msg) => (StatusCode::FORBIDDEN, Json(json!({"error": msg, "code":"BAN_PROTECTED"})))
+        Err(msg) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": msg, "code":"BAN_PROTECTED"})),
+        )
             .into_response(),
     }
 }
@@ -278,7 +292,9 @@ pub async fn track_delete(
             .into_response(),
         Err(mp_music::DeleteSongError::Forbidden) => (
             StatusCode::FORBIDDEN,
-            Json(json!({"error":"Refusing to delete path outside music library","code":"FORBIDDEN"})),
+            Json(
+                json!({"error":"Refusing to delete path outside music library","code":"FORBIDDEN"}),
+            ),
         )
             .into_response(),
         Err(mp_music::DeleteSongError::Io(e)) => (
@@ -305,9 +321,18 @@ pub async fn tags_get(
 
 fn parse_tag_patch(body: &Value) -> TrackTags {
     TrackTags {
-        genre: body.get("genre").and_then(|v| v.as_str()).map(|s| s.trim().to_string()),
-        subgenre: body.get("subgenre").and_then(|v| v.as_str()).map(|s| s.trim().to_string()),
-        mood: body.get("mood").and_then(|v| v.as_str()).map(|s| s.trim().to_string()),
+        genre: body
+            .get("genre")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string()),
+        subgenre: body
+            .get("subgenre")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string()),
+        mood: body
+            .get("mood")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string()),
         musical_key: body
             .get("musicalKey")
             .and_then(|v| v.as_str())
@@ -334,6 +359,7 @@ fn tag_patch_empty(t: &TrackTags) -> bool {
         && t.danceability.is_none()
 }
 
+#[allow(clippy::result_large_err)]
 fn require_tag_editor(st: &AppState, user: &AuthUser) -> Result<(), Response> {
     if user.role == mp_db::UserRole::Admin {
         return Ok(());
@@ -508,8 +534,8 @@ fn tag_guess_prompt(name: &str, artist: &str, album: &str, existing: Option<&Tra
         format!("Artist: {artist}"),
         format!("Album: {album}"),
     ];
-    if let Some(ex) = existing {
-        if ex.genre.is_some() || ex.subgenre.is_some() || ex.mood.is_some() {
+    if let Some(ex) = existing
+        && (ex.genre.is_some() || ex.subgenre.is_some() || ex.mood.is_some()) {
             lines.push(format!(
                 "Existing tags: genre={}; subgenre={}; mood={}",
                 ex.genre.as_deref().unwrap_or(""),
@@ -517,7 +543,6 @@ fn tag_guess_prompt(name: &str, artist: &str, album: &str, existing: Option<&Tra
                 ex.mood.as_deref().unwrap_or("")
             ));
         }
-    }
     lines.push("Reply with ONLY one JSON object: {\"genre\":\"...\",\"subgenre\":\"...\",\"mood\":\"...\"}".into());
     lines.join("\n")
 }
@@ -700,10 +725,12 @@ pub async fn music_upload(
                     .into_response();
             }
         }
-        if files.len() > 5 {
+        if files.len() > 50 {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error":"Too many files (max 5 per upload)","code":"VALIDATION_ERROR"})),
+                Json(
+                    json!({"error":"Too many files (max 50 per upload)","code":"VALIDATION_ERROR"}),
+                ),
             )
                 .into_response();
         }
@@ -718,8 +745,8 @@ pub async fn music_upload(
     let mut uploaded = Vec::new();
     let mut failed = Vec::new();
     for (name, data) in files {
-        if data.len() > 40 * 1024 * 1024 {
-            failed.push(json!({"name": name, "error": "File too large (max 40 MB)"}));
+        if data.len() > 250 * 1024 * 1024 {
+            failed.push(json!({"name": name, "error": "File too large (max 250 MB)"}));
             continue;
         }
         match station.local.upload_song(&name, &data) {

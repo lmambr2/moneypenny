@@ -95,9 +95,9 @@ pub fn ms_until_window_closes(now: &CivilClock, window: HourWindow) -> i64 {
     close.minute = 0;
     close.second = 0;
     let mut close_ms = epoch_ms(&close);
-    if window.end_hour <= window.start_hour && now.hour >= window.start_hour {
-        close_ms += 86_400_000;
-    } else if close_ms <= epoch_ms(now) {
+    if (window.end_hour <= window.start_hour && now.hour >= window.start_hour)
+        || close_ms <= epoch_ms(now)
+    {
         close_ms += 86_400_000;
     }
     (close_ms - epoch_ms(now)).max(0)
@@ -146,8 +146,8 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<Id3Tags> {
         };
         let data_at = off + 10;
         let data_end = data_at.saturating_add(size).min(bytes.len());
-        if data_at < data_end {
-            if let Some(text) = frame_text(&bytes[data_at..data_end]) {
+        if data_at < data_end
+            && let Some(text) = frame_text(&bytes[data_at..data_end]) {
                 match id {
                     b"TIT2" => tags.title = Some(text),
                     b"TPE1" => tags.artist = Some(text),
@@ -156,7 +156,6 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<Id3Tags> {
                     _ => {}
                 }
             }
-        }
         off = data_end;
     }
     if tags.title.is_none() && tags.artist.is_none() && tags.album.is_none() && tags.genre.is_none()
@@ -190,28 +189,77 @@ fn unsyncsafe(b: &[u8]) -> Option<usize> {
     )
 }
 
+const MAX_ID3_HEADER_READ: usize = 2 * 1024 * 1024;
+
+/// Read only the ID3v2 header + tag body from disk (never loads audio payload into RAM).
+pub fn read_id3v2_header(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 10];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..3] != b"ID3" || hdr[3] < 3 {
+        return None;
+    }
+    let body_len = unsyncsafe(&hdr[6..10])?;
+    let capped = body_len.min(MAX_ID3_HEADER_READ);
+    let mut buf = Vec::with_capacity(10 + capped);
+    buf.extend_from_slice(&hdr);
+    let mut limited = f.take(capped as u64);
+    let _ = limited.read_to_end(&mut buf);
+    Some(buf)
+}
+
 fn frame_text(data: &[u8]) -> Option<String> {
     if data.is_empty() {
         return None;
     }
     let text = match data[0] {
-        0 | 3 => String::from_utf8_lossy(&data[1..])
-            .trim_end_matches('\0')
+        // 0 = ISO-8859-1 (Latin-1): each byte maps directly to U+0000..=U+00FF.
+        0 => data[1..]
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as char)
+            .collect::<String>()
             .trim()
             .to_string(),
+        // 1 = UTF-16 with BOM (0xFF 0xFE = LE, 0xFE 0xFF = BE).
         1 => {
-            let rest = if data.len() > 2 && data[1] == 0xff {
-                &data[3..]
+            let (be, rest) = if data.len() >= 3 && data[1] == 0xfe && data[2] == 0xff {
+                (true, &data[3..])
+            } else if data.len() >= 3 && data[1] == 0xff && data[2] == 0xfe {
+                (false, &data[3..])
             } else {
-                &data[1..]
+                (false, &data[1..])
             };
             let units: Vec<u16> = rest
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>().0.iter()
+                .map(|c| {
+                    if be {
+                        u16::from_be_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_le_bytes([c[0], c[1]])
+                    }
+                })
                 .take_while(|u| *u != 0)
                 .collect();
             String::from_utf16_lossy(&units).trim().to_string()
         }
+        // 2 = UTF-16BE without BOM.
+        2 => {
+            let units: Vec<u16> = data[1..]
+                .as_chunks::<2>().0.iter()
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .take_while(|u| *u != 0)
+                .collect();
+            String::from_utf16_lossy(&units).trim().to_string()
+        }
+        // 3 = UTF-8.
+        3 => String::from_utf8_lossy(&data[1..])
+            .split('\0')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         _ => return None,
     };
     if text.is_empty() { None } else { Some(text) }
@@ -287,5 +335,55 @@ mod tests {
         tag.extend_from_slice(b"\x00Bad!!");
         let parsed = parse_id3v2(&tag).unwrap();
         assert_eq!(parsed.title.as_deref(), Some("Night"));
+    }
+
+    #[test]
+    fn decodes_latin1_utf16be_and_utf16le_frames() {
+        // Encoding 0 (ISO-8859-1): "Café" -> 0x43, 0x61, 0x66, 0xE9
+        assert_eq!(frame_text(&[0, 0x43, 0x61, 0x66, 0xe9]).as_deref(), Some("Café"));
+        // Encoding 1 with BE BOM (0xFE 0xFF): "Hi"
+        assert_eq!(
+            frame_text(&[1, 0xfe, 0xff, 0x00, b'H', 0x00, b'i']).as_deref(),
+            Some("Hi")
+        );
+        // Encoding 1 with LE BOM (0xFF 0xFE): "Hi"
+        assert_eq!(
+            frame_text(&[1, 0xff, 0xfe, b'H', 0x00, b'i', 0x00]).as_deref(),
+            Some("Hi")
+        );
+        // Encoding 2 (UTF-16BE without BOM): "Ok"
+        assert_eq!(
+            frame_text(&[2, 0x00, b'O', 0x00, b'k']).as_deref(),
+            Some("Ok")
+        );
+    }
+
+    #[test]
+    fn read_id3v2_header_reads_only_tag_not_audio_payload() {
+        let path = std::env::temp_dir().join(format!(
+            "mp-id3-hdr-{}.mp3",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frame_body = b"\x03Title";
+        let frame_len = (10 + frame_body.len()) as u32;
+        let mut file = Vec::new();
+        file.extend_from_slice(b"ID3");
+        file.extend_from_slice(&[4, 0, 0]);
+        file.extend_from_slice(&[0, 0, 0, frame_len as u8]);
+        file.extend_from_slice(b"TIT2");
+        file.extend_from_slice(&[0, 0, 0, frame_body.len() as u8]);
+        file.extend_from_slice(&[0, 0]);
+        file.extend_from_slice(frame_body);
+        file.extend_from_slice(&vec![0xaa; 64 * 1024]);
+        std::fs::write(&path, &file).unwrap();
+
+        let hdr = read_id3v2_header(&path).unwrap();
+        assert_eq!(hdr.len(), 10 + frame_len as usize);
+        let parsed = parse_id3v2(&hdr).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Title"));
+        let _ = std::fs::remove_file(path);
     }
 }

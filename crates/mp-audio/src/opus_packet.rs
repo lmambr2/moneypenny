@@ -103,7 +103,7 @@ pub fn split_opus_frames(packet: &[u8]) -> Option<Vec<Vec<u8>>> {
                 }
                 sizes.push(remaining);
             } else {
-                if count == 0 || len % count != 0 {
+                if count == 0 || !len.is_multiple_of(count) {
                     return None;
                 }
                 let frame_size = len / count;

@@ -36,3 +36,11 @@ services:
       # feeds the base file's ${BIND_ADDRESS:-0.0.0.0}. This line is kept so the
       # overlay is still correct under real docker compose, which does merge.
       - BIND_ADDRESS=127.0.0.1
+
+  turbovec:
+    ports:
+      - "127.0.0.1:6333:6333"
+
+  tidal-bridge:
+    ports:
+      - "127.0.0.1:8081:8081"

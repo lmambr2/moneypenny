@@ -5,9 +5,7 @@
 # Dockerfile, so every run failed before Trivy ever ran. It also only watched
 # `master`, which is the branch nothing lands on.
 #
-# Building the image here has a second payoff: bot/Dockerfile runs
-# scripts/check-glibc-floor.mjs, so an addon whose prebuild needs a newer glibc
-# than the runtime image fails the build instead of crash-looping in production.
+# Builds and scans the multi-stage Rust + Vue bot image (`crates/Dockerfile`).
 name: trivy
 
 on:
@@ -41,10 +39,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # Context is bot/ because the Dockerfile copies package.json, the
-      # workspace packages and web/ relative to that directory.
+      # Context is repo root because crates/Dockerfile builds both bot/web and crates/.
       - name: Build the bot image
-        run: docker build -f bot/Dockerfile -t moneypenny-bot:${{ github.sha }} bot
+        run: docker build -f crates/Dockerfile -t moneypenny-bot:${{ github.sha }} .
 
       - name: Run Trivy
         uses: aquasecurity/trivy-action@7b7aa264d83dc58691451798b4d117d53d21edfe # 0.28.0

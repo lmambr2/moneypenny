@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # V1 under-music smoke — pure watchword/duck path (no live TS).
-# Runs vitest cases that drive extractWatchwordCommand + under-music plan.
+# Runs Rust mp-voice under-music unit tests.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT/bot"
 echo "Voice under-music check (V1/H4)…"
-npx vitest run src/voice/under-music.test.ts
+cargo test --manifest-path "$ROOT/crates/Cargo.toml" -p mp-voice under_music
 echo "OK — progressive text wake + armed follow-up + smoke suite"

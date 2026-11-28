@@ -4,17 +4,15 @@
 > any other MCP client) can drive the station without replacing the bot runtime.
 > The bot remains the TeamSpeak + music + rights **authority**.
 > Grok Build is an optional **agent harness** that calls structured tools.
-> On `feat/rust-bot-rewrite`, MCP is a compiling stub (`crates/mp-mcp`) until
-> rewrite Phase 8 — use Node `bot/src/mcp/` until then.
 
-**Status:** Phase 1–3 **shipped** (2026-07-15) on **Node** — `bot/src/mcp/`, env `MCP_*`,
-example Grok config `.grok/config.toml.example`. Tool registry: `MCP_TOOL_NAMES` in
-`bot/src/mcp/server.ts`. Every tool outcome is written to the durable audit store
-(`mcp.tool` / `mcp.tool.denied` / `mcp.tool.error`). High-impact tools use
-`NEEDS_CONFIRMATION` until `confirm: true`.  
+**Status:** **Live in Rust** (`crates/mp-mcp/` + `crates/mp-http/src/mcp_api.rs`), env `MCP_*`,
+example Grok config `.grok/config.toml.example`. Supports both Streamable JSON-RPC
+(`POST /mcp`, or configured `MCP_PATH`) and Bearer REST (`GET /mcp/tools`, `POST /mcp/tools/call`).
+Every tool outcome is written to the durable audit store (`mcp.tool` / `mcp.tool.denied` /
+`mcp.tool.error`). High-impact tools return `NEEDS_CONFIRMATION` until `confirm: true`.  
 **Related:** [brain-boundary.md](./brain-boundary.md), [feature-roadmap.md](./feature-roadmap.md),
 [DESIGN.md](../DESIGN.md) §MCP (endgame), [remote-llm.md](./remote-llm.md),
-`bot/src/bot/commands.ts` (`COMMAND_MANIFEST`), `bot/src/web/api/{player,bot,rag}.ts`
+`crates/mp-control/src/manifest.rs` (`COMMAND_MANIFEST`).
 
 ---
 
@@ -61,7 +59,7 @@ example Grok config `.grok/config.toml.example`. Tool registry: `MCP_TOOL_NAMES`
              │  LAN / Tailscale / SSH tunnel
              ▼
 ┌──────────────────────────────────────────────────────────────┐
-│  OPi5 / bot host  (docker compose)                           │
+│  Server / bot host  (docker compose)                         │
 │                                                              │
 │  ┌────────────────────────────────────────────────────────┐  │
 │  │  bot (Express + ControlRouter)                         │  │
@@ -161,7 +159,7 @@ Grok Build config (operator):
 # ~/.grok/config.toml  or  moneypenny/.grok/config.toml (project scope)
 
 [mcp_servers.moneypenny]
-url = "http://opi5.local:3000/mcp"
+url = "http://<bot-host>:3000/mcp"
 headers = { Authorization = "Bearer ${MONEYPENNY_MCP_TOKEN}" }
 enabled = true
 tool_timeout_sec = 120
@@ -513,7 +511,7 @@ Failure:
 
 1. Enable MCP on bot: `MCP_ENABLED=1`, set `MCP_TOKEN`, restart bot.  
 2. Ensure LAN reachability (Tailscale IP recommended).  
-3. `grok mcp add --transport http moneypenny http://opi5:3000/mcp --header "Authorization: Bearer …"`  
+3. `grok mcp add --transport http moneypenny http://<bot-host>:3000/mcp --header "Authorization: Bearer …"`  
    or project `.grok/config.toml`.  
 4. `grok mcp doctor moneypenny`  
 5. In TUI: `/mcps` → confirm tools listed.  

@@ -21,17 +21,14 @@ pub struct Subject {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum Scope {
     Voice,
     Chat,
+    #[default]
     Both,
 }
 
-impl Default for Scope {
-    fn default() -> Self {
-        Self::Both
-    }
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuleMatch {
@@ -88,27 +85,45 @@ impl RightsEngine {
         if self.is_super_admin(subject) {
             return true;
         }
-        let allowed = self.compute_allowed(subject, context);
-        allowed.contains("*") || allowed.contains(&command.to_lowercase())
+        let cmd = command.to_lowercase();
+        let state = self.eval_state(subject, context);
+        if state.wildcard {
+            !state.denied.contains(&cmd)
+        } else {
+            state.allowed.contains(&cmd)
+        }
     }
 
     pub fn compute_allowed(&self, subject: &Subject, context: Scope) -> HashSet<String> {
+        let state = self.eval_state(subject, context);
+        let mut set = state.allowed;
+        if state.wildcard {
+            set.insert("*".into());
+        }
+        set
+    }
+
+    /// Commands explicitly denied after a wildcard `*` allow.
+    pub fn compute_denied(&self, subject: &Subject, context: Scope) -> HashSet<String> {
+        self.eval_state(subject, context).denied
+    }
+
+    fn eval_state(&self, subject: &Subject, context: Scope) -> EvalState {
         let cfg = self.config.read().expect("rights mutex");
-        let mut set = HashSet::new();
-        self.apply_allow(&cfg, &mut set, cfg.default_allow.as_deref());
+        let mut st = EvalState::default();
+        self.apply_allow(&cfg, &mut st, cfg.default_allow.as_deref());
         for rule in cfg.rules.as_deref().unwrap_or(&[]) {
             if !matches_rule(rule, subject) {
                 continue;
             }
-            if let Some(scope) = rule.scope {
-                if scope != Scope::Both && scope != context {
+            if let Some(scope) = rule.scope
+                && scope != Scope::Both && scope != context {
                     continue;
                 }
-            }
-            self.apply_allow(&cfg, &mut set, rule.allow.as_deref());
-            self.apply_deny(&cfg, &mut set, rule.deny.as_deref());
+            self.apply_allow(&cfg, &mut st, rule.allow.as_deref());
+            self.apply_deny(&cfg, &mut st, rule.deny.as_deref());
         }
-        set
+        st
     }
 
     fn is_super_admin(&self, subject: &Subject) -> bool {
@@ -136,25 +151,43 @@ impl RightsEngine {
         vec![token.to_lowercase()]
     }
 
-    fn apply_allow(&self, cfg: &RightsConfig, set: &mut HashSet<String>, tokens: Option<&[String]>) {
+    fn apply_allow(&self, cfg: &RightsConfig, st: &mut EvalState, tokens: Option<&[String]>) {
         for t in tokens.unwrap_or(&[]) {
             for c in self.expand(cfg, t) {
-                set.insert(c);
+                if c == "*" {
+                    st.wildcard = true;
+                    st.denied.clear();
+                } else {
+                    st.denied.remove(&c);
+                    st.allowed.insert(c);
+                }
             }
         }
     }
 
-    fn apply_deny(&self, cfg: &RightsConfig, set: &mut HashSet<String>, tokens: Option<&[String]>) {
+    fn apply_deny(&self, cfg: &RightsConfig, st: &mut EvalState, tokens: Option<&[String]>) {
         for t in tokens.unwrap_or(&[]) {
             if t == "*" {
-                set.clear();
+                st.wildcard = false;
+                st.allowed.clear();
+                st.denied.clear();
                 continue;
             }
             for c in self.expand(cfg, t) {
-                set.remove(&c);
+                st.allowed.remove(&c);
+                if st.wildcard {
+                    st.denied.insert(c);
+                }
             }
         }
     }
+}
+
+#[derive(Default)]
+struct EvalState {
+    wildcard: bool,
+    allowed: HashSet<String>,
+    denied: HashSet<String>,
 }
 
 fn matches_rule(rule: &RightsRule, subject: &Subject) -> bool {
@@ -173,6 +206,27 @@ fn matches_rule(rule: &RightsRule, subject: &Subject) -> bool {
 }
 
 const ANALYST_COMMANDS: &[&str] = &["analyst", "agent"];
+
+/// Apply additive migrations to persisted `RightsConfig` so newly introduced
+/// public commands (`karaoke`, `newchat`, `reset`) are not silently denied on
+/// upgraded `config.json` files while respecting explicit denials.
+pub fn migrate_rights_config(cfg: &mut RightsConfig) {
+    let Some(defaults) = cfg.default_allow.as_mut() else {
+        return;
+    };
+    let has = |list: &[String], name: &str| list.iter().any(|c| c.eq_ignore_ascii_case(name));
+    if has(defaults, "play") && !has(defaults, "karaoke") {
+        defaults.push("karaoke".into());
+    }
+    if has(defaults, "ask") {
+        if !has(defaults, "newchat") {
+            defaults.push("newchat".into());
+        }
+        if !has(defaults, "reset") {
+            defaults.push("reset".into());
+        }
+    }
+}
 
 /// Legacy public/admin split. `public`/`admin` are command-name lists
 /// (plus extra admin tokens). Analyst/agent are stripped from defaultAllow
@@ -243,16 +297,14 @@ pub fn is_rights_config(v: &serde_json::Value) -> bool {
         return false;
     }
     let o = v.as_object().unwrap();
-    if let Some(da) = o.get("defaultAllow") {
-        if !is_string_array(da) {
+    if let Some(da) = o.get("defaultAllow")
+        && !is_string_array(da) {
             return false;
         }
-    }
-    if let Some(sa) = o.get("superAdminUids") {
-        if !is_string_array(sa) {
+    if let Some(sa) = o.get("superAdminUids")
+        && !is_string_array(sa) {
             return false;
         }
-    }
     if let Some(cg) = o.get("commandGroups") {
         if !cg.is_object() {
             return false;
@@ -272,37 +324,32 @@ pub fn is_rights_config(v: &serde_json::Value) -> bool {
                 return false;
             }
             let r = rule.as_object().unwrap();
-            if let Some(n) = r.get("name") {
-                if !n.is_string() {
+            if let Some(n) = r.get("name")
+                && !n.is_string() {
                     return false;
                 }
-            }
             if let Some(m) = r.get("match") {
                 if !m.is_object() {
                     return false;
                 }
                 let mo = m.as_object().unwrap();
-                if let Some(u) = mo.get("uids") {
-                    if !is_string_array(u) {
+                if let Some(u) = mo.get("uids")
+                    && !is_string_array(u) {
                         return false;
                     }
-                }
-                if let Some(g) = mo.get("serverGroups") {
-                    if !is_string_array(g) {
+                if let Some(g) = mo.get("serverGroups")
+                    && !is_string_array(g) {
                         return false;
                     }
-                }
             }
-            if let Some(a) = r.get("allow") {
-                if !is_string_array(a) {
+            if let Some(a) = r.get("allow")
+                && !is_string_array(a) {
                     return false;
                 }
-            }
-            if let Some(d) = r.get("deny") {
-                if !is_string_array(d) {
+            if let Some(d) = r.get("deny")
+                && !is_string_array(d) {
                     return false;
                 }
-            }
             if let Some(s) = r.get("scope") {
                 match s.as_str() {
                     Some("voice" | "chat" | "both") => {}
@@ -318,7 +365,9 @@ pub fn parse_rights_config(v: &serde_json::Value) -> Option<RightsConfig> {
     if !is_rights_config(v) {
         return None;
     }
-    serde_json::from_value(v.clone()).ok()
+    let mut cfg: RightsConfig = serde_json::from_value(v.clone()).ok()?;
+    migrate_rights_config(&mut cfg);
+    Some(cfg)
 }
 
 #[cfg(test)]
@@ -429,6 +478,39 @@ mod tests {
         });
         assert!(e.can(&officer(), "stop", Scope::Chat));
         assert!(e.can(&officer(), "whatever", Scope::Chat));
+    }
+
+    #[test]
+    fn star_allow_respects_specific_deny() {
+        let e = RightsEngine::new(RightsConfig {
+            rules: Some(vec![
+                RightsRule {
+                    name: Some("all".into()),
+                    r#match: RuleMatch {
+                        server_groups: Some(vec!["105".into()]),
+                        uids: None,
+                    },
+                    allow: Some(vec!["*".into()]),
+                    deny: Some(vec!["stop".into()]),
+                    scope: None,
+                },
+                RightsRule {
+                    name: Some("voice-deny".into()),
+                    r#match: RuleMatch {
+                        server_groups: Some(vec!["105".into()]),
+                        uids: None,
+                    },
+                    allow: None,
+                    deny: Some(vec!["moveall".into()]),
+                    scope: Some(Scope::Voice),
+                },
+            ]),
+            ..Default::default()
+        });
+        assert!(!e.can(&officer(), "stop", Scope::Chat));
+        assert!(e.can(&officer(), "play", Scope::Chat));
+        assert!(e.can(&officer(), "moveall", Scope::Chat));
+        assert!(!e.can(&officer(), "moveall", Scope::Voice));
     }
 
     #[test]

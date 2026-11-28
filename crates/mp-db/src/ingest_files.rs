@@ -25,6 +25,21 @@ impl FileDropStore<'_> {
         FileDropStore { db }
     }
 
+    pub fn has_key(&self, key: &str) -> bool {
+        self.db
+            .with_conn(|conn| {
+                let found: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM ingested_files WHERE key = ?1",
+                        rusqlite::params![key],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                Ok(found.is_some())
+            })
+            .unwrap_or(false)
+    }
+
     pub fn record(&self, key: &str, name: &str, kind: &str, result: &str) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -88,7 +103,11 @@ pub fn format_ingest_status(enabled: bool, rows: &[IngestedFile]) -> String {
             format!("{icon} {} — {}", r.name, r.result)
         })
         .collect();
-    format!("File drop is {state}; last {}:\n{}", rows.len(), lines.join("\n"))
+    format!(
+        "File drop is {state}; last {}:\n{}",
+        rows.len(),
+        lines.join("\n")
+    )
 }
 
 #[cfg(test)]

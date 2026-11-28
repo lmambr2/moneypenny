@@ -48,6 +48,7 @@ fn mcp_disabled() -> Response {
         .into_response()
 }
 
+#[allow(clippy::result_large_err)]
 fn authenticate(st: &AppState, auth: Option<&str>) -> Result<(), Response> {
     if !st.mcp.enabled {
         return Err(mcp_disabled());
@@ -213,7 +214,7 @@ async fn jsonrpc_tools_call(
     if name.is_empty() {
         return jsonrpc_error(id, -32602, "name is required".into(), wants_sse(headers));
     }
-    if !st.mcp.tool_names().iter().any(|n| *n == name) {
+    if !st.mcp.tool_names().contains(&name) {
         return jsonrpc_error(
             id,
             -32602,
@@ -350,7 +351,7 @@ async fn call_tool(
         ))
         .into_response();
     }
-    if !st.mcp.tool_names().iter().any(|n| *n == name) {
+    if !st.mcp.tool_names().contains(&name) {
         return Json(err_envelope(
             "UNKNOWN_TOOL",
             format!("Unknown tool '{name}'"),
@@ -650,8 +651,8 @@ async fn dispatch_mcp(
                 Some(json!({
                     "configured": enabled,
                     "available": enabled,
-                    "vectorDbUrl": st.config.vector_db_url,
-                    "embeddingModel": st.config.embedding_model,
+                    "vectorDbUrl": st.read_config().vector_db_url,
+                    "embeddingModel": st.read_config().embedding_model,
                 })),
                 bot_id,
                 started,
@@ -1218,8 +1219,8 @@ fn tool_desc(name: &str) -> &'static str {
         "music_resume" => "Resume paused playback.",
         "music_ban" => "Ban a track from search/auto-DJ. High-impact: confirm:true.",
         "music_unban" => "Remove a track from the playback ban list.",
-        "music_stop" => "Stop playback (admin). High-impact: confirm:true.",
-        "music_clear" => "Clear the queue and stop (admin). High-impact: confirm:true.",
+        "music_stop" => "Stop playback (admin).",
+        "music_clear" => "Clear the queue and stop (admin).",
         "music_volume" => "Set playback volume 0–100 (admin).",
         "music_mode" => "Set queue play mode: seq | loop | random | rloop (admin).",
         "music_history" => "Recent play history for the bot.",

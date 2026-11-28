@@ -80,21 +80,23 @@
 
 <script setup lang="ts">
 import { Icon } from '@iconify/vue';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import CoverArt from './components/CoverArt.vue';
 import Navbar from './components/Navbar.vue';
 import Player from './components/Player.vue';
 import Queue from './components/Queue.vue';
 import Toast from './components/Toast.vue';
+import { useSession } from './composables/useSession.js';
 import { useWebSocket } from './composables/useWebSocket.js';
 import { usePlayerStore } from './stores/player.js';
 
 const playerStore = usePlayerStore();
+const session = useSession();
 const theme = computed(() => playerStore.theme);
 const route = useRoute();
 const router = useRouter();
-const { connect } = useWebSocket();
+const { connect, disconnect } = useWebSocket();
 const currentSong = computed(() => playerStore.currentSong);
 const mobileVolume = computed(() => playerStore.activeBot?.volume ?? 30);
 const mobileMode = computed(() => playerStore.activeBot?.playMode ?? 'seq');
@@ -144,11 +146,24 @@ function cycleMobileMode() {
   playerStore.setMode(nextMode);
 }
 
+watch(
+  () => session.isAuthenticated.value,
+  (authed) => {
+    if (authed) {
+      connect();
+      void playerStore.fetchBots();
+    } else {
+      disconnect();
+    }
+  },
+  { immediate: true },
+);
+
 onMounted(() => {
   playerStore.loadTheme();
-  connect();
-  playerStore.fetchBots();
-  syncTimer = setInterval(() => playerStore.syncElapsed(), 3000);
+  syncTimer = setInterval(() => {
+    if (session.isAuthenticated.value) playerStore.syncElapsed();
+  }, 3000);
   mobileRaf = requestAnimationFrame(updateMobileProgress);
 });
 

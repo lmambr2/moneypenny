@@ -13,16 +13,17 @@ pub const HARNESS_SAFE_TOOLS: &[&str] = &[
     "skip",
     "pause",
     "resume",
-    "now_playing",
-];
-
-pub const HARNESS_DANGEROUS_TOOLS: &[&str] = &[
     "stop",
     "set_volume",
     "move_client",
-    "move_all_clients",
     "delegate_to_agent",
+    "now_playing",
+    "list_library_docs",
+    "read_library_doc",
+    "edit_library_doc",
 ];
+
+pub const HARNESS_DANGEROUS_TOOLS: &[&str] = &["move_all_clients"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessToolDecision {
@@ -56,7 +57,7 @@ pub fn decide_harness_tool(
             format!("tool not allowed: {tool_name}")
         } else {
             format!(
-                "tool blocked by harness safety policy (enable allowDangerous for stop/vol/move): {tool_name}"
+                "tool blocked by harness safety policy (enable allowDangerous for stop/vol/move/library edit): {tool_name}"
             )
         };
         return HarnessToolDecision::Block { reason };
@@ -85,19 +86,34 @@ mod tests {
     }
 
     #[test]
-    fn stop_blocked_without_dangerous() {
-        match decide_harness_tool("stop", false, false, None) {
+    fn stop_volume_and_library_edit_follow_rank_without_dangerous() {
+        for tool in [
+            "stop",
+            "set_volume",
+            "move_client",
+            "delegate_to_agent",
+            "read_library_doc",
+            "list_library_docs",
+            "edit_library_doc",
+        ] {
+            assert_eq!(
+                decide_harness_tool(tool, false, false, None),
+                HarnessToolDecision::Execute,
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_all_clients_requires_dangerous() {
+        match decide_harness_tool("move_all_clients", false, false, None) {
             HarnessToolDecision::Block { reason } => {
                 assert!(reason.contains("allowDangerous"));
             }
             other => panic!("{other:?}"),
         }
-    }
-
-    #[test]
-    fn stop_ok_with_dangerous() {
         assert_eq!(
-            decide_harness_tool("stop", false, true, None),
+            decide_harness_tool("move_all_clients", false, true, None),
             HarnessToolDecision::Execute
         );
     }

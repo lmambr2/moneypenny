@@ -67,7 +67,7 @@ pub async fn voice_test(
     };
     let speak = body.speak.unwrap_or(false);
     let prefix = executor.prefix.clone();
-    let aliases = st.config.command_aliases.clone();
+    let aliases = st.read_config().command_aliases.clone();
     let db = Arc::clone(&st.db);
     let brain = Arc::clone(&st.brain);
     let rag = st.rag.clone();
@@ -132,13 +132,12 @@ pub async fn voice_test(
         .await;
 
     let mut aired = false;
-    if speak {
-        if let (Some(audio), Some(speech)) = (turn.tts_audio.as_deref(), st.speech.as_ref()) {
+    if speak
+        && let (Some(audio), Some(speech)) = (turn.tts_audio.as_deref(), st.speech.as_ref()) {
             let hold = mp_voice::voice_reply_clears_saved_music(turn.reply.as_deref());
             speech.speak(audio, "wav", hold);
             aired = speech.is_speaking() || hold;
         }
-    }
 
     Json(json!({
         "transcript": transcript,

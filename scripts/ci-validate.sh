@@ -4,7 +4,7 @@
 # require a live TeamSpeak server unless --live is passed.
 #
 # Usage:
-#   ./scripts/ci-validate.sh              # preflight + doctrine + voice mock
+#   ./scripts/ci-validate.sh              # rust + web + preflight + doctrine + voice mock
 #   ./scripts/ci-validate.sh --live       # also run phase0 detached (needs TS6)
 #   ./scripts/ci-validate.sh --voice-only
 #
@@ -14,7 +14,7 @@
 #   2  doctrine sync test failed
 #   3  voice smoke failed
 #   4  phase0 live validation failed / timed out
-#   5  biome lint or tsc failed
+#   5  rust or web lint/build/test gate failed
 
 set -euo pipefail
 
@@ -25,7 +25,6 @@ LIVE=0
 PHASE0_ONLY=0
 VOICE_ONLY=0
 DOCTRINE_ONLY=0
-VOICE_MOCK=1
 PHASE0_TIMEOUT="${PHASE0_TIMEOUT:-180}"
 
 usage() {
@@ -41,8 +40,6 @@ Options:
   --voice-only      Only voice sidecar smoke (stt-mock by default)
   --timeout SEC     Phase 0 detached timeout (default 180)
   -h, --help
-
-  (Removed: --sherpa — legacy Moonshine/Kokoro path deleted in V2.)
 EOF
 }
 
@@ -52,10 +49,6 @@ while [[ $# -gt 0 ]]; do
     --phase0-only) PHASE0_ONLY=1; shift ;;
     --doctrine-only) DOCTRINE_ONLY=1; shift ;;
     --voice-only) VOICE_ONLY=1; shift ;;
-    --sherpa)
-      echo "error: --sherpa removed (V2). Voice CI uses stt-mock; product is Whisper+Piper." >&2
-      exit 2
-      ;;
     --timeout) PHASE0_TIMEOUT="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -75,13 +68,23 @@ fail_live=0
 echo "=== Moneypenny CI Validate ==="
 echo
 
-# Lint/format/types gate (fast; always when not a single-purpose flag run)
+# Rust + Vue gate (fast; always when not a single-purpose flag run)
 if [ "$run_all" -eq 1 ]; then
-  echo "--- Biome + typecheck ---"
-  if (cd "$ROOT/bot" && npx biome check . && npx tsc --noEmit); then
-    echo "OK: biome + tsc"
+  echo "--- Rust clippy + workspace tests ---"
+  if cargo clippy --manifest-path "$ROOT/crates/Cargo.toml" --workspace --all-targets -- -D warnings \
+     && cargo test --manifest-path "$ROOT/crates/Cargo.toml" --workspace; then
+    echo "OK: rust clippy + tests"
   else
-    echo "FAIL: biome or tsc" >&2
+    echo "FAIL: rust clippy or tests" >&2
+    exit 5
+  fi
+  echo
+
+  echo "--- Web (Vue 3) lint + test + build ---"
+  if (cd "$ROOT/bot/web" && npm run lint && npm test && npm run build); then
+    echo "OK: web lint + test + build"
+  else
+    echo "FAIL: web lint, test, or build" >&2
     exit 5
   fi
   echo

@@ -96,6 +96,7 @@ impl CommandExecutor {
         if cmd.args.is_empty() {
             return format!("Usage: {}add <song name>", self.prefix);
         }
+        self.station.note_user_intent();
         let Some(track) = self
             .station
             .search_first_flags_async(&cmd.args, &cmd.flags)
@@ -139,6 +140,7 @@ impl CommandExecutor {
         if cmd.args.is_empty() {
             return format!("Usage: {}playnext <song name>", self.prefix);
         }
+        self.station.note_user_intent();
         let Some(track) = self
             .station
             .search_first_flags_async(&cmd.args, &cmd.flags)
@@ -476,8 +478,8 @@ impl CommandExecutor {
             )
             .to_lowercase()
             .contains(&q)
-        }) {
-            if bl.remove(&hit.track_key) {
+        })
+            && bl.remove(&hit.track_key) {
                 let label = [hit.name.as_deref(), hit.artist.as_deref()]
                     .into_iter()
                     .flatten()
@@ -493,7 +495,6 @@ impl CommandExecutor {
                     }
                 );
             }
-        }
         format!("Not on ban list: {arg}. Try {p}ban list.")
     }
 
@@ -630,7 +631,9 @@ impl CommandExecutor {
             &format!("{p}reindex [source.md] — Re-embed doctrine"),
             "",
             "Radio",
-            &format!("{p}radio [on|off|status|ops <profile>] — Autonomous DJ (local seed)"),
+            &format!(
+                "{p}radio [on|off|status|ops <profile>|prewarm] — Autonomous DJ (local seed)"
+            ),
             "",
             &format!("{p}mute <nick|clid> · {p}kick <nick|clid> — Channel moderation"),
             &format!("{p}help — This message"),
@@ -748,10 +751,11 @@ mod tests {
         let ex = CommandExecutor::new(st.clone(), "!");
         let out = ex.execute(&cmd("play", "titanium")).await.unwrap();
         assert!(out.starts_with("Now playing:"), "{out}");
-        let q = st.queue.lock().unwrap();
-        assert_eq!(q.get_mode(), PlayMode::Sequential);
-        assert_eq!(q.size(), 1);
-        drop(q);
+        {
+            let q = st.queue.lock().unwrap();
+            assert_eq!(q.get_mode(), PlayMode::Sequential);
+            assert_eq!(q.size(), 1);
+        }
         let skip = ex.execute(&cmd("skip", "ignored-query")).await.unwrap();
         assert_eq!(skip, "Queue is empty");
         assert!(!skip.starts_with('!'));
@@ -886,19 +890,21 @@ mod tests {
         let ex = CommandExecutor::new(st.clone(), "!");
         let pl = ex.execute(&cmd("playlist", "mix")).await.unwrap();
         assert!(pl.contains("Loaded 2 songs"), "{pl}");
-        let q = st.queue.lock().unwrap();
-        assert_eq!(q.size(), 2);
-        assert_eq!(q.get_mode(), PlayMode::Sequential);
-        drop(q);
+        {
+            let q = st.queue.lock().unwrap();
+            assert_eq!(q.size(), 2);
+            assert_eq!(q.get_mode(), PlayMode::Sequential);
+        }
 
         let al = ex.execute(&cmd("album", "rock")).await.unwrap();
         assert!(al.contains("Loaded"), "{al}");
 
         let ar = ex.execute(&cmd("artist", "Unknown")).await.unwrap();
         assert!(ar.contains("Artist mode"), "{ar}");
-        let q = st.queue.lock().unwrap();
-        assert_eq!(q.get_mode(), PlayMode::Loop);
-        drop(q);
+        {
+            let q = st.queue.lock().unwrap();
+            assert_eq!(q.get_mode(), PlayMode::Loop);
+        }
 
         let ly = ex.execute(&cmd("lyrics", "")).await.unwrap();
         assert!(ly.contains("No lyrics") || ly.contains("Nothing"), "{ly}");

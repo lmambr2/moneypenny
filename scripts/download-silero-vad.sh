@@ -5,11 +5,7 @@
 # A/B-ing model end-pointing, which is the suspected fix for commands being
 # mis-segmented while music plays under the speaker.
 #
-# Also requires the runtime, which is deliberately NOT a package.json
-# dependency (large native module, RK3588 is the primary target):
-#
-#   cd bot && npm i onnxruntime-node
-#
+# Note: requires an ONNX runtime backend when enabled in the future.
 # Then set voice.vadBackend=silero and voice.vadModelPath to the printed path.
 set -euo pipefail
 
@@ -53,4 +49,3 @@ mv "$MODEL_PATH.tmp" "$MODEL_PATH"
 echo "OK: $MODEL_PATH ($(wc -c <"$MODEL_PATH") bytes)"
 echo
 echo "Enable with:  voice.vadBackend=silero  voice.vadModelPath=$MODEL_PATH"
-echo "Runtime dep:  cd bot && npm i onnxruntime-node"

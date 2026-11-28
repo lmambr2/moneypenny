@@ -5,19 +5,31 @@ export function useWebSocket() {
   const connected = ref(false);
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let manualClose = false;
 
   function connect() {
+    manualClose = false;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${protocol}//${window.location.host}/ws`;
 
-    ws = new WebSocket(url);
+    const sock = new WebSocket(url);
+    ws = sock;
 
-    ws.onopen = () => {
+    sock.onopen = () => {
+      if (ws !== sock) return;
       connected.value = true;
-      console.log('WebSocket connected');
     };
 
-    ws.onmessage = (event) => {
+    sock.onmessage = (event) => {
+      if (ws !== sock) return;
       const data = JSON.parse(event.data);
       const store = usePlayerStore();
 
@@ -40,7 +52,7 @@ export function useWebSocket() {
           store.updateBotStatus(data.botId, data.status);
           break;
         case 'botDisconnected':
-          // Bot disconnected from TS3 but still exists — update status, don't remove
+          // Bot disconnected from TS6 but still exists — update status, don't remove
           if (data.status) {
             store.updateBotStatus(data.botId, data.status);
           } else {
@@ -66,20 +78,31 @@ export function useWebSocket() {
       }
     };
 
-    ws.onclose = () => {
-      connected.value = false;
-      // Reconnect after 3 seconds
-      reconnectTimer = setTimeout(connect, 3000);
+    sock.onclose = () => {
+      if (ws === sock) {
+        ws = null;
+        connected.value = false;
+      }
+      if (!manualClose) {
+        reconnectTimer = setTimeout(connect, 3000);
+      }
     };
 
-    ws.onerror = () => {
-      ws?.close();
+    sock.onerror = () => {
+      sock.close();
     };
   }
 
   function disconnect() {
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    ws?.close();
+    manualClose = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const sock = ws;
+    ws = null;
+    connected.value = false;
+    sock?.close();
   }
 
   onUnmounted(disconnect);

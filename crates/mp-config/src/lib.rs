@@ -35,17 +35,9 @@ pub const BCRYPT_COST: u32 = 12;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub const DEFAULT_WEB_PORT: u16 = 3000;
 
-/// Station default genre blocklist (`music/genre-block.ts`).
-pub const DEFAULT_MUSIC_BLOCKED_GENRES: &[&str] = &[
-    "rap",
-    "hip hop",
-    "hip-hop",
-    "hiphop",
-    "r&b",
-    "rnb",
-    "r and b",
-    "rhythm and blues",
-];
+/// Default genre blocklist is empty so missing config does not invent a ban list.
+/// Operator overrides in `config.json` (`musicBlockedGenres`) are preserved as-is.
+pub const DEFAULT_MUSIC_BLOCKED_GENRES: &[&str] = &[];
 
 fn default_session_prefix() -> String {
     "Session /".into()
@@ -119,6 +111,11 @@ pub struct BotConfig {
     pub llm_fallback_url: String,
     #[serde(default)]
     pub llm_fallback_model: String,
+    /// Hermes (or another OpenAI-compatible analyst). Empty leaves `!analyst` unconfigured.
+    #[serde(default)]
+    pub llm_delegate_url: String,
+    #[serde(default)]
+    pub llm_delegate_model: String,
     #[serde(default)]
     pub llm_system_prompt: String,
     #[serde(default = "default_llm_temperature")]
@@ -155,6 +152,10 @@ pub struct BotConfig {
     pub harness_intent_allow_dangerous: bool,
     #[serde(default = "default_true")]
     pub poke_commands_enabled: bool,
+    #[serde(default)]
+    pub file_drop_enabled: bool,
+    #[serde(default = "default_file_drop_poll_sec")]
+    pub file_drop_poll_sec: u64,
     #[serde(default = "default_music_opus")]
     pub music_opus_bitrate_kbps: u32,
     #[serde(default = "default_blocked_genres")]
@@ -222,6 +223,30 @@ pub struct VoiceConfig {
     /// `energy` or `silero` (HTTP sidecar / energy fallback). Node default silero.
     #[serde(default = "default_vad_backend")]
     pub vad_backend: String,
+    /// `cascaded` or `duplex`. Production stays cascaded until duplex-rtf.sh exits 0.
+    #[serde(default = "default_voice_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub duplex_url: String,
+    #[serde(default = "default_duplex_watch")]
+    pub duplex_watch: String,
+    #[serde(default = "default_duplex_voice")]
+    pub duplex_voice: String,
+    #[serde(default = "default_duplex_fallback")]
+    pub duplex_fallback: String,
+}
+
+fn default_voice_mode() -> String {
+    "cascaded".into()
+}
+fn default_duplex_watch() -> String {
+    "gated".into()
+}
+fn default_duplex_voice() -> String {
+    "NATF2".into()
+}
+fn default_duplex_fallback() -> String {
+    "cascaded".into()
 }
 
 fn default_vad_backend() -> String {
@@ -233,11 +258,7 @@ pub const KARAOKE_DUCK_VOLUME: u32 = 80;
 pub const MIN_LISTEN_WINDOW_MS: u64 = 15_000;
 
 pub fn normalize_duck_music_volume(raw: Option<u32>) -> u32 {
-    let duck = match raw {
-        None | Some(2) | Some(20) | Some(25) => DEFAULT_DUCK_MUSIC_VOLUME,
-        Some(v) => v,
-    };
-    duck.min(100)
+    raw.unwrap_or(DEFAULT_DUCK_MUSIC_VOLUME).min(100)
 }
 
 pub fn effective_duck_volume(karaoke_mode: bool, duck_music_volume: u32) -> u32 {
@@ -278,6 +299,9 @@ fn default_trust_proxy_hops() -> u32 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_file_drop_poll_sec() -> u64 {
+    30
 }
 fn default_music_opus() -> u32 {
     64
@@ -348,6 +372,11 @@ impl Default for VoiceConfig {
             listen_window_ms: 15_000,
             text_wake_fallback: true,
             vad_backend: default_vad_backend(),
+            mode: default_voice_mode(),
+            duplex_url: String::new(),
+            duplex_watch: default_duplex_watch(),
+            duplex_voice: default_duplex_voice(),
+            duplex_fallback: default_duplex_fallback(),
         }
     }
 }
@@ -402,6 +431,51 @@ pub struct FormatClockSpec {
     pub wheel: Vec<WheelSlot>,
 }
 
+/// Tag filters for a radio profile. Same shape as `!selecttracks` JSON.
+/// Inactive (every field empty) does not replace seed queries.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioTagSelect {
+    #[serde(default)]
+    pub mood: Vec<String>,
+    #[serde(default)]
+    pub genre_any: Vec<String>,
+    #[serde(default)]
+    pub subgenre_any: Vec<String>,
+    #[serde(default)]
+    pub bpm_min: Option<f64>,
+    #[serde(default)]
+    pub bpm_max: Option<f64>,
+    #[serde(default)]
+    pub musical_key: Option<String>,
+    #[serde(default)]
+    pub energy_min: Option<f64>,
+    #[serde(default)]
+    pub energy_max: Option<f64>,
+    #[serde(default)]
+    pub rating_min: Option<f64>,
+    #[serde(default)]
+    pub limit: Option<f64>,
+}
+
+impl RadioTagSelect {
+    pub fn is_active(&self) -> bool {
+        !self.mood.is_empty()
+            || !self.genre_any.is_empty()
+            || !self.subgenre_any.is_empty()
+            || self.bpm_min.is_some()
+            || self.bpm_max.is_some()
+            || self
+                .musical_key
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.energy_min.is_some()
+            || self.energy_max.is_some()
+            || self.rating_min.is_some()
+            || self.limit.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RadioMusic {
@@ -415,6 +489,9 @@ pub struct RadioMusic {
     /// Target share of the pool from non-local sources (0–1). Default ⅔.
     #[serde(default = "default_seed_external_ratio")]
     pub seed_external_ratio: f64,
+    /// When set and active, auto-DJ plays this pool and does not mix YouTube seeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<RadioTagSelect>,
 }
 
 impl Default for RadioMusic {
@@ -424,6 +501,7 @@ impl Default for RadioMusic {
             shuffle: true,
             seed_sources: default_seed_sources(),
             seed_external_ratio: default_seed_external_ratio(),
+            select: None,
         }
     }
 }
@@ -460,6 +538,37 @@ pub struct RadioProfile {
 pub struct QuietWindow {
     pub from: String,
     pub to: String,
+}
+
+/// Play-count cooldown for auto-DJ. A song at `max_plays` inside
+/// `cooldown_hours` is skipped on the next restock. A manual play still works.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoDjRepeat {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_auto_dj_max_plays")]
+    pub max_plays: u32,
+    #[serde(default = "default_auto_dj_cooldown_hours")]
+    pub cooldown_hours: f64,
+}
+
+impl Default for AutoDjRepeat {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_plays: default_auto_dj_max_plays(),
+            cooldown_hours: default_auto_dj_cooldown_hours(),
+        }
+    }
+}
+
+fn default_auto_dj_max_plays() -> u32 {
+    1
+}
+
+fn default_auto_dj_cooldown_hours() -> f64 {
+    12.0
 }
 
 /// Node `RadioConfig` (`bot/src/radio/types.ts`). Off by default.
@@ -504,6 +613,9 @@ pub struct RadioConfig {
     pub time_check_timezones: Vec<String>,
     #[serde(default)]
     pub analyzer: RadioAnalyzer,
+    /// Node `radio.autoDjRepeat`. Live lobby config is 1 play / 24h.
+    #[serde(default)]
+    pub auto_dj_repeat: AutoDjRepeat,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -610,6 +722,7 @@ impl Default for RadioConfig {
             station_id_lines: Vec::new(),
             time_check_timezones: Vec::new(),
             analyzer: RadioAnalyzer::default(),
+            auto_dj_repeat: AutoDjRepeat::default(),
         }
     }
 }
@@ -634,6 +747,8 @@ impl Default for BotConfig {
             llm_model: String::new(),
             llm_fallback_url: String::new(),
             llm_fallback_model: String::new(),
+            llm_delegate_url: String::new(),
+            llm_delegate_model: String::new(),
             llm_system_prompt: String::new(),
             llm_temperature: 0.2,
             embedding_url: String::new(),
@@ -652,6 +767,8 @@ impl Default for BotConfig {
             recordings_enabled: false,
             harness_intent_allow_dangerous: false,
             poke_commands_enabled: true,
+            file_drop_enabled: false,
+            file_drop_poll_sec: default_file_drop_poll_sec(),
             music_opus_bitrate_kbps: 64,
             music_blocked_genres: default_blocked_genres(),
             auto_follow_enabled: false,
@@ -754,14 +871,13 @@ pub fn save_config_merge(path: &Path, patch: &Value) -> Result<()> {
         return Err(ConfigError::NotObject);
     }
     merge_json_objects(&mut root, patch);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-    }
     let pretty = serde_json::to_string_pretty(&root)?;
     let tmp = match path.file_name() {
         Some(n) => path.with_file_name(format!("{}.tmp", n.to_string_lossy())),
@@ -782,7 +898,8 @@ fn json_object() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
-fn merge_json_objects(dst: &mut Value, patch: &Value) {
+/// Deep-merge object keys. Arrays and scalars replace. Unknown keys on `dst` stay.
+pub fn merge_json_objects(dst: &mut Value, patch: &Value) {
     let Some(patch_obj) = patch.as_object() else {
         *dst = patch.clone();
         return;
@@ -824,38 +941,31 @@ pub fn load_config(path: &Path) -> Result<BotConfig> {
 }
 
 fn apply_env(cfg: &mut BotConfig) {
-    if let Ok(v) = std::env::var("BIND_ADDRESS") {
-        if !v.is_empty() {
+    if let Ok(v) = std::env::var("BIND_ADDRESS")
+        && !v.is_empty() {
             cfg.bind_address = v;
         }
-    }
-    if let Ok(v) = std::env::var("BOT_WEB_PORT") {
-        if let Ok(p) = v.parse() {
+    if let Ok(v) = std::env::var("BOT_WEB_PORT")
+        && let Ok(p) = v.parse() {
             cfg.web_port = p;
         }
-    }
-    if cfg.llm_url.is_empty() {
-        if let Ok(v) = std::env::var("RKLLAMA_URL") {
+    if cfg.llm_url.is_empty()
+        && let Ok(v) = std::env::var("RKLLAMA_URL") {
             cfg.llm_url = v;
         }
-    }
-    if cfg.llm_model.is_empty() {
-        if let Ok(v) = std::env::var("RKLLAMA_MODEL") {
+    if cfg.llm_model.is_empty()
+        && let Ok(v) = std::env::var("RKLLAMA_MODEL") {
             cfg.llm_model = v;
         }
-    }
-    if cfg.embedding_url.is_empty() {
-        if let Ok(v) = std::env::var("EMBEDDING_URL") {
+    if cfg.embedding_url.is_empty()
+        && let Ok(v) = std::env::var("EMBEDDING_URL") {
             cfg.embedding_url = v;
         }
-    }
-    if cfg.vector_db_url.is_empty() {
-        if let Ok(v) = std::env::var("VECTOR_DB_URL") {
-            if !v.is_empty() {
+    if cfg.vector_db_url.is_empty()
+        && let Ok(v) = std::env::var("VECTOR_DB_URL")
+            && !v.is_empty() {
                 cfg.vector_db_url = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("RAG_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -876,20 +986,16 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.llm_enabled = false;
         }
     }
-    if cfg.llm_url.is_empty() {
-        if let Ok(v) = std::env::var("LLM_URL") {
-            if !v.is_empty() {
+    if cfg.llm_url.is_empty()
+        && let Ok(v) = std::env::var("LLM_URL")
+            && !v.is_empty() {
                 cfg.llm_url = v;
             }
-        }
-    }
-    if cfg.llm_model.is_empty() {
-        if let Ok(v) = std::env::var("LLM_MODEL") {
-            if !v.is_empty() {
+    if cfg.llm_model.is_empty()
+        && let Ok(v) = std::env::var("LLM_MODEL")
+            && !v.is_empty() {
                 cfg.llm_model = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("VOICE_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -898,25 +1004,20 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.voice.enabled = false;
         }
     }
-    if cfg.voice.stt_url.is_empty() {
-        if let Ok(v) = std::env::var("STT_URL") {
-            if !v.is_empty() {
+    if cfg.voice.stt_url.is_empty()
+        && let Ok(v) = std::env::var("STT_URL")
+            && !v.is_empty() {
                 cfg.voice.stt_url = v;
             }
-        }
-    }
-    if cfg.voice.tts_url.is_empty() {
-        if let Ok(v) = std::env::var("TTS_URL") {
-            if !v.is_empty() {
+    if cfg.voice.tts_url.is_empty()
+        && let Ok(v) = std::env::var("TTS_URL")
+            && !v.is_empty() {
                 cfg.voice.tts_url = v;
             }
-        }
-    }
-    if let Ok(v) = std::env::var("TTS_VOICE") {
-        if !v.is_empty() {
+    if let Ok(v) = std::env::var("TTS_VOICE")
+        && !v.is_empty() {
             cfg.voice.tts_voice = v;
         }
-    }
     if let Ok(v) = std::env::var("RADIO_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -925,13 +1026,11 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.radio.enabled = false;
         }
     }
-    if cfg.mempalace_url.is_empty() {
-        if let Ok(v) = std::env::var("MEMPALACE_URL") {
-            if !v.is_empty() {
+    if cfg.mempalace_url.is_empty()
+        && let Ok(v) = std::env::var("MEMPALACE_URL")
+            && !v.is_empty() {
                 cfg.mempalace_url = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("KG_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -946,33 +1045,27 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.mempalace_enabled = true;
         }
     }
-    if cfg.sc_org_status_url.is_empty() {
-        if let Ok(v) = std::env::var("SC_ORG_STATUS_URL") {
-            if !v.is_empty() {
+    if cfg.sc_org_status_url.is_empty()
+        && let Ok(v) = std::env::var("SC_ORG_STATUS_URL")
+            && !v.is_empty() {
                 cfg.sc_org_status_url = v;
             }
-        }
-    }
-    if cfg.sc_org_name.is_empty() {
-        if let Ok(v) = std::env::var("SC_ORG_NAME") {
-            if !v.is_empty() {
+    if cfg.sc_org_name.is_empty()
+        && let Ok(v) = std::env::var("SC_ORG_NAME")
+            && !v.is_empty() {
                 cfg.sc_org_name = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("YOUTUBE_SAVE_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
             cfg.youtube_save_enabled = true;
         }
     }
-    if cfg.stream_bridge_url.is_empty() {
-        if let Ok(v) = std::env::var("STREAM_BRIDGE_URL") {
-            if !v.is_empty() {
+    if cfg.stream_bridge_url.is_empty()
+        && let Ok(v) = std::env::var("STREAM_BRIDGE_URL")
+            && !v.is_empty() {
                 cfg.stream_bridge_url = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("ROAST_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -998,7 +1091,11 @@ mod tests {
         let empty: BotConfig = serde_json::from_str("{}").unwrap();
         assert!(empty.rights_enabled);
         assert_eq!(c.music_opus_bitrate_kbps, 64);
-        assert!(c.music_blocked_genres.iter().any(|g| g == "rap"));
+        assert!(c.music_blocked_genres.is_empty());
+        assert_eq!(normalize_duck_music_volume(None), DEFAULT_DUCK_MUSIC_VOLUME);
+        assert_eq!(normalize_duck_music_volume(Some(2)), 2);
+        assert_eq!(normalize_duck_music_volume(Some(20)), 20);
+        assert_eq!(normalize_duck_music_volume(Some(25)), 25);
         assert!(!c.voice.enabled);
         assert_eq!(c.voice.watchword, "moneypenny");
         assert_eq!(c.voice.energy_threshold, 200.0);
@@ -1017,6 +1114,24 @@ mod tests {
     fn missing_file_is_defaults() {
         let cfg = load_config(Path::new("/no/such/config.json")).unwrap();
         assert_eq!(cfg.web_port, 3000);
+    }
+
+    #[test]
+    fn radio_music_select_round_trip() {
+        let music: RadioMusic = serde_json::from_str(
+            r#"{"seedQueries":["rock"],"select":{"bpmMax":110,"mood":["calm"]}}"#,
+        )
+        .unwrap();
+        let sel = music.select.clone().unwrap();
+        assert!(sel.is_active());
+        assert_eq!(sel.bpm_max, Some(110.0));
+        assert_eq!(sel.mood, vec!["calm".to_string()]);
+        let back = serde_json::to_value(&music).unwrap();
+        assert_eq!(back["select"]["bpmMax"], 110.0);
+        assert_eq!(back["select"]["mood"][0], "calm");
+        let bare: RadioMusic = serde_json::from_str("{}").unwrap();
+        assert!(bare.select.is_none());
+        assert!(!RadioTagSelect::default().is_active());
     }
 
     #[test]

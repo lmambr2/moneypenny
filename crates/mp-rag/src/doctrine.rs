@@ -12,7 +12,8 @@ use crate::error::Result;
 
 pub const MAX_DOCTRINE_FILE_BYTES: usize = 15 * 1024 * 1024;
 
-pub const DEFAULT_DOCTRINE_TEMPLATE: &str = "---\nclassification: unclassified\ntags: []\n---\n\n# Title\n\nBody markdown…\n";
+pub const DEFAULT_DOCTRINE_TEMPLATE: &str =
+    "---\nclassification: unclassified\ntags: []\n---\n\n# Title\n\nBody markdown…\n";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,8 +53,11 @@ impl DoctrineStore {
         {
             return None;
         }
-        let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-        if parts.is_empty() || parts.iter().any(|p| *p == "..") {
+        let parts: Vec<&str> = raw
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.is_empty() || parts.contains(&"..") {
             return None;
         }
         Some(parts.join("/"))
@@ -61,11 +65,10 @@ impl DoctrineStore {
 
     pub fn normalize_source(input: &str) -> String {
         let raw = input.replace('\\', "/").trim().to_string();
-        if raw.to_ascii_lowercase().ends_with(".md")
+        if raw.is_empty()
+            || raw.to_ascii_lowercase().ends_with(".md")
             || raw.to_ascii_lowercase().ends_with(".markdown")
         {
-            raw
-        } else if raw.is_empty() {
             raw
         } else {
             format!("{raw}.md")
@@ -85,13 +88,11 @@ impl DoctrineStore {
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
-        if p.exists() {
-            if let Ok(existing) = fs::read_to_string(&p) {
-                if existing == content {
+        if p.exists()
+            && let Ok(existing) = fs::read_to_string(&p)
+                && existing == content {
                     return Ok(Some(source));
                 }
-            }
-        }
         fs::write(&p, content)?;
         Ok(Some(source))
     }
@@ -195,11 +196,10 @@ fn walk_md(root: &Path, dir: &Path, out: &mut Vec<String>) {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if name.ends_with(".md") || name.ends_with(".markdown") {
-                if let Ok(rel) = path.strip_prefix(root) {
+            if (name.ends_with(".md") || name.ends_with(".markdown"))
+                && let Ok(rel) = path.strip_prefix(root) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }
-            }
         }
     }
 }

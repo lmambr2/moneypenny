@@ -15,9 +15,7 @@ fn main() {
 #[cfg(feature = "tsclient-rs")]
 #[tokio::main]
 async fn main() {
-    let msg = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "!queue".into());
+    let msg = std::env::args().nth(1).unwrap_or_else(|| "!queue".into());
     if let Err(e) = send(&msg).await {
         eprintln!("chat send failed: {e}");
         std::process::exit(1);
@@ -38,10 +36,12 @@ async fn send(msg: &str) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{host}:{port}");
     println!("chat → {addr} nick={nick} msg={msg}");
     let identity = tsclient_rs::generateIdentity(8);
-    let mut opts = ClientOptions::default();
-    opts.server_password = std::env::var("TS6_SERVER_PASSWORD")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let opts = ClientOptions {
+        server_password: std::env::var("TS6_SERVER_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        ..Default::default()
+    };
     let mut client = Client::new(identity, addr, nick, opts);
     tokio::time::timeout(Duration::from_secs(20), client.connect()).await??;
     let _ = tokio::time::timeout(Duration::from_secs(10), client.wait_connected(None)).await;

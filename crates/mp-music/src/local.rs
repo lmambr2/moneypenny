@@ -4,7 +4,7 @@
 //! Local library. `safe_resolve` is the security boundary: realpath must stay
 //! under MUSIC_DIR (F-1/F-3). Public ids are SHA-1 of the real path (F-2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,36 @@ pub enum DeleteSongError {
     NotFound,
     Forbidden,
     Io(String),
+}
+
+fn query_matches(query_lower: &str, track: &Track) -> bool {
+    let q = query_lower.trim();
+    if q.is_empty() {
+        return true;
+    }
+    track.title.to_lowercase().contains(q)
+        || track.artist.to_lowercase().contains(q)
+        || track.album.to_lowercase().contains(q)
+}
+
+fn take_random(items: &mut Vec<Track>, limit: usize) -> Vec<Track> {
+    if items.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    if items.len() <= limit {
+        return std::mem::take(items);
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    for i in 0..limit {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = i + (seed as usize) % (items.len() - i);
+        items.swap(i, j);
+    }
+    items.truncate(limit);
+    std::mem::take(items)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -78,6 +108,7 @@ pub struct LocalProvider {
     deferred_hours: Arc<Mutex<Option<f64>>>,
     enrich_gen: Arc<AtomicU64>,
     enrich_sched: Arc<Mutex<Option<EnrichSched>>>,
+    #[allow(clippy::type_complexity)]
     id3_during: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
 }
 
@@ -166,86 +197,14 @@ fn save_id3_cache(path: &Path, cache: &HashMap<String, CachedMeta>) {
 struct Id3Shared {
     songs: Arc<Mutex<Vec<IndexedSong>>>,
     cache_path: PathBuf,
-    clock: Arc<Mutex<Option<crate::enrich::CivilClock>>>,
     parses: Arc<AtomicUsize>,
     tag_db: Arc<Mutex<Option<Arc<mp_db::Database>>>>,
-    deferred: Arc<Mutex<Option<f64>>>,
     epoch: Arc<AtomicU64>,
-    sched: Arc<Mutex<Option<EnrichSched>>>,
+    #[allow(clippy::type_complexity)]
     during_parse: Arc<Mutex<Option<Box<dyn Fn() + Send>>>>,
 }
 
 impl Id3Shared {
-    fn now(&self) -> crate::enrich::CivilClock {
-        self.clock
-            .lock()
-            .expect("clock")
-            .unwrap_or_else(crate::enrich::civil_now)
-    }
-
-    fn schedule(&self, wait_ms: u64, fire: Box<dyn FnOnce() + Send>) {
-        if let Some(custom) = self.sched.lock().expect("sched").clone() {
-            custom(wait_ms, fire);
-            return;
-        }
-        std::thread::Builder::new()
-            .name("mp-id3-night".into())
-            .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                fire();
-            })
-            .ok();
-    }
-
-    fn arm_for_open(&self) {
-        let now = self.now();
-        let wait = crate::enrich::ms_until_window_opens(&now, crate::enrich::NIGHT_INDEX_WINDOW);
-        let hours = wait as f64 / 3_600_000.0;
-        *self.deferred.lock().expect("defer") = Some(hours);
-        tracing::info!(hours, "ID3 enrich deferred until the night window");
-        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let shared = self.clone();
-        self.schedule(
-            wait as u64,
-            Box::new(move || {
-                if shared.epoch.load(Ordering::SeqCst) != epoch {
-                    return;
-                }
-                let now = shared.now();
-                if crate::enrich::id3_enrich_due(&now, crate::enrich::NIGHT_INDEX_WINDOW) {
-                    *shared.deferred.lock().expect("defer") = None;
-                    let started = shared.epoch.load(Ordering::SeqCst);
-                    if shared.parse_now() && shared.epoch.load(Ordering::SeqCst) == started {
-                        shared.arm_after_close();
-                    }
-                } else {
-                    shared.arm_for_open();
-                }
-            }),
-        );
-    }
-
-    fn arm_after_close(&self) {
-        let now = self.now();
-        if !crate::enrich::id3_enrich_due(&now, crate::enrich::NIGHT_INDEX_WINDOW) {
-            self.arm_for_open();
-            return;
-        }
-        let wait =
-            crate::enrich::ms_until_window_closes(&now, crate::enrich::NIGHT_INDEX_WINDOW) + 60_000;
-        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let shared = self.clone();
-        self.schedule(
-            wait as u64,
-            Box::new(move || {
-                if shared.epoch.load(Ordering::SeqCst) != epoch {
-                    return;
-                }
-                shared.arm_for_open();
-            }),
-        );
-    }
-
     /// Returns false when a newer index started during the pass. That pass must
     /// not save or arm, or it cancels the newer timer and writes a stale cache.
     fn parse_now(&self) -> bool {
@@ -277,12 +236,11 @@ impl Id3Shared {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            if let Some(hit) = cache.get(&id) {
-                if hit.mtime_ms > 0 && (hit.mtime_ms - mtime).abs() < 2_000 {
+            if let Some(hit) = cache.get(&id)
+                && hit.mtime_ms > 0 && (hit.mtime_ms - mtime).abs() < 2_000 {
                     continue;
                 }
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Some(bytes) = crate::enrich::read_id3v2_header(&path) else {
                 continue;
             };
             let Some(tags) = crate::enrich::parse_id3v2(&bytes) else {
@@ -315,8 +273,10 @@ impl Id3Shared {
             }
             updates.insert(id.clone(), stored);
             if let (Some(db), Some(genre)) = (db.as_ref(), tags.genre.as_ref()) {
-                let mut patch = mp_db::TrackTags::default();
-                patch.genre = Some(genre.clone());
+                let patch = mp_db::TrackTags {
+                    genre: Some(genre.clone()),
+                    ..Default::default()
+                };
                 let _ = db.tags().upsert(&id, &patch, mp_db::TagSource::Embedded);
             }
         }
@@ -391,13 +351,6 @@ impl LocalProvider {
 
     pub fn id3_deferred_hours(&self) -> Option<f64> {
         *self.deferred_hours.lock().expect("defer")
-    }
-
-    fn now_civil(&self) -> crate::enrich::CivilClock {
-        self.clock
-            .lock()
-            .expect("clock")
-            .unwrap_or_else(crate::enrich::civil_now)
     }
 
     pub fn music_dir(&self) -> &Path {
@@ -693,6 +646,36 @@ impl LocalProvider {
         matches.into_iter().take(limit).collect()
     }
 
+    /// Random matches, skipping `exclude` while anything else is left.
+    /// An empty query samples the whole library. `search` stays walk-order
+    /// for typed lookups; auto-DJ must not keep the first filenames.
+    pub fn sample(&self, query: &str, limit: usize, exclude: &HashSet<String>) -> Vec<Track> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        self.ensure_indexed();
+        let q = query.to_lowercase();
+        let songs = self.songs.lock().expect("songs");
+        let mut fresh = Vec::new();
+        let mut stale = Vec::new();
+        for song in songs.iter() {
+            if !query_matches(&q, &song.track) {
+                continue;
+            }
+            if exclude.contains(&song.track.id) {
+                stale.push(song.track.clone());
+            } else {
+                fresh.push(song.track.clone());
+            }
+        }
+        drop(songs);
+        let mut out = take_random(&mut fresh, limit);
+        if out.len() < limit {
+            out.extend(take_random(&mut stale, limit - out.len()));
+        }
+        out
+    }
+
     pub fn resolve_input(&self, input: &str) -> Option<ResolveHit> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -858,10 +841,8 @@ impl LocalProvider {
     }
 
     fn apply_id3(&self) {
-        // A newer index cancels a timer armed by the previous pass.
+        // A newer index cancels a pass started by the previous index.
         self.enrich_gen.fetch_add(1, Ordering::SeqCst);
-        let now = self.now_civil();
-        let due = crate::enrich::id3_enrich_due(&now, crate::enrich::NIGHT_INDEX_WINDOW);
         let cache = load_id3_cache(&self.id3_cache_path);
         {
             let mut songs = self.songs.lock().expect("songs");
@@ -880,39 +861,20 @@ impl LocalProvider {
                 }
             }
         }
-        if !due {
-            self.arm_night_enrich();
-            return;
-        }
         *self.deferred_hours.lock().expect("defer") = None;
         let shared = self.share_id3();
-        let started = shared.epoch.load(Ordering::SeqCst);
-        if shared.parse_now() && shared.epoch.load(Ordering::SeqCst) == started {
-            shared.arm_after_close();
-        }
+        shared.parse_now();
     }
 
     fn share_id3(&self) -> Id3Shared {
         Id3Shared {
             songs: Arc::clone(&self.songs),
             cache_path: self.id3_cache_path.clone(),
-            clock: Arc::clone(&self.clock),
             parses: Arc::clone(&self.id3_parses),
             tag_db: Arc::clone(&self.tag_db),
-            deferred: Arc::clone(&self.deferred_hours),
             epoch: Arc::clone(&self.enrich_gen),
-            sched: Arc::clone(&self.enrich_sched),
             during_parse: Arc::clone(&self.id3_during),
         }
-    }
-
-    /// Sleep until 02:00, then parse. Same role as Node `armNightEnrich`.
-    fn arm_night_enrich(&self) {
-        self.share_id3().arm_for_open();
-    }
-
-    fn arm_after_id3_window(&self) {
-        self.share_id3().arm_after_close();
     }
 
     pub fn refresh(&self) -> usize {
@@ -1208,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn night_window_parses_id3_and_day_uses_the_cache() {
+    fn id3_enriches_immediately_at_any_hour_and_reuses_cache() {
         let dir = std::env::temp_dir().join(format!(
             "mp-id3-{}",
             std::time::SystemTime::now()
@@ -1219,84 +1181,36 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("a.mp3"),
-            id3_file("Night Title", "Owl", "Moon", "Ambient"),
-        )
-        .unwrap();
-        let db = Arc::new(mp_db::Database::open_in_memory().unwrap());
-        let night = LocalProvider::new(&dir);
-        night.set_clock(Some(crate::enrich::CivilClock::at(2026, 9, 12, 3, 0, 0)));
-        night.set_tag_db(Some(Arc::clone(&db)));
-        night.refresh();
-        assert_eq!(night.id3_parse_count(), 1);
-        assert!(night.id3_deferred_hours().is_none());
-        let song = night.search("Owl", 5).into_iter().next().unwrap();
-        assert_eq!(song.title, "Night Title");
-        assert_eq!(song.artist, "Owl");
-        assert_eq!(song.album, "Moon");
-        let tags = db.tags().get(&song.id).unwrap().unwrap();
-        assert_eq!(tags.genre.as_deref(), Some("Ambient"));
-
-        let day = LocalProvider::new(&dir);
-        day.set_clock(Some(crate::enrich::CivilClock::at(2026, 9, 12, 15, 0, 0)));
-        day.set_tag_db(Some(db));
-        let armed_wait = Arc::new(Mutex::new(None::<u64>));
-        let armed_slot = Arc::clone(&armed_wait);
-        day.set_enrich_scheduler(move |wait, _fire| {
-            *armed_slot.lock().expect("arm") = Some(wait);
-        });
-        day.refresh();
-        assert_eq!(day.id3_parse_count(), 0);
-        assert_eq!(armed_wait.lock().unwrap().unwrap(), 11 * 3_600_000);
-        let hours = day.id3_deferred_hours().unwrap();
-        assert!(hours > 10.0, "{hours}");
-        let cached = day.search("Owl", 5).into_iter().next().unwrap();
-        assert_eq!(cached.title, "Night Title");
-        assert_eq!(cached.artist, "Owl");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn afternoon_refresh_parses_when_the_night_timer_fires() {
-        let dir = std::env::temp_dir().join(format!(
-            "mp-id3-arm-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("a.mp3"),
-            id3_file("Night Title", "Owl", "Moon", "Ambient"),
+            id3_file("Day Title", "Owl", "Moon", "Ambient"),
         )
         .unwrap();
         let db = Arc::new(mp_db::Database::open_in_memory().unwrap());
         let day = LocalProvider::new(&dir);
         day.set_clock(Some(crate::enrich::CivilClock::at(2026, 9, 12, 15, 0, 0)));
         day.set_tag_db(Some(Arc::clone(&db)));
-        let armed = Arc::new(Mutex::new(None::<(u64, Box<dyn FnOnce() + Send>)>));
-        let slot = Arc::clone(&armed);
-        day.set_enrich_scheduler(move |wait, fire| {
-            *slot.lock().expect("arm") = Some((wait, fire));
-        });
         day.refresh();
-        assert_eq!(day.id3_parse_count(), 0);
-        assert!(day.search("Owl", 1).is_empty());
-        let (wait, fire) = armed.lock().expect("arm").take().expect("timer armed");
-        assert_eq!(wait, 11 * 3_600_000);
-        day.set_clock(Some(crate::enrich::CivilClock::at(2026, 9, 13, 3, 0, 0)));
-        fire();
-        assert_eq!(day.id3_parse_count(), 1, "night timer did not parse");
+        assert_eq!(day.id3_parse_count(), 1);
+        assert!(day.id3_deferred_hours().is_none());
         let song = day.search("Owl", 5).into_iter().next().unwrap();
-        assert_eq!(song.title, "Night Title");
+        assert_eq!(song.title, "Day Title");
         assert_eq!(song.artist, "Owl");
+        assert_eq!(song.album, "Moon");
         let tags = db.tags().get(&song.id).unwrap().unwrap();
         assert_eq!(tags.genre.as_deref(), Some("Ambient"));
+
+        // Second provider picks up cached metadata without reparsing unchanged files.
+        let cached_provider = LocalProvider::new(&dir);
+        cached_provider.set_tag_db(Some(db));
+        cached_provider.refresh();
+        assert_eq!(cached_provider.id3_parse_count(), 0);
+        let cached = cached_provider.search("Owl", 5).into_iter().next().unwrap();
+        assert_eq!(cached.title, "Day Title");
+        assert_eq!(cached.artist, "Owl");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn stale_parse_does_not_arm_over_a_newer_refresh() {
+    fn newer_refresh_supersedes_stale_parse() {
         let dir = std::env::temp_dir().join(format!(
             "mp-id3-stale-{}",
             std::time::SystemTime::now()
@@ -1311,26 +1225,11 @@ mod tests {
         )
         .unwrap();
         let day = Arc::new(LocalProvider::new(&dir));
-        day.set_clock(Some(crate::enrich::CivilClock::at(2026, 9, 12, 15, 0, 0)));
-        let arms = Arc::new(Mutex::new(Vec::<(u64, Box<dyn FnOnce() + Send>)>::new()));
-        let slot = Arc::clone(&arms);
-        day.set_enrich_scheduler(move |wait, fire| {
-            slot.lock().expect("arm").push((wait, fire));
-        });
         let hooked = Arc::clone(&day);
         day.set_during_id3_parse(move || {
             hooked.refresh();
         });
         day.refresh();
-        assert_eq!(arms.lock().unwrap().len(), 1);
-        day.set_clock(Some(crate::enrich::CivilClock::at(2026, 9, 13, 3, 0, 0)));
-        let (_, fire) = arms.lock().unwrap().pop().expect("afternoon arm");
-        fire();
-        assert_eq!(
-            arms.lock().unwrap().len(),
-            1,
-            "stale parse armed an extra timer"
-        );
         assert_eq!(day.id3_parse_count(), 1);
         let raw = std::fs::read_to_string(dir.join(".moneypenny-id3.json")).unwrap();
         assert!(raw.contains("Night Title"), "{raw}");

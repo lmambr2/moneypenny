@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # bot/src + bot/web
+          # bot/web Vue SPA
           - language: javascript-typescript
             build-mode: none
           # services/* sidecars (piper-tts, stt-*, bridges)

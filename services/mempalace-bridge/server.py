@@ -42,8 +42,13 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, body: dict) -> 
 
 
 def _read_json(handler: BaseHTTPRequestHandler) -> dict:
-    length = int(handler.headers.get("Content-Length", "0") or "0")
-    if length <= 0:
+    try:
+        length = int(handler.headers.get("Content-Length", "0") or "0")
+    except ValueError as e:
+        raise ValueError("invalid Content-Length") from e
+    if length < 0 or length > 2 * 1024 * 1024:
+        raise ValueError("invalid or oversized Content-Length")
+    if length == 0:
         return {}
     raw = handler.rfile.read(length)
     return json.loads(raw.decode("utf-8"))
@@ -139,7 +144,7 @@ def _list_facts(user_id: str, limit: int = 15) -> list[dict]:
         )
 
     rows.sort(key=lambda r: r.get("filedAt") or "", reverse=True)
-    return rows[: max(1, min(limit, 50))]
+    return rows[: max(1, min(limit, 200))]
 
 
 def _search_facts(user_id: str, query: str, limit: int = 5) -> list[dict]:
@@ -152,7 +157,7 @@ def _search_facts(user_id: str, query: str, limit: int = 5) -> list[dict]:
         palace_path=PALACE_PATH,
         wing=WING,
         room=room,
-        n_results=max(1, min(limit, 20)),
+        n_results=max(1, min(limit, 50)),
     )
     if out.get("error"):
         return []
@@ -185,7 +190,7 @@ def _parse_kg_tags(text: str) -> dict:
 
     out: dict = {"fact": text.strip()}
     for key, pat in (
-        ("subject", r"@subject:([^|]+)"),
+        ("subject", r"@subject:([^@|]+)"),
         ("validFrom", r"@from:(\d{4}-\d{2}-\d{2})"),
         ("validUntil", r"@until:(\d{4}-\d{2}-\d{2})"),
         ("diary", r"@diary:(intel|logistics)"),
@@ -280,7 +285,7 @@ def _search_kg(query: str, as_of: str | None = None, limit: int = 8) -> list[dic
             palace_path=PALACE_PATH,
             wing=WING,
             room=room,
-            n_results=max(1, min(limit * 2, 20)),
+            n_results=max(1, min(limit * 2, 50)),
         )
         if out.get("error"):
             continue
@@ -289,36 +294,45 @@ def _search_kg(query: str, as_of: str | None = None, limit: int = 8) -> list[dic
             if not text:
                 continue
             tags = _parse_kg_tags(text)
-            if not _kg_active_at(tags.get("validFrom"), tags.get("validUntil"), ref):
+            meta = hit.get("metadata") or {}
+            valid_from = tags.get("validFrom") or (meta.get("valid_from") or None)
+            valid_until = tags.get("validUntil") or (meta.get("valid_until") or None)
+            if not _kg_active_at(valid_from, valid_until, ref):
                 continue
             hits.append(
                 {
                     "fact": tags.get("fact") or text,
-                    "drawerId": hit.get("metadata", {}).get("id") or hit.get("drawer_id"),
+                    "drawerId": meta.get("id") or hit.get("drawer_id"),
                     "score": hit.get("bm25_score"),
-                    "diary": tags.get("diary") or diary,
-                    "subject": tags.get("subject"),
+                    "diary": tags.get("diary") or (meta.get("diary") or None) or diary,
+                    "subject": tags.get("subject") or (meta.get("subject") or None),
                 }
             )
     hits.sort(key=lambda h: h.get("score") or 0, reverse=True)
-    return hits[: max(1, min(limit, 20))]
+    return hits[: max(1, min(limit, 50))]
 
 
 def _forget_fact(user_id: str, index: int | None = None, forget_all: bool = False) -> dict:
     from mempalace.palace import get_collection
 
     _ensure_palace()
-    facts = _list_facts(user_id, limit=100)
-    if not facts:
-        return {"ok": True, "removed": 0}
-
     col = get_collection(PALACE_PATH, create=False)
     if forget_all:
-        ids = [f["drawerId"] for f in facts if f.get("drawerId")]
-        if ids:
+        total_removed = 0
+        while True:
+            facts = _list_facts(user_id, limit=50)
+            ids = [f["drawerId"] for f in facts if f.get("drawerId")]
+            if not ids:
+                break
             col.delete(ids=ids)
-        return {"ok": True, "removed": len(ids)}
+            total_removed += len(ids)
+            if len(ids) < 50:
+                break
+        return {"ok": True, "removed": total_removed}
 
+    facts = _list_facts(user_id, limit=50)
+    if not facts:
+        return {"ok": True, "removed": 0}
     if index is None or index < 1 or index > len(facts):
         return {"ok": False, "error": "invalid index"}
     drawer_id = facts[index - 1].get("drawerId")

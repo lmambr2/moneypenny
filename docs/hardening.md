@@ -11,12 +11,10 @@ session tokens stored only as SHA-256; parameterized SQL; session cookie
 
 ## Done / built-in
 
-- **Non-root container.** `bot/Dockerfile` is a multi-stage build that ships a
-  slim runtime running as the unprivileged `moneypenny` user (uid 1000).
+- **Non-root container.** `crates/Dockerfile` is a 3-stage build that ships a
+  slim Debian runtime running as the unprivileged `moneypenny` user (uid 1000).
 - **Read-only root filesystem.** In `docker-compose.yml` the bot runs with
   `read_only: true`, `cap_drop: [ALL]`, and `security_opt: [no-new-privileges]`.
-  The Rust overlay (`docker-compose.rust.yml`) uses the same uid 1000 / `cap_drop`
-  / read-only rootfs.
   All mutable state (SQLite DB, logs, avatars, **and `config.json`**) lives under
   the single writable `/app/data` volume; scratch goes to `tmpfs` (`/tmp`,
   `~/.cache`).
@@ -31,7 +29,7 @@ session tokens stored only as SHA-256; parameterized SQL; session cookie
 - **Trusted proxy hop count.** `trustProxyHops` (default 1) limits how many
   rightmost `X-Forwarded-For` entries rate limits trust. Only enable
   `trustProxy` when the edge proxy **overwrites** XFF; never set hops higher
-  than your real chain (`bot/src/web/middleware/client-ip.ts`).
+  than your real chain (`crates/mp-http/src/session.rs`).
 - **ACE-Step host publish.** `docker-compose.ace-step.yml` defaults to
   `127.0.0.1:${ACE_STEP_PORT}:7865` (`ACE_STEP_PUBLISH` override for LAN).
 - **Harness intent safety.** Stop/volume/move tools blocked unless
@@ -51,13 +49,13 @@ The bot core runs under `--profile core`. Add profiles as needed — each is a s
 | Profile | Services | When |
 |---------|----------|------|
 | `core` | `bot` | Always |
-| `npu` / `ollama` | `rkllama` / `ollama` | On-device LLM |
-| `rag` | `qdrant` | Document RAG / doctrine |
-| `voice-edge` / `voice-server` | `stt-whisper`, `piper-tts` | Dual-track Whisper + Piper |
+| `ollama` | `ollama` | Local LLM + embeddings |
+| `rag` | `turbovec` | Document RAG / doctrine |
+| `voice-server` | `stt-whisper`, `piper-tts` | `whisper.cpp` + Piper TTS |
 | `voice-dev` | `stt-mock` | CI / fast dev |
-| `stream` | `tidal-bridge` | Real Tidal playback (`STREAM_BRIDGE_URL`) |
+| `stream` | `tidal-bridge` (+ `spotify-bridge`) | Real Tidal/Spotify playback (`STREAM_BRIDGE_URL`) |
 | `server` | `teamspeak` | Bundled TS6 server |
-| `memory` | MemPalace sidecar | Institutional KG semantic recall |
+| `memory` | `mempalace-bridge` | Institutional KG semantic recall |
 
 See `docker-compose.yml` and `install.sh --help` for the full matrix.
 

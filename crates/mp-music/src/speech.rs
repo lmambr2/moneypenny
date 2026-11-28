@@ -165,11 +165,10 @@ impl ChannelSpeech {
         let saved = g.saved.take();
         g.path = None;
         drop(g);
-        if let Some(parked) = saved {
-            if !restore_parked(&self.station, parked) {
+        if let Some(parked) = saved
+            && !restore_parked(&self.station, parked) {
                 tracing::warn!("tts: restore failed — leaving player idle");
             }
-        }
         TrackEndKind::Tts
     }
 
@@ -191,13 +190,14 @@ fn park_current(station: &MusicStation) -> Option<Parked> {
 fn restore_parked(station: &MusicStation, parked: Parked) -> bool {
     let current = station.queue.lock().ok().and_then(|q| q.current());
     match current {
-        Some(cur) if cur.id == parked.song.id => station.play_song_at(&cur, parked.elapsed),
+        Some(cur) if cur.id == parked.song.id => station.resume_song_at(&cur, parked.elapsed),
         Some(_) => station.play_next().is_some(),
         None => false,
     }
 }
 
 fn write_tts_file(audio: &[u8], format: &str) -> Option<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ext: String = format
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -209,7 +209,9 @@ fn write_tts_file(audio: &[u8], format: &str) -> Option<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("moneypenny-tts-{}-{nanos}", std::process::id()));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("moneypenny-tts-{}-{nanos}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {

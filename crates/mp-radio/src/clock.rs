@@ -55,11 +55,10 @@ impl FormatClock {
         spec: Option<&FormatClockSpec>,
         sources: Vec<BumperSource>,
     ) -> Self {
-        if let Some(spec) = spec {
-            if !spec.wheel.is_empty() {
+        if let Some(spec) = spec
+            && !spec.wheel.is_empty() {
                 return Self::new(spec.wheel.clone());
             }
-        }
         Self::from_every_n(every_n_songs, sources)
     }
 
@@ -74,13 +73,11 @@ impl FormatClock {
     }
 
     pub fn songs_until_non_song(&self) -> Option<u32> {
-        let mut songs = 0u32;
-        for i in 0..self.wheel.len() {
+        for (songs, i) in (0..self.wheel.len()).enumerate() {
             let slot = &self.wheel[(self.cursor + i) % self.wheel.len()];
             if slot.slot != SlotKind::Song {
-                return Some(songs);
+                return Some(songs as u32);
             }
-            songs += 1;
         }
         None
     }
@@ -91,6 +88,10 @@ impl FormatClock {
 
     pub fn len(&self) -> usize {
         self.wheel.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.wheel.is_empty()
     }
 }
 
@@ -187,7 +188,10 @@ mod tests {
 
     #[test]
     fn songs_until_non_song_null_for_all_song() {
-        assert_eq!(FormatClock::from_every_n(0, Vec::new()).songs_until_non_song(), None);
+        assert_eq!(
+            FormatClock::from_every_n(0, Vec::new()).songs_until_non_song(),
+            None
+        );
     }
 
     #[test]

@@ -256,6 +256,7 @@ impl PlaybackBlacklist {
             .unwrap_or(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_key(
         &self,
         track_key: &str,
@@ -314,8 +315,8 @@ impl PlaybackBlacklist {
         self.insert_key(
             track_key, platform, name, artist, reason, created_by, created_at,
         );
-        if let Some(vid) = extract_video_id(track_key) {
-            if vid != track_key {
+        if let Some(vid) = extract_video_id(track_key)
+            && vid != track_key {
                 self.insert_key(
                     &vid,
                     platform.or(Some("youtube")),
@@ -326,9 +327,8 @@ impl PlaybackBlacklist {
                     created_at,
                 );
             }
-        }
-        if let Some(from_name) = embedded_video_id(name.unwrap_or("")) {
-            if from_name != track_key {
+        if let Some(from_name) = embedded_video_id(name.unwrap_or(""))
+            && from_name != track_key {
                 self.insert_key(
                     &from_name,
                     platform.or(Some("youtube")),
@@ -339,12 +339,10 @@ impl PlaybackBlacklist {
                     created_at,
                 );
             }
-        }
-        if let Some(fp) = blacklist_content_key(name, artist) {
-            if fp != track_key {
+        if let Some(fp) = blacklist_content_key(name, artist)
+            && fp != track_key {
                 self.insert_key(&fp, platform, name, artist, reason, created_by, created_at);
             }
-        }
         Ok(BlacklistEntry {
             track_key: track_key.to_string(),
             platform: platform.map(str::to_string),
@@ -378,11 +376,10 @@ impl PlaybackBlacklist {
         }).ok().flatten();
 
         let mut removed = self.delete_key(key);
-        if let Some(vid) = extract_video_id(key) {
-            if vid != key {
+        if let Some(vid) = extract_video_id(key)
+            && vid != key {
                 removed = self.delete_key(&vid) || removed;
             }
-        }
         let (name, artist) = row
             .as_ref()
             .map(|(_, n, a)| (n.clone(), a.clone()))
@@ -429,24 +426,20 @@ impl PlaybackBlacklist {
             if self.has_key(id) {
                 return true;
             }
-            if let Some(vid) = extract_video_id(id) {
-                if vid != id && self.has_key(&vid) {
+            if let Some(vid) = extract_video_id(id)
+                && vid != id && self.has_key(&vid) {
                     return true;
                 }
-            }
         }
-        if let Some(n) = name {
-            if let Some(vid) = embedded_video_id(n) {
-                if self.has_key(&vid) {
+        if let Some(n) = name
+            && let Some(vid) = embedded_video_id(n)
+                && self.has_key(&vid) {
                     return true;
                 }
-            }
-        }
-        if let Some(fp) = blacklist_content_key(name, artist) {
-            if self.has_key(&fp) {
+        if let Some(fp) = blacklist_content_key(name, artist)
+            && self.has_key(&fp) {
                 return true;
             }
-        }
         false
     }
 

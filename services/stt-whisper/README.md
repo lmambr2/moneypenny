@@ -1,16 +1,9 @@
-# stt-whisper — legacy faster-whisper image
+# stt-whisper — faster-whisper fallback image
 
-HTTP contract compatible with `bot/src/voice/stt.ts`.
+HTTP contract compatible with `crates/mp-voice/src/stt.rs`.
 
-**Product dual track** (preferred):
-
-| Edition | Directory | Engine |
-|---------|-----------|--------|
-| SBC | [`../stt-rknn`](../stt-rknn/) | RKNN NPU → faster-whisper fallback |
-| Server | [`../stt-whisper-cpp`](../stt-whisper-cpp/) | whisper.cpp (+ Vulkan) |
-
-This directory remains the **base compose / dev** image (`faster-whisper` only).
-Edition overlays **replace** the `stt-whisper` service build with the track above.
+The primary server image is [`../stt-whisper-cpp`](../stt-whisper-cpp/) (`whisper.cpp` + Vulkan).
+This directory remains the CPU/CUDA `faster-whisper` fallback image.
 See [docs/voice-backends.md](../../docs/voice-backends.md).
 
 ## No KWS

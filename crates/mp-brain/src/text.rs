@@ -80,12 +80,11 @@ fn strip_assistant_noise(text: &str) -> String {
     }
     for label in ["spoken line", "bumper", "announcement"] {
         let prefix = format!("{label}:");
-        if let Some(rest) = t.get(..prefix.len()) {
-            if rest.eq_ignore_ascii_case(&prefix) {
+        if let Some(rest) = t.get(..prefix.len())
+            && rest.eq_ignore_ascii_case(&prefix) {
                 t = t[prefix.len()..].trim().to_string();
                 break;
             }
-        }
     }
     t.trim().to_string()
 }

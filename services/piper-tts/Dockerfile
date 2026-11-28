@@ -16,9 +16,9 @@ RUN set -e; \
     && mkdir -p /opt/piper \
     && tar -xzf /tmp/piper.tar.gz -C /opt/piper \
     && PIPER_BIN="$(find /opt/piper -type f -name piper | head -1)" \
+    && test -n "$PIPER_BIN" \
     && ln -sf "$PIPER_BIN" /usr/local/bin/piper \
-    && rm -f /tmp/piper.tar.gz \
-    || (echo "WARN: piper binary download failed for ${ARCH} — espeak-ng fallback only" && true)
+    && rm -f /tmp/piper.tar.gz
 
 # Canonical product voice: en_GB-cori-medium (British female, medium quality).
 # Also ship the old low southern_english as fallback if request names it.
@@ -50,4 +50,6 @@ EXPOSE 8880
 # Models owned by root; nobody can read them if 644
 RUN chmod -R a+rX /models /app
 USER nobody
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null || exit 1
 CMD ["python3", "-u", "/app/server.py"]

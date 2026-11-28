@@ -413,61 +413,75 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
-    async pause() {
-      if (!this.activeBotId) return;
+    async pause(botId?: string) {
+      const id = botId ?? this.activeBotId;
+      if (!id) return;
       try {
-        // Freeze elapsed at current interpolated value
-        this._setTiming(this.activeBotId, {
-          serverElapsed: this.elapsed,
-          wasPlaying: false,
-        });
-        await api.post(`/api/player/${this.activeBotId}/pause`);
+        if (id === this.activeBotId) {
+          this._setTiming(id, {
+            serverElapsed: this.elapsed,
+            wasPlaying: false,
+          });
+        } else {
+          this._setTiming(id, { wasPlaying: false });
+        }
+        await api.post(`/api/player/${id}/pause`);
       } catch (err) {
         this._handlePlayerError(err);
       }
     },
 
-    async resume() {
-      if (!this.activeBotId) return;
+    async resume(botId?: string) {
+      const id = botId ?? this.activeBotId;
+      if (!id) return;
       try {
-        await api.post(`/api/player/${this.activeBotId}/resume`);
-        this._setTiming(this.activeBotId, {
+        await api.post(`/api/player/${id}/resume`);
+        this._setTiming(id, {
           serverSyncTime: Date.now(),
           wasPlaying: true,
         });
-        setTimeout(() => this.syncElapsed(), 300);
+        if (id === this.activeBotId) {
+          setTimeout(() => this.syncElapsed(), 300);
+        }
       } catch (err) {
         this._handlePlayerError(err);
       }
     },
 
-    async next() {
-      if (!this.activeBotId) return;
+    async next(botId?: string) {
+      const id = botId ?? this.activeBotId;
+      if (!id) return;
       try {
-        await api.post(`/api/player/${this.activeBotId}/next`);
-        this._setTiming(this.activeBotId, { serverElapsed: 0 });
-        this._syncAfterAction();
+        await api.post(`/api/player/${id}/next`);
+        this._setTiming(id, { serverElapsed: 0 });
+        if (id === this.activeBotId) {
+          this._syncAfterAction();
+        }
       } catch (err) {
         this._handlePlayerError(err);
       }
     },
 
-    async prev() {
-      if (!this.activeBotId) return;
+    async prev(botId?: string) {
+      const id = botId ?? this.activeBotId;
+      if (!id) return;
       try {
-        await api.post(`/api/player/${this.activeBotId}/prev`);
-        this._setTiming(this.activeBotId, { serverElapsed: 0 });
-        this._syncAfterAction();
+        await api.post(`/api/player/${id}/prev`);
+        this._setTiming(id, { serverElapsed: 0 });
+        if (id === this.activeBotId) {
+          this._syncAfterAction();
+        }
       } catch (err) {
         this._handlePlayerError(err);
       }
     },
 
-    async stop() {
-      if (!this.activeBotId) return;
+    async stop(botId?: string) {
+      const id = botId ?? this.activeBotId;
+      if (!id) return;
       try {
-        await api.post(`/api/player/${this.activeBotId}/stop`);
-        this._setTiming(this.activeBotId, {
+        await api.post(`/api/player/${id}/stop`);
+        this._setTiming(id, {
           serverElapsed: 0,
           serverSyncTime: 0,
           wasPlaying: false,

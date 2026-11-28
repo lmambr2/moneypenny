@@ -318,9 +318,6 @@ pub fn is_youtube_livestream_radio_title(title: &str) -> bool {
     {
         return true;
     }
-    if t.contains("beats to") {
-        return true;
-    }
     if t.contains("radio") && (t.contains("live") || t.contains("24")) {
         return true;
     }
@@ -338,7 +335,10 @@ fn regex_contains(s: &str, _pat: &str) -> bool {
 fn looks_like_rolling_clock(raw: &str) -> bool {
     // "... 2026-07-12 00:33"
     let b = raw.as_bytes();
-    for i in 0..b.len().saturating_sub(16) {
+    if b.len() < 16 {
+        return false;
+    }
+    for i in 0..=b.len() - 16 {
         if b[i].is_ascii_digit()
             && b.get(i + 4) == Some(&b'-')
             && b.get(i + 7) == Some(&b'-')
@@ -360,7 +360,7 @@ pub fn is_youtube_too_long(duration_sec: u32) -> bool {
 
 pub fn should_block_youtube_song(
     title: &str,
-    duration: u32,
+    _duration: u32,
     is_live: bool,
     policy: YoutubePolicy,
 ) -> bool {
@@ -374,9 +374,6 @@ pub fn should_block_youtube_song(
         return true;
     }
     if is_live {
-        return true;
-    }
-    if policy != YoutubePolicy::Radio && is_youtube_too_long(duration) {
         return true;
     }
     false
@@ -619,8 +616,9 @@ mod tests {
         assert!(!is_youtube_too_long(900));
         assert!(is_youtube_too_long(901));
         assert!(!is_youtube_too_long(0));
-        assert!(should_block_youtube_song(
-            "Normal Song",
+        // Search no longer drops tracks over 15 minutes; explicit plays play whole.
+        assert!(!should_block_youtube_song(
+            "Long Mix or Symphony",
             1200,
             false,
             YoutubePolicy::Search
@@ -652,6 +650,9 @@ mod tests {
         ));
         assert!(is_youtube_livestream_radio_title(
             "synthwave radio beats to chill/game to 2026-07-12 00:33"
+        ));
+        assert!(!is_youtube_livestream_radio_title(
+            "Lo-Fi Beats to Study and Relax"
         ));
         assert!(!is_youtube_livestream_radio_title("Bohemian Rhapsody"));
         assert!(!is_youtube_livestream_radio_title(
