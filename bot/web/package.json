@@ -33,7 +33,7 @@
   "overrides": {
     "brace-expansion": "^5.1.0",
     "glob": "^14.0.6",
-    "minimatch": "^11.0.1"
+    "minimatch": "^11.0.9"
   },
   "allowScripts": {
     "@parcel/watcher": false
