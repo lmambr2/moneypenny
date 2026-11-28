@@ -854,7 +854,7 @@ dependencies = [
  "idna",
  "ipnet",
  "jni",
- "rand 0.10.2",
+ "rand 0.10.4",
  "thiserror",
  "tinyvec",
  "tokio",
@@ -874,7 +874,7 @@ dependencies = [
  "jni",
  "once_cell",
  "prefix-trie",
- "rand 0.10.2",
+ "rand 0.10.4",
  "ring",
  "thiserror",
  "tinyvec",
@@ -899,7 +899,7 @@ dependencies = [
  "ndk-context",
  "once_cell",
  "parking_lot",
- "rand 0.10.2",
+ "rand 0.10.4",
  "resolv-conf",
  "smallvec",
  "system-configuration",
@@ -1440,7 +1440,7 @@ dependencies = [
  "base64",
  "bcrypt",
  "hex",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1505,7 +1505,7 @@ dependencies = [
  "libc",
  "mp-audio",
  "mp-db",
- "rand 0.8.8",
+ "rand 0.10.4",
  "reqwest",
  "rusqlite",
  "serde_json",
@@ -1860,7 +1860,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.2",
+ "rand 0.10.4",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -1931,9 +1931,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
+checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
