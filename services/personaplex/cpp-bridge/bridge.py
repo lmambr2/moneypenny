@@ -182,6 +182,7 @@ def apply_control(body: dict) -> dict:
             try:
                 _state["rtf"] = float(body.get("rtf"))
             except (TypeError, ValueError):
+                # Ignore malformed or non-numeric RTF telemetry updates.
                 pass
     return health_obj()
 

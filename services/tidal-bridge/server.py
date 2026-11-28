@@ -32,6 +32,7 @@ try:
         "LOW": "low", "HIGH": "high", "LOSSLESS": "high_lossless", "HI_RES": "hi_res_lossless",
     }.get(QUALITY, "high_lossless"))
 except Exception:
+    # Fall back to tidalapi's default audio quality when the enum attribute differs.
     pass
 
 
@@ -59,6 +60,7 @@ def _save() -> None:
             try:
                 os.unlink(tmp)
             except OSError:
+                # Best-effort temp file cleanup before re-raising the save failure.
                 pass
             raise
     except Exception as e:
