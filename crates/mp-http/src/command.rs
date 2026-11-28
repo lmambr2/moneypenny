@@ -90,7 +90,9 @@ pub async fn dispatch_command(
         "unrate" => Some(cmd_unrate(db, executor, subject)),
         "vote" => Some(executor.station.cast_vote(&subject.uid, listeners).await),
         "selecttracks" => Some(cmd_selecttracks(db, executor, &parsed.args).await),
-        "ships" | "hangar" => Some(cmd_ships(db, rights, subject, scope, &parsed.args)),
+        "ships" | "hangar" => {
+            Some(cmd_ships(db, rag, rights, subject, scope, &parsed.args).await)
+        }
         "session" => Some(cmd_session(&parsed.args, session).await),
         "ingeststatus" => Some(cmd_ingest(db)),
         "intsum" | "aar" => Some(
@@ -104,7 +106,8 @@ pub async fn dispatch_command(
             )
             .await,
         ),
-        "generate" => Some("ACE-Step music generation is not ported on the Rust bot.".into()),
+        "generate" => Some(cmd_generate(executor, &subject.uid, &parsed.args).await),
+        "lyrics" => Some(cmd_lyrics(executor).await),
         "reindex" => Some(cmd_reindex(rag, &parsed.args).await),
         "radio" => Some(cmd_radio(radio, &executor.prefix, parsed).await),
         "roast" => Some(cmd_roast(roast).await),
@@ -653,18 +656,735 @@ fn rotate_tag_keys(executor: &CommandExecutor, keys: &[String]) -> Vec<String> {
     )
 }
 
-fn cmd_ships(
+const SHIPS_HELP: &str = "\
+Hangar commands:
+  !ships / !ships list — your hangar
+  !ships add <name> [xN][, name…] — add (catalog fuzzy match)
+  !ships remove <name> [xN] — remove qty
+  !ships set <name>, … — replace your hangar
+  !ships clear — empty your hangar
+  !ships have <name> — do you own it?
+  !ships lookup <ship> — SC Wiki lookup
+  !ships claim <CODE> — claim a Ship_List callsign hangar (e.g. GCV)
+  !ships link <CODE> — set your callsign without moving ships
+Colonel / Chairman (ships.org):
+  !ships org — org summary
+  !ships org who <ship> — who owns this hull
+  !ships org of <nick|CODE|uid> — one hangar
+  !ships org list — all hangars
+  !ships add|remove|set|clear for <target> … — edit another's hangar
+  !ships import — seed from doctrine Ship_List.md
+  !ships export — rewrite & ingest secret Ship_List.md from hangar DB";
+
+async fn cmd_ships(
     db: &Database,
+    rag: Option<&mp_rag::RagRuntime>,
     rights: Option<&RightsEngine>,
     subject: &Subject,
     scope: Scope,
     args: &str,
 ) -> String {
+    let raw = args.trim();
     let org_ok = rights.is_none_or(|e| e.can(subject, "ships.org", scope));
-    match db.hangar().handle(args, &subject.uid, org_ok) {
-        Ok(msg) => msg,
-        Err(e) => format!("Hangar failed: {e}"),
+    let hangar = db.hangar();
+
+    if raw.eq_ignore_ascii_case("help") {
+        return SHIPS_HELP.into();
     }
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let head = parts.first().copied().unwrap_or("").to_ascii_lowercase();
+
+    if head == "org" {
+        if !org_ok {
+            return "○ That needs Colonel or Chairman (ships.org).".into();
+        }
+        return ships_org_subcommand(&hangar, &parts[1..]);
+    }
+
+    if head == "import" {
+        if !org_ok {
+            return "○ That needs Colonel or Chairman (ships.org).".into();
+        }
+        return ships_import(&hangar, rag);
+    }
+
+    if head == "export" {
+        if !org_ok {
+            return "○ That needs Colonel or Chairman (ships.org).".into();
+        }
+        return ships_export(&hangar, rag).await;
+    }
+
+    if head == "lookup" || head == "wiki" {
+        let q = parts[1..].join(" ");
+        let q = q.trim();
+        if q.is_empty() {
+            return "Usage: !ships lookup <ship or item name>".into();
+        }
+        let wiki = &mp_economy::clients().sc_wiki;
+        if !wiki.is_enabled() {
+            return "SC Wiki lookups are disabled (ECONOMY_SCWIKI=0).".into();
+        }
+        return match wiki.enrich(q).await {
+            Some(snippet) => snippet,
+            None => format!("No SC Wiki entry found for '{q}'."),
+        };
+    }
+
+    // `!ships add|remove|set|clear for <target> …`
+    if matches!(head.as_str(), "add" | "remove" | "rm" | "del" | "set" | "clear")
+        && parts
+            .get(1)
+            .is_some_and(|p| p.eq_ignore_ascii_case("for"))
+    {
+        if !org_ok {
+            return "○ Editing another hangar needs Colonel or Chairman (ships.org).".into();
+        }
+        let Some(target_tok) = parts.get(2).copied() else {
+            return format!("Usage: !ships {head} for <nick|CODE|uid> …");
+        };
+        let Some((owner_key, label)) = resolve_hangar_target(&hangar, target_tok) else {
+            return format!("Couldn't resolve hangar target '{target_tok}'.");
+        };
+        let rest = parts.get(3..).map(|s| s.join(" ")).unwrap_or_default();
+        return match head.as_str() {
+            "clear" => match hangar.clear_ships(&owner_key) {
+                Ok(n) => format!("Cleared {n} hull type(s) for {label}."),
+                Err(e) => format!("Hangar failed: {e}"),
+            },
+            "add" => ships_add(&hangar, &owner_key, &label, &rest).await,
+            "remove" | "rm" | "del" => ships_remove(&hangar, &owner_key, &label, &rest).await,
+            "set" => ships_set(&hangar, &owner_key, &label, &rest).await,
+            _ => SHIPS_HELP.into(),
+        };
+    }
+
+    if subject.uid.trim().is_empty() {
+        return "Couldn't identify you — nothing saved.".into();
+    }
+    let self_profile = match hangar.ensure_uid_profile(&subject.uid, subject.nickname.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return format!("Hangar failed: {e}"),
+    };
+    let self_key = self_profile.owner_key;
+
+    match head.as_str() {
+        "" | "list" | "ls" | "mine" | "hangar" => format_hangar_list(&hangar, &self_key, "Your hangar"),
+        "clear" => match hangar.clear_ships(&self_key) {
+            Ok(n) if n > 0 => format!("Cleared your hangar ({n} hull type(s))."),
+            Ok(_) => "Your hangar was already empty.".into(),
+            Err(e) => format!("Hangar failed: {e}"),
+        },
+        "add" => ships_add(&hangar, &self_key, "your hangar", &parts[1..].join(" ")).await,
+        "remove" | "rm" | "del" => {
+            ships_remove(&hangar, &self_key, "your hangar", &parts[1..].join(" ")).await
+        }
+        "set" => ships_set(&hangar, &self_key, "your hangar", &parts[1..].join(" ")).await,
+        "have" | "has" => ships_have(&hangar, &self_key, &parts[1..].join(" ")),
+        "claim" => {
+            let code = parts.get(1).copied().unwrap_or("").trim();
+            if code.is_empty() {
+                return "Usage: !ships claim <CALLSIGN>  (e.g. !ships claim GCV)".into();
+            }
+            ships_claim(&hangar, &subject.uid, subject.nickname.as_deref(), code)
+        }
+        "link" => {
+            let code = parts.get(1).copied().unwrap_or("").trim();
+            if code.is_empty() {
+                return "Usage: !ships link <CALLSIGN>".into();
+            }
+            let cs = code.to_ascii_uppercase();
+            match hangar.upsert_profile(
+                &self_key,
+                Some(&subject.uid),
+                Some(&cs),
+                subject.nickname.as_deref(),
+            ) {
+                Ok(()) => format!("Linked callsign **{cs}** to your hangar."),
+                Err(e) => format!("Hangar failed: {e}"),
+            }
+        }
+        _ if parts.len() == 1 => ships_have(&hangar, &self_key, parts[0]),
+        _ => SHIPS_HELP.into(),
+    }
+}
+
+async fn resolve_ship_catalog(hangar: &mp_db::HangarStore<'_>, raw: &str) -> (String, String, bool) {
+    let q = raw.trim();
+    let seed: Vec<String> = mp_economy::SEED_SHIP_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(matched) = mp_economy::fuzzy_best_ship_match(q, &seed, 50) {
+        return (
+            matched.to_string(),
+            mp_db::ship_id_from_name(matched),
+            true,
+        );
+    }
+    let known = hangar.known_ship_names().unwrap_or_default();
+    if let Some(matched) = mp_economy::fuzzy_best_ship_match(q, &known, 65) {
+        let is_catalog = seed.iter().any(|s| s.eq_ignore_ascii_case(matched));
+        return (
+            matched.to_string(),
+            mp_db::ship_id_from_name(matched),
+            is_catalog,
+        );
+    }
+    let wiki_vehicles = mp_economy::clients().sc_wiki.list_vehicle_names().await;
+    if let Some(matched) = mp_economy::fuzzy_best_ship_match(q, &wiki_vehicles, 55) {
+        return (
+            matched.to_string(),
+            mp_db::ship_id_from_name(matched),
+            true,
+        );
+    }
+    let clean: String = q
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    let id = mp_db::ship_id_from_name(&clean);
+    (clean, id, false)
+}
+
+async fn ships_add(
+    hangar: &mp_db::HangarStore<'_>,
+    owner_key: &str,
+    label: &str,
+    rest: &str,
+) -> String {
+    let specs = mp_db::parse_ship_specs(rest);
+    if specs.is_empty() {
+        return "Usage: !ships add <name> [x2][, name…]".into();
+    }
+    let mut added = Vec::new();
+    for (raw_name, qty) in specs {
+        let (name, id, matched) = resolve_ship_catalog(hangar, &raw_name).await;
+        if id.is_empty() {
+            continue;
+        }
+        match hangar.add_ship_detailed(owner_key, &id, &name, qty, None, matched) {
+            Ok(next) => {
+                let tag = if matched { "" } else { " (uncatalogued)" };
+                added.push(format!("{name} ×{next}{tag}"));
+            }
+            Err(e) => return format!("Hangar failed: {e}"),
+        }
+    }
+    if added.is_empty() {
+        return "Nothing valid to add.".into();
+    }
+    format!("Updated {label}: {}.", added.join(", "))
+}
+
+async fn ships_remove(
+    hangar: &mp_db::HangarStore<'_>,
+    owner_key: &str,
+    label: &str,
+    rest: &str,
+) -> String {
+    let specs = mp_db::parse_ship_specs(rest);
+    if specs.is_empty() {
+        return "Usage: !ships remove <name> [x2]".into();
+    }
+    let owned = hangar.list_ships_detailed(owner_key).unwrap_or_default();
+    let owned_names: Vec<String> = owned.iter().map(|r| r.ship_name.clone()).collect();
+    let mut notes = Vec::new();
+    for (raw_name, qty) in specs {
+        let (name, id) = if let Some(hit) = mp_economy::fuzzy_best_ship_match(&raw_name, &owned_names, 55)
+        {
+            (hit.to_string(), mp_db::ship_id_from_name(hit))
+        } else {
+            let (n, id, _) = resolve_ship_catalog(hangar, &raw_name).await;
+            (n, id)
+        };
+        match hangar.remove_ship_qty(owner_key, &id, qty) {
+            Ok(None) => notes.push(format!("no {name}")),
+            Ok(Some(0)) => notes.push(format!("removed {name}")),
+            Ok(Some(next)) => notes.push(format!("{name} now ×{next}")),
+            Err(e) => return format!("Hangar failed: {e}"),
+        }
+    }
+    format!(
+        "Updated {label}: {}.",
+        if notes.is_empty() {
+            "nothing changed".into()
+        } else {
+            notes.join("; ")
+        }
+    )
+}
+
+async fn ships_set(
+    hangar: &mp_db::HangarStore<'_>,
+    owner_key: &str,
+    label: &str,
+    rest: &str,
+) -> String {
+    let specs = mp_db::parse_ship_specs(rest);
+    if specs.is_empty() {
+        return "Usage: !ships set <name> [x2], <name>…".into();
+    }
+    if let Err(e) = hangar.clear_ships(owner_key) {
+        return format!("Hangar failed: {e}");
+    }
+    ships_add(hangar, owner_key, label, rest).await
+}
+
+fn ships_have(hangar: &mp_db::HangarStore<'_>, owner_key: &str, query: &str) -> String {
+    let q = query.trim();
+    if q.is_empty() {
+        return "Usage: !ships have <name>".into();
+    }
+    let rows = match hangar.list_ships_detailed(owner_key) {
+        Ok(r) => r,
+        Err(e) => return format!("Hangar failed: {e}"),
+    };
+    if rows.is_empty() {
+        return "Hangar empty.".into();
+    }
+    let needle = q.to_lowercase();
+    if let Some(row) = rows
+        .iter()
+        .find(|r| r.ship_name.to_lowercase().contains(&needle))
+        .or_else(|| {
+            let names: Vec<String> = rows.iter().map(|r| r.ship_name.clone()).collect();
+            let best = mp_economy::fuzzy_best_ship_match(q, &names, 55)?;
+            rows.iter().find(|r| r.ship_name == best)
+        })
+    {
+        let tag = if row.catalog_matched {
+            "catalog"
+        } else {
+            "uncatalogued"
+        };
+        return format!("Yes — **{}** ×{} ({tag}).", row.ship_name, row.qty);
+    }
+    format!("No — nothing matching '{q}' in hangar.")
+}
+
+fn ships_claim(
+    hangar: &mp_db::HangarStore<'_>,
+    uid: &str,
+    nickname: Option<&str>,
+    code: &str,
+) -> String {
+    let cs = code.trim().to_ascii_uppercase();
+    if cs.is_empty() || cs.len() > 16 || !cs.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return "Invalid callsign code.".into();
+    }
+    let self_p = match hangar.ensure_uid_profile(uid, nickname) {
+        Ok(p) => p,
+        Err(e) => return format!("Hangar failed: {e}"),
+    };
+    let existing = match hangar.get_profile_by_callsign(&cs) {
+        Ok(p) => p,
+        Err(e) => return format!("Hangar failed: {e}"),
+    };
+    let Some(from) = existing else {
+        if let Err(e) = hangar.upsert_profile(&self_p.owner_key, Some(uid), Some(&cs), nickname) {
+            return format!("Hangar failed: {e}");
+        }
+        return format!(
+            "No hangar under **{cs}** yet — callsign linked to you. Add ships with !ships add."
+        );
+    };
+    if let Some(ref owner_uid) = from.uid
+        && owner_uid != uid
+    {
+        return format!(
+            "Callsign **{cs}** is already linked to another member. Ask a Colonel to reassign."
+        );
+    }
+    let moved = match hangar.rekey_owner(&from.owner_key, &self_p.owner_key) {
+        Ok(n) => n,
+        Err(e) => return format!("Hangar failed: {e}"),
+    };
+    if let Err(e) = hangar.upsert_profile(&self_p.owner_key, Some(uid), Some(&cs), nickname) {
+        return format!("Hangar failed: {e}");
+    }
+    if moved > 0 {
+        format!("Claimed **{cs}** — moved {moved} hull type(s) into your hangar.")
+    } else {
+        format!("Linked **{cs}** to your hangar.")
+    }
+}
+
+fn ships_org_subcommand(hangar: &mp_db::HangarStore<'_>, args: &[&str]) -> String {
+    let sub = args
+        .first()
+        .copied()
+        .unwrap_or("summary")
+        .to_ascii_lowercase();
+    match sub.as_str() {
+        "who" => {
+            let q = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            let q = q.trim();
+            if q.is_empty() {
+                return "Usage: !ships org who <ship name>".into();
+            }
+            let hits = match hangar.owners_with_ship(q) {
+                Ok(h) => h,
+                Err(e) => return format!("Hangar failed: {e}"),
+            };
+            if hits.is_empty() {
+                return format!("No hangar entries matching '{q}'.");
+            }
+            let lines: Vec<String> = hits
+                .iter()
+                .take(40)
+                .map(|h| {
+                    let who = format_owner_label(
+                        h.callsign.as_deref(),
+                        h.display_name.as_deref(),
+                        h.uid.as_deref(),
+                        &h.owner_key,
+                    );
+                    format!("• {who}: {} ×{}", h.matched_ship_name, h.ship_qty)
+                })
+                .collect();
+            let more = if hits.len() > 40 {
+                format!("\n… +{} more", hits.len() - 40)
+            } else {
+                String::new()
+            };
+            format!("Org hangars — **{q}**:\n{}{more}", lines.join("\n"))
+        }
+        "of" => {
+            let tok = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            let tok = tok.trim();
+            if tok.is_empty() {
+                return "Usage: !ships org of <nick|CODE|uid>".into();
+            }
+            let Some((owner_key, label)) = resolve_hangar_target(hangar, tok) else {
+                return format!("Couldn't resolve '{tok}'.");
+            };
+            format_hangar_list(hangar, &owner_key, &format!("Hangar — {label}"))
+        }
+        "list" => {
+            let profiles = match hangar.list_profiles() {
+                Ok(p) => p,
+                Err(e) => return format!("Hangar failed: {e}"),
+            };
+            let mut non_empty = Vec::new();
+            for p in profiles {
+                if let Ok(ships) = hangar.list_ships_detailed(&p.owner_key)
+                    && !ships.is_empty()
+                {
+                    let hulls: i64 = ships.iter().map(|s| s.qty).sum();
+                    non_empty.push((p, hulls, ships.len()));
+                }
+            }
+            if non_empty.is_empty() {
+                return "No hangars on file yet. Members: !ships add … or Colonel: !ships import"
+                    .into();
+            }
+            const CAP: usize = 30;
+            let lines: Vec<String> = non_empty
+                .iter()
+                .take(CAP)
+                .map(|(p, hulls, types)| {
+                    let who = format_owner_label(
+                        p.callsign.as_deref(),
+                        p.display_name.as_deref(),
+                        p.uid.as_deref(),
+                        &p.owner_key,
+                    );
+                    format!("• {who} — {hulls} hull(s), {types} type(s)")
+                })
+                .collect();
+            let more = if non_empty.len() > CAP {
+                format!("\n… +{} members", non_empty.len() - CAP)
+            } else {
+                String::new()
+            };
+            format!(
+                "Org hangars ({} members):\n{}{more}",
+                non_empty.len(),
+                lines.join("\n")
+            )
+        }
+        _ => match hangar.handle("org", "", true) {
+            Ok(msg) => msg,
+            Err(e) => format!("Hangar failed: {e}"),
+        },
+    }
+}
+
+fn ships_import(hangar: &mp_db::HangarStore<'_>, rag: Option<&mp_rag::RagRuntime>) -> String {
+    let Some(rag) = rag else {
+        return "Ship_List.md import requires RAG / doctrine directory to be configured.".into();
+    };
+    let Some(md) = rag.doctrine.read_file("Ship_List.md") else {
+        return "Ship_List.md not found under doctrine.".into();
+    };
+    let entries = mp_economy::parse_ship_list_markdown(&md);
+    if entries.is_empty() {
+        return "Ship_List.md had no parseable hangar lines.".into();
+    }
+    let mut codes = std::collections::BTreeSet::new();
+    for e in &entries {
+        codes.insert(e.callsign.to_ascii_uppercase());
+    }
+    // Replace callsign-bucket hangars so re-import is idempotent without touching claimed uid: hangars.
+    for cs in &codes {
+        let key = mp_db::callsign_owner_key(cs);
+        let _ = hangar.clear_ships(&key);
+        let _ = hangar.ensure_callsign_profile(cs);
+    }
+    let mut lines = 0usize;
+    let mut hulls = 0i64;
+    for e in entries {
+        let key = mp_db::callsign_owner_key(&e.callsign);
+        let id = mp_db::ship_id_from_name(&e.ship_name);
+        if id.is_empty() {
+            continue;
+        }
+        let catalog_matched = mp_economy::SEED_SHIP_NAMES
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&e.ship_name));
+        if hangar
+            .add_ship_detailed(
+                &key,
+                &id,
+                &e.ship_name,
+                e.qty,
+                e.notes.as_deref(),
+                catalog_matched,
+            )
+            .is_ok()
+        {
+            lines += 1;
+            hulls += e.qty;
+        }
+    }
+    format!(
+        "Imported **{lines}** line(s) · **{hulls}** hulls · **{}** callsigns from Ship_List.md. \
+         Members: !ships claim <CODE>. Re-import replaces callsign buckets only.",
+        codes.len()
+    )
+}
+
+async fn ships_export(hangar: &mp_db::HangarStore<'_>, rag: Option<&mp_rag::RagRuntime>) -> String {
+    let Some(rag) = rag else {
+        return "Doctrine write path not configured.".into();
+    };
+    let all = match hangar.all_ships_with_profiles() {
+        Ok(r) => r,
+        Err(e) => return format!("Hangar failed: {e}"),
+    };
+    if all.is_empty() {
+        return "No hangar data to export.".into();
+    }
+    let rows: Vec<mp_economy::ShipListExportRow> = all
+        .into_iter()
+        .map(|s| {
+            let cs = s.profile_callsign.unwrap_or_else(|| {
+                if let Some(stripped) = s.owner_key.strip_prefix("cs:") {
+                    stripped.to_string()
+                } else {
+                    s.owner_key
+                        .strip_prefix("uid:")
+                        .unwrap_or(&s.owner_key)
+                        .chars()
+                        .take(6)
+                        .collect()
+                }
+            });
+            mp_economy::ShipListExportRow {
+                callsign: cs,
+                display_name: s.profile_display,
+                ship_name: s.ship_name,
+                qty: s.qty,
+                notes: s.notes,
+            }
+        })
+        .collect();
+    let count = rows.len();
+    let md = mp_economy::generate_ship_list_markdown(&rows, &today_ymd());
+    match mp_rag::ingest_doctrine_doc(&rag.retrieval, &rag.doctrine, "Ship_List.md", &md).await {
+        Ok(doc) => format!(
+            "Wrote & indexed Ship_List.md ({count} hull lines, {} chunks, classification: {}).",
+            doc.chunks, doc.classification
+        ),
+        Err(_) => match rag.doctrine.save_file("Ship_List.md", &md) {
+            Ok(Some(_)) => format!(
+                "Wrote Ship_List.md ({count} hull lines). Run **!reindex** so RAG picks up the secret fleet list."
+            ),
+            Ok(None) => "Refused to write Ship_List.md (invalid path).".into(),
+            Err(e) => format!("Failed to write Ship_List.md: {e}"),
+        },
+    }
+}
+
+fn resolve_hangar_target(
+    hangar: &mp_db::HangarStore<'_>,
+    token: &str,
+) -> Option<(String, String)> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(uid) = t.strip_prefix("uid:") {
+        let p = hangar.ensure_uid_profile(uid, None).ok()?;
+        let label = format_owner_label(
+            p.callsign.as_deref(),
+            p.display_name.as_deref(),
+            p.uid.as_deref(),
+            &p.owner_key,
+        );
+        return Some((p.owner_key, label));
+    }
+    if let Ok(Some(p)) = hangar.get_profile_by_callsign(t) {
+        let label = format_owner_label(
+            p.callsign.as_deref(),
+            p.display_name.as_deref(),
+            p.uid.as_deref(),
+            &p.owner_key,
+        );
+        return Some((p.owner_key, label));
+    }
+    if let Ok(Some(p)) = hangar.get_profile_by_uid(t) {
+        let label = format_owner_label(
+            p.callsign.as_deref(),
+            p.display_name.as_deref(),
+            p.uid.as_deref(),
+            &p.owner_key,
+        );
+        return Some((p.owner_key, label));
+    }
+    let low = t.to_ascii_lowercase();
+    if let Ok(profiles) = hangar.list_profiles()
+        && let Some(p) = profiles.into_iter().find(|p| {
+            p.display_name
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase() == low)
+        })
+    {
+        let label = format_owner_label(
+            p.callsign.as_deref(),
+            p.display_name.as_deref(),
+            p.uid.as_deref(),
+            &p.owner_key,
+        );
+        return Some((p.owner_key, label));
+    }
+    // Create callsign bucket for short alphanumeric codes (2..=6 chars starting with ASCII letter).
+    if (2..=6).contains(&t.len())
+        && t.as_bytes()[0].is_ascii_alphabetic()
+        && t.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let p = hangar.ensure_callsign_profile(t).ok()?;
+        let label = format_owner_label(
+            p.callsign.as_deref(),
+            p.display_name.as_deref(),
+            p.uid.as_deref(),
+            &p.owner_key,
+        );
+        return Some((p.owner_key, label));
+    }
+    None
+}
+
+fn format_hangar_list(hangar: &mp_db::HangarStore<'_>, owner_key: &str, title: &str) -> String {
+    let rows = match hangar.list_ships_detailed(owner_key) {
+        Ok(r) => r,
+        Err(e) => return format!("Hangar failed: {e}"),
+    };
+    if rows.is_empty() {
+        return format!("{title}: empty. Use !ships add <name>.");
+    }
+    let total: i64 = rows.iter().map(|r| r.qty).sum();
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let note = r
+                .notes
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            format!("• {} ×{}{note}", r.ship_name, r.qty)
+        })
+        .collect();
+    format!("{title} — {total} hull(s):\n{}", lines.join("\n"))
+}
+
+fn format_owner_label(
+    callsign: Option<&str>,
+    display_name: Option<&str>,
+    uid: Option<&str>,
+    owner_key: &str,
+) -> String {
+    match (callsign, display_name) {
+        (Some(cs), Some(dn)) if !cs.is_empty() && !dn.is_empty() => format!("{cs} ({dn})"),
+        (Some(cs), _) if !cs.is_empty() => cs.to_string(),
+        (_, Some(dn)) if !dn.is_empty() => dn.to_string(),
+        _ => uid
+            .filter(|u| !u.is_empty())
+            .map(|u| u.chars().take(10).collect())
+            .unwrap_or_else(|| owner_key.to_string()),
+    }
+}
+
+fn today_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Civil date from Unix days (Howard Hinnant algorithm).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+async fn cmd_generate(executor: &CommandExecutor, uid: &str, args: &str) -> String {
+    let invoker = if uid.trim().is_empty() { "chat" } else { uid };
+    match executor
+        .station
+        .ace_step
+        .generate_current(&executor.station, args, invoker)
+        .await
+    {
+        Ok(generated) => format!("🎵 Generated & queued (ACE-Step): {}", generated.title),
+        Err(msg) => msg,
+    }
+}
+
+async fn cmd_lyrics(executor: &CommandExecutor) -> String {
+    let cur = {
+        let q = executor.station.queue.lock().expect("queue");
+        q.current()
+    };
+    let Some(song) = cur else {
+        return "Nothing is playing.".into();
+    };
+    let local_path = executor.station.local.path_for_id(&song.id);
+    let duration = (song.duration > 0).then_some(song.duration);
+    let lines = executor
+        .station
+        .lyrics
+        .fetch(
+            &song.name,
+            &song.artist,
+            &song.album,
+            duration,
+            local_path.as_deref(),
+        )
+        .await;
+    mp_music::format_lyrics_for_chat(&song.name, &lines, 700)
 }
 
 async fn cmd_session(args: &str, session: Option<&crate::session_roles::SessionHandle>) -> String {
@@ -1780,6 +2500,113 @@ mod dispatch_tests {
         let names = seen.lock().expect("tools").clone();
         assert!(names.iter().any(|n| n == "edit_library_doc"), "{names:?}");
         assert!(!names.iter().any(|n| n == "play_music"), "{names:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ships_catalog_match_claim_org_and_ship_list_import_export() {
+        let (db, ex, rights, brain) = world();
+        let db = std::sync::Arc::new(db);
+        let dir = std::env::temp_dir().join(format!(
+            "mp-cmd-ships-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let doctrine = std::sync::Arc::new(
+            mp_rag::DoctrineStore::new(std::sync::Arc::clone(&db), &dir).unwrap(),
+        );
+        let retrieval = std::sync::Arc::new(mp_rag::RetrievalStore::new(
+            mp_rag::Embedder::Hash { dim: 16 },
+            mp_rag::VectorStore::Memory(mp_rag::MemoryVectorStore::new()),
+            "doctrine".into(),
+            4,
+        ));
+        let rag =
+            mp_rag::RagRuntime::new(retrieval, std::sync::Arc::clone(&doctrine), true, false, 4);
+
+        let seed_md = "---\nclassification: secret\n---\n\n# Fleet\n## Capital\n- **(GCV)** Polaris - LTI `#capital #missile`\n- **(TER)** 2× Prospector\n";
+        doctrine.save_file("Ship_List.md", seed_md).unwrap();
+
+        let run_as = |line: &'static str, subj: Subject| {
+            let db = &db;
+            let ex = &ex;
+            let rights = &rights;
+            let brain = &brain;
+            let rag = &rag;
+            async move {
+                let parsed = parse_command(line, "!", &mp_control::default_aliases()).unwrap();
+                dispatch_command(
+                    &parsed,
+                    &subj,
+                    Scope::Chat,
+                    ex,
+                    Some(rights),
+                    db,
+                    brain.as_ref(),
+                    Some(rag.as_ref()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    VoteAudience::NotOnTeamspeak,
+                    None,
+                )
+                .await
+                .unwrap_or_default()
+            }
+        };
+
+        // Member denied org import.
+        let denied = run_as("!ships import", member()).await;
+        assert!(denied.contains("ships.org"), "{denied}");
+
+        // Colonel imports Ship_List.md into callsign buckets.
+        let imported = run_as("!ships import", colonel()).await;
+        assert!(imported.contains("Imported **2** line(s)"), "{imported}");
+        assert!(imported.contains("**3** hulls"), "{imported}");
+
+        // Member claims GCV bucket and adds ships with shorthand + typo fuzzy match.
+        let claimed = run_as("!ships claim GCV", member()).await;
+        assert!(claimed.contains("Claimed **GCV**"), "{claimed}");
+
+        // Second member cannot hijack an already-claimed callsign.
+        let other = Subject {
+            uid: "uid-other".into(),
+            server_groups: vec!["9".into()],
+            nickname: Some("Other".into()),
+        };
+        let hijacked = run_as("!ships claim GCV", other).await;
+        assert!(hijacked.contains("already linked"), "{hijacked}");
+
+        let added = run_as("!ships add MSR x2, Prospctor", member()).await;
+        assert!(added.contains("Mercury Star Runner ×2"), "{added}");
+        assert!(added.contains("Prospector ×1"), "{added}");
+
+        let have = run_as("!ships have mercury", member()).await;
+        assert!(have.contains("Mercury Star Runner") && have.contains("(catalog)"), "{have}");
+
+        // Colonel org inspection and edit-for-target.
+        let who = run_as("!ships org who polaris", colonel()).await;
+        assert!(who.contains("GCV") && who.contains("Polaris"), "{who}");
+        let of_gcv = run_as("!ships org of GCV", colonel()).await;
+        assert!(of_gcv.contains("Polaris") && of_gcv.contains("Mercury Star Runner"), "{of_gcv}");
+        let edit_ter = run_as("!ships add for TER Vulture", colonel()).await;
+        assert!(edit_ter.contains("Vulture"), "{edit_ter}");
+        let org_list = run_as("!ships org list", colonel()).await;
+        assert!(org_list.contains("GCV") && org_list.contains("TER"), "{org_list}");
+
+        // Export rewrites and indexes secret Ship_List.md.
+        let exported = run_as("!ships export", colonel()).await;
+        assert!(exported.contains("Ship_List.md"), "{exported}");
+        assert!(exported.contains("secret"), "{exported}");
+        let written = doctrine.read_file("Ship_List.md").unwrap();
+        assert!(written.contains("classification: secret"), "{written}");
+        assert!(written.contains("Polaris - LTI"), "{written}");
+        assert!(written.contains("Mercury Star Runner"), "{written}");
+        assert!(written.contains("Vulture"), "{written}");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -23,10 +23,11 @@ pub fn install_local_seed(state: &AppState) {
         return;
     };
     let db = Arc::clone(&state.db);
+    let st_seed = Arc::clone(&station);
     state
         .radio
         .set_local_seed(Arc::new(move |profile: &RadioProfile| {
-            local_seed_plan(&db, &station, profile)
+            local_seed_plan(&db, &st_seed, profile)
         }));
     let db = Arc::clone(&state.db);
     state
@@ -34,6 +35,30 @@ pub fn install_local_seed(state: &AppState) {
         .set_avoid_hook(Arc::new(move |policy: &AutoDjRepeat| {
             saturated_ids(&db, policy)
         }));
+    let db = Arc::clone(&state.db);
+    let st_meta = Arc::clone(&station);
+    state.radio.set_track_meta_hook(Arc::new(move |id: &str| {
+        let track = st_meta.local.song_by_id(id);
+        let tags = db.tags().get(id).ok().flatten();
+        if track.is_none() && tags.is_none() {
+            return None;
+        }
+        let (artist, album) = track
+            .map(|t| (t.artist, t.album))
+            .unwrap_or_default();
+        Some(mp_radio::SmartTrackMeta {
+            artist,
+            album,
+            musical_key: tags.as_ref().and_then(|t| t.musical_key.clone()),
+            key_scale: tags.as_ref().and_then(|t| t.key_scale.clone()),
+            energy: tags.as_ref().and_then(|t| t.energy),
+            rating_avg: tags.as_ref().and_then(|t| t.rating_avg),
+            rating_count: tags
+                .as_ref()
+                .and_then(|t| t.rating_count)
+                .unwrap_or(0),
+        })
+    }));
 }
 
 fn saturated_ids(db: &Database, policy: &AutoDjRepeat) -> HashSet<String> {

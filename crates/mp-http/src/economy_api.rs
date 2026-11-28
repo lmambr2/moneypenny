@@ -22,6 +22,7 @@ fn sidecar_off(which: &str) -> Response {
     let env = match which {
         "sc-craft" => "ECONOMY_SCCRAFT=0",
         "sc-trade" => "ECONOMY_SCTRADE=0",
+        "sc-wiki" => "ECONOMY_SCWIKI=0",
         "UEX" => "ECONOMY_UEX=0",
         other => other,
     };
@@ -819,6 +820,30 @@ pub async fn trade_circuit(_user: AuthUser, Json(body): Json<Value>) -> Response
     }
 }
 
+pub async fn wiki_search(Query(q): Query<Q>, _user: AuthUser) -> Response {
+    let wiki = &mp_economy::clients().sc_wiki;
+    if !wiki.is_enabled() {
+        return sidecar_off("sc-wiki");
+    }
+    let query = q.q.trim();
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "q is required"})),
+        )
+            .into_response();
+    }
+    let hits = wiki.search(query).await.unwrap_or_default();
+    let enrichment = wiki.enrich(query).await;
+    Json(json!({
+        "query": query,
+        "hits": hits,
+        "enrichment": enrichment,
+        "attribution": mp_economy::SC_WIKI_ATTRIBUTION,
+    }))
+    .into_response()
+}
+
 pub async fn cache_refresh(State(st): State<AppState>, admin: AdminUser) -> Response {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -828,6 +853,7 @@ pub async fn cache_refresh(State(st): State<AppState>, admin: AdminUser) -> Resp
         {"source":"seed","key":"catalog","ok":true,"detail":"in-process ore catalog"},
         {"source":"uex","key":"prices","ok": mp_economy::clients().uex.is_enabled(),"detail":"live lookup stays on demand"},
         {"source":"sc-trade","key":"ships","ok": mp_economy::clients().sc_trade.is_enabled(),"detail":"live lookup stays on demand"},
+        {"source":"sc-wiki","key":"wiki","ok": mp_economy::clients().sc_wiki.is_enabled(),"detail":"cached Star Citizen Wiki enrichment"},
     ]);
     let payload = results.to_string();
     let saved = st.db.save_economy_refresh(at, &payload);

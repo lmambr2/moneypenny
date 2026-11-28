@@ -70,8 +70,42 @@ pub fn broadcast_state(st: &AppState) {
     }));
 }
 
+fn inactive_bot_status_json(rec: &mp_db::BotInstanceRecord) -> Value {
+    json!({
+        "id": rec.id,
+        "name": rec.name,
+        "connected": false,
+        "playing": false,
+        "paused": false,
+        "currentSong": null,
+        "queueSize": 0,
+        "volume": 30,
+        "playMode": "rloop",
+        "elapsed": 0.0,
+    })
+}
+
+pub fn ace_step_settings_from_config(c: &mp_config::BotConfig) -> mp_music::AceStepSettings {
+    mp_music::AceStepSettings {
+        enabled: c.ace_step_enabled,
+        url: c.ace_step_url.clone(),
+        auto_fill: c.ace_step_auto_fill,
+        timeout_ms: c.ace_step_timeout_ms,
+        output_dir: c.ace_step_output_dir.clone(),
+        max_files: c.ace_step_max_files,
+    }
+}
+
 pub async fn list_bots(State(st): State<AppState>, _user: AuthUser) -> Json<Value> {
-    Json(json!({ "bots": [bot_status_json(&st)] }))
+    let mut bots = vec![bot_status_json(&st)];
+    if let Ok(rows) = st.db.profile().list_instances() {
+        for rec in rows {
+            if rec.id != st.bot_id {
+                bots.push(inactive_bot_status_json(&rec));
+            }
+        }
+    }
+    Json(json!({ "bots": bots }))
 }
 
 pub async fn get_bot(
@@ -79,14 +113,17 @@ pub async fn get_bot(
     _user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
-    if id != st.bot_id {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":"Bot not found"})),
-        )
-            .into_response();
+    if id == st.bot_id {
+        return Json(bot_status_json(&st)).into_response();
     }
-    Json(bot_status_json(&st)).into_response()
+    if let Ok(Some(rec)) = st.db.profile().get_instance(&id) {
+        return Json(inactive_bot_status_json(&rec)).into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error":"Bot not found"})),
+    )
+        .into_response()
 }
 
 pub async fn live(State(st): State<AppState>, _user: AuthUser) -> Json<Value> {
@@ -203,12 +240,17 @@ pub async fn settings_get(State(st): State<AppState>, _admin: AdminUser) -> Json
         "kgEnabled": st.rag.as_ref().map(|r| r.kg_enabled()).unwrap_or(c.kg_enabled),
         "mempalaceEnabled": st.rag.as_ref().is_some_and(|r| r.mempalace_enabled()),
         "mempalaceUrl": c.mempalace_url,
-        "aceStepEnabled": false,
-        "aceStepUrl": "",
-        "aceStepAutoFill": false,
-        "aceStepTimeoutMs": 300000,
-        "aceStepOutputDir": "generated/ace-step",
-        "aceStepMaxFiles": 40,
+        "rerankerUrl": c.reranker_url,
+        "rerankerModel": c.reranker_model,
+        "claimCheckEnabled": c.claim_check_enabled,
+        "playbooksEnabled": c.playbooks_enabled,
+        "doctrineWatchEnabled": c.doctrine_watch_enabled,
+        "aceStepEnabled": c.ace_step_enabled,
+        "aceStepUrl": c.ace_step_url,
+        "aceStepAutoFill": c.ace_step_auto_fill,
+        "aceStepTimeoutMs": c.ace_step_timeout_ms,
+        "aceStepOutputDir": c.ace_step_output_dir,
+        "aceStepMaxFiles": c.ace_step_max_files,
         "fileDropEnabled": c.file_drop_enabled,
         "fileDropPollSec": c.file_drop_poll_sec,
         "rightsEnabled": c.rights_enabled,
@@ -326,6 +368,32 @@ pub async fn settings_post(
         if let Some(v) = body.get("ragTopK").and_then(|v| v.as_u64()) {
             rag.set_top_k(v as usize);
         }
+        if let Some(v) = body.get("claimCheckEnabled").and_then(|v| v.as_bool()) {
+            rag.set_claim_check_enabled(v);
+        }
+        if let Some(v) = body.get("playbooksEnabled").and_then(|v| v.as_bool()) {
+            rag.set_playbooks_enabled(v);
+        }
+        if body.get("rerankerUrl").is_some() || body.get("rerankerModel").is_some() {
+            let cfg = st.read_config();
+            let url = body
+                .get("rerankerUrl")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| cfg.reranker_url.clone());
+            let model = body
+                .get("rerankerModel")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.reranker_model.clone());
+            if url.is_empty() {
+                rag.retrieval.set_reranker(None);
+            } else {
+                rag.retrieval
+                    .set_reranker(Some(mp_rag::RerankerClient::new(url, model, 30_000)));
+            }
+        }
     }
     if let Some(v) = body.get("voice") {
         match patch_voice(&st.voice.config(), v) {
@@ -415,6 +483,19 @@ pub async fn settings_post(
     if let Err(msg) = sync_saved_config(&st, &body) {
         return Json(json!({ "ok": false, "error": msg, "code": "VALIDATION_ERROR" }));
     }
+    if (body.get("aceStepEnabled").is_some()
+        || body.get("aceStepUrl").is_some()
+        || body.get("aceStepAutoFill").is_some()
+        || body.get("aceStepTimeoutMs").is_some()
+        || body.get("aceStepOutputDir").is_some()
+        || body.get("aceStepMaxFiles").is_some())
+        && let Some(station) = st.station.as_ref()
+    {
+        let cfg = st.read_config();
+        station
+            .ace_step
+            .apply_settings(ace_step_settings_from_config(&cfg));
+    }
     if body.get("rights").is_some()
         || body.get("rightsEnabled").is_some()
         || body.get("adminGroups").is_some()
@@ -455,6 +536,17 @@ fn persist_settings(st: &AppState, body: &Value) -> Result<(), String> {
         "ragTopK",
         "memoryEnabled",
         "kgEnabled",
+        "rerankerUrl",
+        "rerankerModel",
+        "claimCheckEnabled",
+        "playbooksEnabled",
+        "doctrineWatchEnabled",
+        "aceStepEnabled",
+        "aceStepUrl",
+        "aceStepAutoFill",
+        "aceStepTimeoutMs",
+        "aceStepOutputDir",
+        "aceStepMaxFiles",
         "roastEnabled",
         "roastMinPresent",
         "roastCooldownMinutes",
@@ -582,6 +674,53 @@ fn sync_saved_config(st: &AppState, body: &Value) -> Result<(), String> {
     }
     if let Some(s) = text(body, "streamBridgeUrl") {
         cfg.stream_bridge_url = s.to_string();
+    }
+    if let Some(s) = text(body, "rerankerUrl") {
+        cfg.reranker_url = s.trim().to_string();
+    }
+    if let Some(s) = text(body, "rerankerModel") {
+        let t = s.trim();
+        if !t.is_empty() {
+            cfg.reranker_model = t.to_string();
+        }
+    }
+    if let Some(b) = body.get("claimCheckEnabled").and_then(|v| v.as_bool()) {
+        cfg.claim_check_enabled = b;
+    }
+    if let Some(b) = body.get("playbooksEnabled").and_then(|v| v.as_bool()) {
+        cfg.playbooks_enabled = b;
+    }
+    if let Some(b) = body.get("doctrineWatchEnabled").and_then(|v| v.as_bool()) {
+        cfg.doctrine_watch_enabled = b;
+    }
+    if let Some(b) = body.get("aceStepEnabled").and_then(|v| v.as_bool()) {
+        cfg.ace_step_enabled = b;
+    }
+    if let Some(s) = text(body, "aceStepUrl") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            mp_music::validate_base_url(trimmed)?;
+        }
+        cfg.ace_step_url = trimmed.to_string();
+    }
+    if let Some(b) = body.get("aceStepAutoFill").and_then(|v| v.as_bool()) {
+        cfg.ace_step_auto_fill = b;
+    }
+    if let Some(n) = body.get("aceStepTimeoutMs").and_then(|v| v.as_u64()) {
+        cfg.ace_step_timeout_ms = n.clamp(10_000, 900_000);
+    }
+    if let Some(s) = text(body, "aceStepOutputDir") {
+        let clean = s.trim();
+        let chosen = if clean.is_empty() {
+            "generated/ace-step"
+        } else {
+            clean
+        };
+        mp_music::safe_output_dir(std::path::Path::new("."), chosen)?;
+        cfg.ace_step_output_dir = chosen.to_string();
+    }
+    if let Some(n) = body.get("aceStepMaxFiles").and_then(|v| v.as_u64()) {
+        cfg.ace_step_max_files = (n as usize).min(500);
     }
     if let Some(b) = body.get("mempalaceEnabled").and_then(|v| v.as_bool()) {
         cfg.mempalace_enabled = b;
@@ -737,6 +876,21 @@ fn patch_voice(prev: &mp_config::VoiceConfig, v: &Value) -> Result<mp_config::Vo
     if let Some(s) = req_str(v, "watchword")? {
         next.watchword = s;
     }
+    if let Some(s) = req_str(v, "vadBackend")? {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower != "energy" && lower != "silero" {
+            return Err("voice.vadBackend must be 'energy' or 'silero'".into());
+        }
+        next.vad_backend = lower;
+    }
+    if let Some(s) = req_str(v, "vadUrl")? {
+        next.vad_url = s.trim().to_string();
+    }
+    if let Some(b) = v.get("streamingStt") {
+        next.streaming_stt = b
+            .as_bool()
+            .ok_or_else(|| "voice.streamingStt must be a boolean".to_string())?;
+    }
     if let Some(b) = v.get("requireWatchword") {
         next.require_watchword = b
             .as_bool()
@@ -783,24 +937,116 @@ fn patch_voice(prev: &mp_config::VoiceConfig, v: &Value) -> Result<mp_config::Vo
     Ok(next)
 }
 
+pub async fn ace_step_status(State(st): State<AppState>, _admin: AdminUser) -> Json<Value> {
+    let settings = ace_step_settings_from_config(&st.read_config());
+    if let Some(station) = st.station.as_ref() {
+        Json(station.ace_step.status(&settings).await.to_json())
+    } else {
+        let rt = mp_music::AceStepRuntime::new();
+        Json(rt.status(&settings).await.to_json())
+    }
+}
+
+pub async fn ace_step_generate(
+    State(st): State<AppState>,
+    admin: AdminUser,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(station) = st.station.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"No bot instance available","code":"NO_BOT"})),
+        )
+            .into_response();
+    };
+    let prompt = body
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if prompt.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"prompt is required","code":"VALIDATION_ERROR"})),
+        )
+            .into_response();
+    }
+    if prompt.chars().count() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"prompt too long (max 500)","code":"VALIDATION_ERROR"})),
+        )
+            .into_response();
+    }
+    let dur = body
+        .get("durationSec")
+        .or_else(|| body.get("duration_sec"))
+        .and_then(|v| v.as_u64());
+    let raw_args = if let Some(d) = dur {
+        format!("{prompt} --dur {d}")
+    } else {
+        prompt.to_string()
+    };
+    let invoker = format!("web:{}", admin.0.username);
+    let settings = ace_step_settings_from_config(&st.read_config());
+    match station
+        .ace_step
+        .generate_and_queue(&settings, station, &raw_args, &invoker)
+        .await
+    {
+        Ok(generated) => {
+            broadcast_state(&st);
+            Json(json!({
+                "ok": true,
+                "message": format!("Generated and queued: {}", generated.title),
+                "jobId": generated.job_id,
+                "trackId": generated.track_id,
+                "title": generated.title,
+            }))
+            .into_response()
+        }
+        Err(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let status = if lower.contains("rate limit") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if lower.contains("already running") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, Json(json!({ "ok": false, "message": msg, "error": msg }))).into_response()
+        }
+    }
+}
+
 pub async fn start_bot(
     State(st): State<AppState>,
     _admin: AdminUser,
     Path(id): Path<String>,
 ) -> Response {
-    if id != st.bot_id {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":"Bot not found"})),
-        )
-            .into_response();
+    if id == st.bot_id {
+        return Json(json!({
+            "ok": true,
+            "success": true,
+            "code": "ALREADY_MANAGED",
+            "message": "already managed by TS6_HOST"
+        }))
+        .into_response();
     }
-    Json(json!({
-        "ok": true,
-        "code": "ALREADY_MANAGED",
-        "message": "already managed by TS6_HOST"
-    }))
-    .into_response()
+    if st.db.profile().get_instance(&id).ok().flatten().is_some() {
+        return Json(json!({
+            "ok": true,
+            "success": true,
+            "code": "STORED_INSTANCE",
+            "message": "bot profile saved; primary process connects to BOT_ID"
+        }))
+        .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error":"Bot not found"})),
+    )
+        .into_response()
 }
 
 pub async fn stop_bot(
@@ -808,20 +1054,25 @@ pub async fn stop_bot(
     _admin: AdminUser,
     Path(id): Path<String>,
 ) -> Response {
-    if id != st.bot_id {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":"Bot not found"})),
-        )
-            .into_response();
+    if id == st.bot_id {
+        if let Some(station) = st.station.as_ref() {
+            station.player.stop();
+            station.queue.lock().expect("queue").clear();
+        }
+        broadcast_state(&st);
+        return Json(json!({
+            "ok": true,
+            "success": true,
+            "message": "Playback stopped and queue cleared."
+        }))
+        .into_response();
+    }
+    if st.db.profile().get_instance(&id).ok().flatten().is_some() {
+        return Json(json!({ "ok": true, "success": true })).into_response();
     }
     (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "ok": false,
-            "error": "stop is a process restart in the rust runtime",
-            "code": "NOT_PORTED"
-        })),
+        StatusCode::NOT_FOUND,
+        Json(json!({"error":"Bot not found"})),
     )
         .into_response()
 }
@@ -831,6 +1082,21 @@ pub async fn bot_config(
     _admin: AdminUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Ok(Some(rec)) = st.db.profile().get_instance(&id) {
+        return Json(json!({
+            "id": rec.id,
+            "name": rec.name,
+            "serverAddress": rec.server_address,
+            "serverPort": rec.server_port,
+            "nickname": rec.nickname,
+            "defaultChannel": rec.default_channel,
+            "channelPassword": "",
+            "serverPassword": "",
+            "autoStart": rec.auto_start,
+            "serverProtocol": if rec.server_protocol.is_empty() { "ts6" } else { rec.server_protocol.as_str() },
+        }))
+        .into_response();
+    }
     if id != st.bot_id {
         return (
             StatusCode::NOT_FOUND,
@@ -845,26 +1111,365 @@ pub async fn bot_config(
         "serverPort": std::env::var("TS6_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(9987),
         "nickname": st.bot_name,
         "defaultChannel": std::env::var("DEFAULT_CHANNEL").unwrap_or_default(),
+        "channelPassword": "",
+        "serverPassword": "",
         "autoStart": true,
         "serverProtocol": "ts6",
     }))
     .into_response()
 }
 
-pub async fn create_bot(_admin: AdminUser) -> Response {
+pub async fn create_bot(
+    State(st): State<AppState>,
+    _admin: AdminUser,
+    Json(body): Json<Value>,
+) -> Response {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let server_address = body
+        .get("serverAddress")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let nickname = body
+        .get("nickname")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() || server_address.is_empty() || nickname.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"name, serverAddress, and nickname are required"})),
+        )
+            .into_response();
+    }
+    let server_port = body
+        .get("serverPort")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(9987);
+    let input = mp_db::BotInstanceInput {
+        id: None,
+        name: name.to_string(),
+        server_address: server_address.to_string(),
+        server_port,
+        nickname: nickname.to_string(),
+        default_channel: body
+            .get("defaultChannel")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        channel_password: body
+            .get("channelPassword")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        server_password: body
+            .get("serverPassword")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        auto_start: body
+            .get("autoStart")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        server_protocol: "ts6".into(),
+    };
+    match st.db.profile().create_instance(&input) {
+        Ok(rec) => (StatusCode::CREATED, Json(inactive_bot_status_json(&rec))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string(), "code":"INTERNAL_ERROR"})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn update_bot(
+    State(st): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let exists = st.db.profile().get_instance(&id).ok().flatten().is_some();
+    if !exists && id == st.bot_id {
+        let seed = mp_db::BotInstanceInput {
+            id: Some(st.bot_id.clone()),
+            name: st.bot_name.clone(),
+            server_address: std::env::var("TS6_HOST").unwrap_or_default(),
+            server_port: std::env::var("TS6_PORT")
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(9987),
+            nickname: st.bot_name.clone(),
+            default_channel: std::env::var("DEFAULT_CHANNEL").unwrap_or_default(),
+            channel_password: String::new(),
+            server_password: String::new(),
+            auto_start: true,
+            server_protocol: "ts6".into(),
+        };
+        let _ = st.db.profile().create_instance(&seed);
+    } else if !exists {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Bot not found"})),
+        )
+            .into_response();
+    }
+    let str_opt = |k: &str| {
+        body.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+    let patch = mp_db::BotInstancePatch {
+        name: str_opt("name").filter(|s| !s.trim().is_empty()),
+        server_address: str_opt("serverAddress").filter(|s| !s.trim().is_empty()),
+        server_port: body
+            .get("serverPort")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|p| *p > 0),
+        nickname: str_opt("nickname").filter(|s| !s.trim().is_empty()),
+        default_channel: str_opt("defaultChannel"),
+        channel_password: str_opt("channelPassword").filter(|s| !s.is_empty()),
+        server_password: str_opt("serverPassword").filter(|s| !s.is_empty()),
+        auto_start: body.get("autoStart").and_then(|v| v.as_bool()),
+    };
+    match st.db.profile().update_instance(&id, &patch) {
+        Ok(Some(_)) => Json(json!({ "success": true })).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Bot not found"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string(), "code":"INTERNAL_ERROR"})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn delete_bot(
+    State(st): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> Response {
+    if id == st.bot_id {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"Cannot delete the active running bot instance"})),
+        )
+            .into_response();
+    }
+    if let Ok(Some(rel)) = st.db.profile().get_custom_avatar_path(&id) {
+        remove_avatar_file(&st, &rel);
+    }
+    match st.db.profile().delete_instance(&id) {
+        Ok(true) => Json(json!({ "success": true })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Bot not found"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string(), "code":"INTERNAL_ERROR"})),
+        )
+            .into_response(),
+    }
+}
+
+fn avatars_root(st: &AppState) -> std::path::PathBuf {
+    if !st.data_dir.as_os_str().is_empty() {
+        st.data_dir.join("avatars")
+    } else {
+        std::env::temp_dir().join("moneypenny-avatars")
+    }
+}
+
+fn safe_avatar_filename(id: &str, ext: &str) -> Option<String> {
+    let clean: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if clean.is_empty() || clean != id {
+        return None;
+    }
+    Some(format!("{clean}.{ext}"))
+}
+
+fn safe_avatar_path(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    let name = rel.strip_prefix("avatars/").unwrap_or(rel);
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
+    }
+    Some(root.join(name))
+}
+
+fn remove_avatar_file(st: &AppState, rel: &str) {
+    let root = avatars_root(st);
+    if let Some(path) = safe_avatar_path(&root, rel) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn sniff_image_magic(bytes: &[u8], expected_mime: &str) -> bool {
+    match expected_mime {
+        "image/png" => bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
+        "image/jpeg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
+        "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+pub async fn get_bot_avatar(
+    State(st): State<AppState>,
+    _user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(Some(rel)) = st.db.profile().get_custom_avatar_path(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let root = avatars_root(&st);
+    let Some(path) = safe_avatar_path(&root, &rel) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match path.extension().and_then(|e| e.to_str()) {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
     (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"error":"multi-bot create not ported (single rust process)"})),
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
     )
         .into_response()
 }
 
-pub async fn delete_bot(_admin: AdminUser) -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"error":"multi-bot delete not ported"})),
-    )
-        .into_response()
+pub async fn put_bot_avatar(
+    State(st): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let exists = id == st.bot_id || st.db.profile().get_instance(&id).ok().flatten().is_some();
+    if !exists {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Bot not found"})),
+        )
+            .into_response();
+    }
+    let Some(data_url) = body.get("dataUrl").and_then(|v| v.as_str()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"dataUrl required"})),
+        )
+            .into_response();
+    };
+    let (mime, ext, b64) = if let Some(rest) = data_url.strip_prefix("data:image/png;base64,") {
+        ("image/png", "png", rest)
+    } else if let Some(rest) = data_url.strip_prefix("data:image/jpeg;base64,") {
+        ("image/jpeg", "jpg", rest)
+    } else if let Some(rest) = data_url.strip_prefix("data:image/webp;base64,") {
+        ("image/webp", "webp", rest)
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"dataUrl must be image/png|jpeg|webp base64"})),
+        )
+            .into_response();
+    };
+    let Some(filename) = safe_avatar_filename(&id, ext) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid bot id for avatar"})),
+        )
+            .into_response();
+    };
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid base64 image data"})),
+        )
+            .into_response();
+    };
+    if bytes.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"empty image"})),
+        )
+            .into_response();
+    }
+    if bytes.len() > 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error":"avatar exceeds 1MB limit"})),
+        )
+            .into_response();
+    }
+    if !sniff_image_magic(&bytes, mime) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"image bytes do not match declared MIME type"})),
+        )
+            .into_response();
+    }
+    let root = avatars_root(&st);
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    if let Ok(Some(prev)) = st.db.profile().get_custom_avatar_path(&id) {
+        remove_avatar_file(&st, &prev);
+    }
+    let dest = root.join(&filename);
+    if let Err(e) = std::fs::write(&dest, &bytes) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    let rel = format!("avatars/{filename}");
+    if let Err(e) = st.db.profile().set_custom_avatar_path(&id, Some(&rel)) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    Json(json!({ "path": rel })).into_response()
+}
+
+pub async fn delete_bot_avatar(
+    State(st): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> Response {
+    if let Ok(Some(prev)) = st.db.profile().get_custom_avatar_path(&id) {
+        remove_avatar_file(&st, &prev);
+    }
+    let _ = st.db.profile().set_custom_avatar_path(&id, None);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[cfg(test)]

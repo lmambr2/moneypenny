@@ -53,6 +53,8 @@ use std::time::Instant;
 
 use mp_audio::pcm_rms;
 
+use crate::silero::SpectralSpeechGate;
+
 #[derive(Debug, Clone)]
 pub struct SegmenterOptions {
     pub sample_rate: u32,
@@ -76,9 +78,11 @@ impl Default for SegmenterOptions {
     }
 }
 
-/// RMS energy end-pointer. Pre-speech silence is dropped; hangover ends a turn.
+/// Speech end-pointer supporting RMS energy VAD or Silero-style spectral/HTTP gating.
+/// Pre-speech silence is dropped; hangover ends a turn.
 pub struct SilenceSegmenter {
     opts: SegmenterOptions,
+    gate: Option<SpectralSpeechGate>,
     chunks: Vec<u8>,
     speaking: bool,
     speech_ms: f64,
@@ -91,8 +95,14 @@ pub struct SilenceSegmenter {
 
 impl SilenceSegmenter {
     pub fn new(opts: SegmenterOptions) -> Self {
+        Self::new_with_silero(opts, false)
+    }
+
+    pub fn new_with_silero(opts: SegmenterOptions, use_silero: bool) -> Self {
+        let gate = use_silero.then(|| SpectralSpeechGate::new(opts.energy_threshold));
         Self {
             opts,
+            gate,
             chunks: Vec::new(),
             speaking: false,
             speech_ms: 0.0,
@@ -103,14 +113,21 @@ impl SilenceSegmenter {
     }
 
     pub fn for_teamspeak(energy_threshold: f64) -> Self {
-        Self::new(SegmenterOptions {
-            sample_rate: 48_000,
-            channels: 1,
-            energy_threshold,
-            hangover_ms: 600.0,
-            min_speech_ms: 250.0,
-            max_utterance_ms: 45_000.0,
-        })
+        Self::for_teamspeak_with_backend(energy_threshold, false)
+    }
+
+    pub fn for_teamspeak_with_backend(energy_threshold: f64, use_silero: bool) -> Self {
+        Self::new_with_silero(
+            SegmenterOptions {
+                sample_rate: 48_000,
+                channels: 1,
+                energy_threshold,
+                hangover_ms: 600.0,
+                min_speech_ms: 250.0,
+                max_utterance_ms: 45_000.0,
+            },
+            use_silero,
+        )
     }
 
     fn frame_ms(&self, pcm: &[u8]) -> f64 {
@@ -122,16 +139,31 @@ impl SilenceSegmenter {
     /// Feed a PCM frame. Returns completed utterances (a wall-clock pause can
     /// close the previous turn before this frame starts a new one).
     pub fn push(&mut self, pcm: &[u8]) -> Vec<Vec<u8>> {
-        self.push_at(pcm, Instant::now())
+        self.push_at_with_prob(pcm, Instant::now(), None)
     }
 
+    /// Feed a PCM frame with an optional external speech probability (e.g. from HTTP Silero VAD).
+    pub fn push_with_prob(&mut self, pcm: &[u8], external_prob: Option<f32>) -> Vec<Vec<u8>> {
+        self.push_at_with_prob(pcm, Instant::now(), external_prob)
+    }
+
+    #[cfg(test)]
     fn push_at(&mut self, pcm: &[u8], now: Instant) -> Vec<Vec<u8>> {
+        self.push_at_with_prob(pcm, now, None)
+    }
+
+    fn push_at_with_prob(
+        &mut self,
+        pcm: &[u8],
+        now: Instant,
+        external_prob: Option<f32>,
+    ) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if let Some(done) = self.take_idle(now) {
             out.push(done);
         }
         self.last_at = Some(now);
-        if let Some(done) = self.push_frame(pcm) {
+        if let Some(done) = self.push_frame(pcm, external_prob) {
             out.push(done);
         }
         out
@@ -158,13 +190,19 @@ impl SilenceSegmenter {
         None
     }
 
-    fn push_frame(&mut self, pcm: &[u8]) -> Option<Vec<u8>> {
+    fn push_frame(&mut self, pcm: &[u8], external_prob: Option<f32>) -> Option<Vec<u8>> {
         if pcm.len() < 2 {
             return None;
         }
         let ms = self.frame_ms(pcm);
-        let rms = pcm_rms(pcm).unwrap_or(0.0);
-        let is_speech = rms >= self.opts.energy_threshold;
+        let is_speech = if let Some(p) = external_prob {
+            if self.speaking { p >= 0.35 } else { p >= 0.50 }
+        } else if let Some(gate) = self.gate.as_mut() {
+            gate.is_speech(pcm, self.opts.sample_rate, self.opts.channels)
+        } else {
+            let rms = pcm_rms(pcm).unwrap_or(0.0);
+            rms >= self.opts.energy_threshold
+        };
 
         if is_speech {
             self.speaking = true;
@@ -215,6 +253,9 @@ impl SilenceSegmenter {
         self.silence_ms = 0.0;
         self.buffered_ms = 0.0;
         self.last_at = None;
+        if let Some(gate) = self.gate.as_mut() {
+            gate.reset();
+        }
     }
 }
 

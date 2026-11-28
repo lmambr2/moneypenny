@@ -252,6 +252,12 @@ impl AppState {
         executor: Arc<mp_control::CommandExecutor>,
         rights: Option<Arc<mp_rights::RightsEngine>>,
     ) -> Self {
+        {
+            let cfg = self.read_config();
+            station
+                .ace_step
+                .apply_settings(bot_api::ace_step_settings_from_config(&cfg));
+        }
         self.radio.bind_station(Arc::clone(&station));
         self.speech = Some(mp_music::ChannelSpeech::new(Arc::clone(&station)));
         self.station = Some(station);
@@ -387,7 +393,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/bot/rag/status", get(status_api::rag_status))
         .route("/api/bot/memory/status", get(status_api::memory_status))
-        .route("/api/bot/ace-step/status", get(stubs::bot_status_stub))
+        .route("/api/bot/ace-step/status", get(bot_api::ace_step_status))
         .route(
             "/api/bot/stream-bridge/status",
             get(status_api::stream_bridge_status),
@@ -408,14 +414,27 @@ pub fn router(state: AppState) -> Router {
         .route("/api/bot/harness/ask", post(harness::harness_ask))
         .route("/api/bot/rag/eval", post(rag_api::rag_eval))
         .route("/api/bot/rag/query", post(rag_api::rag_query))
+        .route("/api/bot/rag/playbooks", get(rag_api::playbooks_list))
+        .route(
+            "/api/bot/rag/playbooks/{id}",
+            delete(rag_api::playbooks_delete),
+        )
         .route("/api/bot/llm/ask", post(status_api::llm_ask))
         .route(
             "/api/bot/{id}",
-            get(bot_api::get_bot).delete(bot_api::delete_bot),
+            get(bot_api::get_bot)
+                .put(bot_api::update_bot)
+                .delete(bot_api::delete_bot),
         )
         .route("/api/bot/{id}/start", post(bot_api::start_bot))
         .route("/api/bot/{id}/stop", post(bot_api::stop_bot))
         .route("/api/bot/{id}/config", get(bot_api::bot_config))
+        .route(
+            "/api/bot/{id}/avatar",
+            get(bot_api::get_bot_avatar)
+                .put(bot_api::put_bot_avatar)
+                .delete(bot_api::delete_bot_avatar),
+        )
         .route("/api/music/search", get(music_api::search))
         .route("/api/music/search/all", get(music_api::search_all))
         .route("/api/music/library", get(music_api::library))
@@ -453,7 +472,10 @@ pub fn router(state: AppState) -> Router {
             "/api/music/upload",
             post(music_api::music_upload).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
-        .route("/api/bot/ace-step/generate", post(stubs::not_ported))
+        .route(
+            "/api/bot/ace-step/generate",
+            post(bot_api::ace_step_generate),
+        )
         .route("/api/rag/doctrine/new", post(rag_api::doctrine_new))
         .route("/api/rag/doctrine/reindex", post(rag_api::doctrine_reindex))
         .route(
@@ -548,6 +570,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/economy/craft", get(economy_api::craft))
         .route("/api/economy/blueprints", get(economy_api::blueprints))
         .route("/api/economy/trade/ships", get(economy_api::trade_ships))
+        .route("/api/economy/wiki", get(economy_api::wiki_search))
         .route(
             "/api/rag/doctrine",
             get(rag_api::doctrine_list).post(rag_api::doctrine_upload),
@@ -5837,5 +5860,328 @@ mod tests {
         assert!(text.contains("Still working"));
         let spoken = spoken.lock().unwrap().clone();
         assert_eq!(spoken.first().map(String::as_str), Some("Hello team."));
+    }
+
+    #[tokio::test]
+    async fn section3_multibot_crud_redaction_and_avatars() {
+        let dir = std::env::temp_dir().join(format!(
+            "mp-http-multibot-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cfg = Arc::new(BotConfig::default());
+        let state = AppState::new(db, cfg, None).with_config_path(dir.join("config.json"));
+        let (app, cookie) = setup_cookie(router(state)).await;
+
+        // Create secondary bot with secret password.
+        let created = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/bot",
+                &cookie,
+                Some(r#"{"name":"Wingman","serverAddress":"ts.example.local","serverPort":9988,"nickname":"WingmanBot","serverPassword":"top-secret-password"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_json = json_body(created).await;
+        let id = created_json["id"].as_str().unwrap().to_string();
+        assert_eq!(created_json["name"], "Wingman");
+
+        // GET /api/bot lists default + created instance.
+        let list = json_body(
+            app.clone()
+                .oneshot(authed("GET", "/api/bot", &cookie, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            list["bots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["id"].as_str() == Some(id.as_str())),
+            "{list}"
+        );
+
+        // GET /api/bot/{id}/config redacts secrets.
+        let cfg_res = json_body(
+            app.clone()
+                .oneshot(authed(
+                    "GET",
+                    &format!("/api/bot/{id}/config"),
+                    &cookie,
+                    None,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cfg_res["serverPassword"], "");
+        assert_eq!(cfg_res["channelPassword"], "");
+        assert!(!cfg_res.to_string().contains("top-secret-password"));
+
+        // PUT /api/bot/{id} updates nickname; POST /api/bot/{id}/stop succeeds.
+        let upd = app
+            .clone()
+            .oneshot(authed(
+                "PUT",
+                &format!("/api/bot/{id}"),
+                &cookie,
+                Some(r#"{"nickname":"WingmanTwo"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(upd.status(), StatusCode::OK);
+        let stopped = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                &format!("/api/bot/{id}/stop"),
+                &cookie,
+                Some("{}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), StatusCode::OK);
+
+        // Avatar upload rejects spoofed magic bytes, accepts valid PNG, serves, and deletes.
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"not-a-real-png");
+        let bad_av = app
+            .clone()
+            .oneshot(authed(
+                "PUT",
+                &format!("/api/bot/{id}/avatar"),
+                &cookie,
+                Some(&format!(r#"{{"dataUrl":"data:image/png;base64,{bad_b64}"}}"#)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_av.status(), StatusCode::BAD_REQUEST);
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        let ok_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let ok_av = app
+            .clone()
+            .oneshot(authed(
+                "PUT",
+                &format!("/api/bot/{id}/avatar"),
+                &cookie,
+                Some(&format!(r#"{{"dataUrl":"data:image/png;base64,{ok_b64}"}}"#)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_av.status(), StatusCode::OK);
+
+        let got_av = app
+            .clone()
+            .oneshot(authed(
+                "GET",
+                &format!("/api/bot/{id}/avatar"),
+                &cookie,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(got_av.status(), StatusCode::OK);
+        assert_eq!(
+            got_av.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let got_bytes = axum::body::to_bytes(got_av.into_body(), 1024).await.unwrap();
+        assert_eq!(got_bytes.as_ref(), png_bytes);
+
+        let del_av = app
+            .clone()
+            .oneshot(authed(
+                "DELETE",
+                &format!("/api/bot/{id}/avatar"),
+                &cookie,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(del_av.status(), StatusCode::NO_CONTENT);
+
+        // Active default bot refuses delete (409); secondary instance deletes cleanly.
+        let del_default = app
+            .clone()
+            .oneshot(authed("DELETE", "/api/bot/default", &cookie, None))
+            .await
+            .unwrap();
+        assert_eq!(del_default.status(), StatusCode::CONFLICT);
+
+        let del_sec = app
+            .clone()
+            .oneshot(authed("DELETE", &format!("/api/bot/{id}"), &cookie, None))
+            .await
+            .unwrap();
+        assert_eq!(del_sec.status(), StatusCode::OK);
+        assert_eq!(json_body(del_sec).await["success"], true);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn section3_ace_step_lyrics_playbooks_voice_and_wiki() {
+        let dir = std::env::temp_dir().join(format!(
+            "mp-http-sec3-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let music_dir = dir.join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        std::fs::write(music_dir.join("anthem.mp3"), b"ID3fake").unwrap();
+        std::fs::write(
+            music_dir.join("anthem.lrc"),
+            "[00:01.00]First line\n[00:05.50]Second line\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cfg = Arc::new(BotConfig::default());
+        let station = Arc::new(mp_music::MusicStation::new(&music_dir, None));
+        station.set_dry_run(true);
+        let executor = Arc::new(mp_control::CommandExecutor::new(Arc::clone(&station), "!"));
+
+        let doctrine = Arc::new(mp_rag::DoctrineStore::new(Arc::clone(&db), &dir).unwrap());
+        let retrieval = Arc::new(mp_rag::RetrievalStore::new(
+            mp_rag::Embedder::Hash { dim: 16 },
+            mp_rag::VectorStore::Memory(mp_rag::MemoryVectorStore::new()),
+            "doctrine".into(),
+            4,
+        ));
+        let rag = mp_rag::RagRuntime::new(retrieval, doctrine, true, false, 4);
+        rag.set_playbooks_enabled(true);
+        let pb = rag
+            .playbooks
+            .record(
+                "play briefing using token sk-secret1234567890",
+                &["play_music".into()],
+                "Queued briefing",
+            )
+            .unwrap();
+        assert!(!pb.intent_summary.contains("sk-secret1234567890"));
+
+        let state = AppState::new(db, cfg, None)
+            .with_config_path(dir.join("config.json"))
+            .with_music(Arc::clone(&station), executor, None)
+            .with_rag(rag);
+        let (app, cookie) = setup_cookie(router(state)).await;
+
+        // Settings hot-reload for ACE-Step, RAG extras, and Voice Silero + streaming.
+        let save = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/bot/settings",
+                &cookie,
+                Some(r#"{"aceStepEnabled":true,"aceStepUrl":"http://127.0.0.1:1","claimCheckEnabled":true,"playbooksEnabled":true,"voice":{"enabled":true,"sttUrl":"http://127.0.0.1:1","vadBackend":"silero","streamingStt":true}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::OK);
+
+        // ACE-Step status + empty prompt validation.
+        let ace_st = json_body(
+            app.clone()
+                .oneshot(authed("GET", "/api/bot/ace-step/status", &cookie, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ace_st["configured"], true);
+        let ace_bad = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/bot/ace-step/generate",
+                &cookie,
+                Some(r#"{"prompt":""}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ace_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Voice status reflects Silero adaptive VAD + streamingStt.
+        let voice_st = json_body(
+            app.clone()
+                .oneshot(authed("GET", "/api/bot/voice/status", &cookie, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(voice_st["vadBackend"], "silero");
+        assert_eq!(voice_st["vadActive"], "silero-adaptive");
+        assert_eq!(voice_st["streamingStt"], true);
+
+        // Lyrics endpoint serves local sibling .lrc sidecar.
+        let track_id = station.local.search("anthem", 1)[0].id.clone();
+        let lyr = json_body(
+            app.clone()
+                .oneshot(authed(
+                    "GET",
+                    &format!("/api/music/lyrics/{track_id}"),
+                    &cookie,
+                    None,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(lyr["lyrics"].as_array().unwrap().len(), 2, "{lyr}");
+        assert_eq!(lyr["lyrics"][0]["text"], "First line");
+        assert_eq!(lyr["lyrics"][1]["text"], "Second line");
+
+        // Playbooks list + delete.
+        let pb_list = json_body(
+            app.clone()
+                .oneshot(authed("GET", "/api/bot/rag/playbooks", &cookie, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(pb_list["enabled"], true);
+        assert_eq!(pb_list["playbooks"].as_array().unwrap().len(), 1);
+        let del_pb = app
+            .clone()
+            .oneshot(authed(
+                "DELETE",
+                &format!("/api/bot/rag/playbooks/{}", pb.id),
+                &cookie,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(del_pb.status(), StatusCode::OK);
+
+        // Economy overview includes scWiki flag; /api/economy/wiki validates query param.
+        let econ = json_body(
+            app.clone()
+                .oneshot(authed("GET", "/api/economy/overview", &cookie, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(econ["clients"]["scWiki"].is_boolean(), "{econ}");
+        let wiki_bad = app
+            .clone()
+            .oneshot(authed("GET", "/api/economy/wiki?q=", &cookie, None))
+            .await
+            .unwrap();
+        assert!(
+            wiki_bad.status() == StatusCode::BAD_REQUEST
+                || wiki_bad.status() == StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

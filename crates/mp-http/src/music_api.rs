@@ -159,8 +159,50 @@ pub async fn refresh(State(st): State<AppState>, _admin: AdminUser) -> Json<Valu
     Json(json!({ "trackCount": n }))
 }
 
-pub async fn lyrics(Path(_id): Path<String>, _user: AuthUser) -> Json<Value> {
-    Json(json!({ "lyrics": [] }))
+pub async fn lyrics(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    _user: AuthUser,
+) -> Json<Value> {
+    let Some(station) = st.station.as_ref() else {
+        return Json(json!({ "lyrics": [] }));
+    };
+    let (title, artist, album, duration, local_path) = if let Some(track) =
+        station.local.song_by_id(&id)
+    {
+        let path = station.local.path_for_id(&id);
+        (
+            track.title,
+            track.artist,
+            track.album,
+            (track.duration > 0).then_some(track.duration),
+            path,
+        )
+    } else {
+        let found = {
+            let q = station.queue.lock().expect("queue");
+            q.current()
+                .filter(|s| s.id == id)
+                .or_else(|| q.list().iter().find(|s| s.id == id).cloned())
+        };
+        let Some(song) = found else {
+            return Json(json!({ "lyrics": [] }));
+        };
+        let path = station.local.path_for_id(&song.id);
+        (
+            song.name,
+            song.artist,
+            song.album,
+            (song.duration > 0).then_some(song.duration),
+            path,
+        )
+    };
+    let lines = station
+        .lyrics
+        .fetch(&title, &artist, &album, duration, local_path.as_deref())
+        .await;
+    let payload: Vec<Value> = lines.iter().map(|l| l.to_json()).collect();
+    Json(json!({ "lyrics": payload }))
 }
 
 pub async fn blacklist_get(State(st): State<AppState>, _admin: AdminUser) -> Json<Value> {
@@ -626,19 +668,52 @@ pub async fn rating_delete(
 
 pub async fn analyze_status(State(st): State<AppState>, _admin: AdminUser) -> Json<Value> {
     let a = &st.radio.config().analyzer;
+    let (keyfinder, aubio) = tokio::task::spawn_blocking(|| {
+        (mp_radio::keyfinder_available(), mp_radio::aubio_available())
+    })
+    .await
+    .unwrap_or((false, false));
     Json(json!({
         "enabled": a.enabled,
         "onIngest": a.on_ingest,
-        "available": false,
+        "available": keyfinder || aubio,
+        "keyfinder": keyfinder,
+        "aubio": aubio,
     }))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzeBody {
-    #[allow(dead_code)]
     force: Option<bool>,
     track_id: Option<String>,
+}
+
+async fn analyze_one_track(
+    db: std::sync::Arc<mp_db::Database>,
+    path: std::path::PathBuf,
+    track_id: String,
+    force: bool,
+) -> Option<mp_radio::AnalyzedTrack> {
+    if !force
+        && let Ok(Some(existing)) = db.tags().get(&track_id)
+        && existing.musical_key.is_some()
+        && existing.bpm.is_some()
+    {
+        return None;
+    }
+    let analyzed = tokio::task::spawn_blocking(move || mp_radio::analyze_audio_file(&path))
+        .await
+        .ok()
+        .flatten()?;
+    let patch = TrackTags {
+        musical_key: analyzed.musical_key.clone(),
+        key_scale: analyzed.key_scale.clone(),
+        bpm: analyzed.bpm,
+        ..Default::default()
+    };
+    let _ = db.tags().upsert(&track_id, &patch, TagSource::Analyzer);
+    Some(analyzed)
 }
 
 pub async fn analyze_post(
@@ -657,34 +732,91 @@ pub async fn analyze_post(
         )
             .into_response();
     }
+    let Some(station) = st.station.as_ref() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({"error":"Analyzer requires the local music provider","code":"NOT_IMPLEMENTED"})),
+        )
+            .into_response();
+    };
+    let force = body.as_ref().and_then(|j| j.0.force).unwrap_or(false);
     let track_id = body
         .as_ref()
         .and_then(|j| j.0.track_id.clone())
         .filter(|s| !s.trim().is_empty());
+
+    let available = tokio::task::spawn_blocking(mp_radio::analyzer_available)
+        .await
+        .unwrap_or(false);
+
     if let Some(id) = track_id {
-        let Some(station) = st.station.as_ref() else {
-            return (
-                StatusCode::NOT_IMPLEMENTED,
-                Json(json!({"error":"Analyzer requires the local music provider","code":"NOT_IMPLEMENTED"})),
-            )
-                .into_response();
-        };
-        if station.local.path_for_id(&id).is_none() {
+        let Some(path) = station.local.path_for_id(&id) else {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({"error":"Track not found in library index","code":"NOT_FOUND"})),
             )
                 .into_response();
+        };
+        if !available {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "Neither keyfinder-cli nor aubio is installed on PATH",
+                    "code": "UNAVAILABLE"
+                })),
+            )
+                .into_response();
+        }
+        let result = analyze_one_track(std::sync::Arc::clone(&st.db), path, id.clone(), force).await;
+        return Json(json!({
+            "success": true,
+            "trackId": id,
+            "analyzed": if result.is_some() { 1 } else { 0 },
+            "skipped": if result.is_some() { 0 } else { 1 },
+            "result": result.map(|r| json!({
+                "musicalKey": r.musical_key,
+                "keyScale": r.key_scale,
+                "bpm": r.bpm,
+            })),
+            "tags": st.db.tags().get(&id).ok().flatten(),
+        }))
+        .into_response();
+    }
+
+    if !available {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "Neither keyfinder-cli nor aubio is installed on PATH",
+                "code": "UNAVAILABLE"
+            })),
+        )
+            .into_response();
+    }
+
+    let tracks = station.local.search("", 500);
+    let mut analyzed = 0u32;
+    let mut skipped = 0u32;
+    for t in tracks {
+        let Some(path) = station.local.path_for_id(&t.id) else {
+            skipped += 1;
+            continue;
+        };
+        if analyze_one_track(std::sync::Arc::clone(&st.db), path, t.id, force)
+            .await
+            .is_some()
+        {
+            analyzed += 1;
+        } else {
+            skipped += 1;
         }
     }
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({
-            "error": "Radio analyzer sidecar is not attached on the Rust bot",
-            "code": "UNAVAILABLE"
-        })),
-    )
-        .into_response()
+    Json(json!({
+        "success": true,
+        "analyzed": analyzed,
+        "skipped": skipped,
+    }))
+    .into_response()
 }
 
 pub async fn music_upload(
@@ -743,6 +875,7 @@ pub async fn music_upload(
             .into_response();
     }
     let mut uploaded = Vec::new();
+    let mut uploaded_ids = Vec::new();
     let mut failed = Vec::new();
     for (name, data) in files {
         if data.len() > 250 * 1024 * 1024 {
@@ -750,9 +883,24 @@ pub async fn music_upload(
             continue;
         }
         match station.local.upload_song(&name, &data) {
-            Ok(song) => uploaded.push(track_json(&song)),
+            Ok(song) => {
+                uploaded_ids.push(song.id.clone());
+                uploaded.push(track_json(&song));
+            }
             Err(e) => failed.push(json!({"name": name, "error": e.to_string()})),
         }
+    }
+    let analyzer_cfg = st.radio.config().analyzer;
+    if analyzer_cfg.enabled && analyzer_cfg.on_ingest && !uploaded_ids.is_empty() {
+        let db = std::sync::Arc::clone(&st.db);
+        let station_bg = std::sync::Arc::clone(station);
+        tokio::spawn(async move {
+            for id in uploaded_ids {
+                if let Some(path) = station_bg.local.path_for_id(&id) {
+                    let _ = analyze_one_track(std::sync::Arc::clone(&db), path, id, false).await;
+                }
+            }
+        });
     }
     Json(json!({
         "success": !uploaded.is_empty(),

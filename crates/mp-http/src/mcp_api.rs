@@ -1175,13 +1175,68 @@ async fn dispatch_mcp(
             )
             .await
         }
-        "generate_music" => err_envelope(
-            "UNAVAILABLE",
-            "ACE-Step music generation is not ported on the Rust bot.",
-            bot_id,
-            started,
-            request_id,
-        ),
+        "generate_music" => {
+            let prompt = str_arg(args, "prompt");
+            let prompt = if prompt.is_empty() {
+                str_arg(args, "query")
+            } else {
+                prompt
+            };
+            if prompt.trim().is_empty() {
+                return err_envelope(
+                    "VALIDATION_ERROR",
+                    "prompt is required",
+                    bot_id,
+                    started,
+                    request_id,
+                );
+            }
+            let Some(station) = st.station.as_ref() else {
+                return err_envelope(
+                    "UNAVAILABLE",
+                    "Music station not attached",
+                    bot_id,
+                    started,
+                    request_id,
+                );
+            };
+            let dur = args
+                .get("duration_sec")
+                .or_else(|| args.get("durationSec"))
+                .and_then(|v| v.as_u64());
+            let raw_args = if let Some(d) = dur {
+                format!("{prompt} --dur {d}")
+            } else {
+                prompt
+            };
+            match station
+                .ace_step
+                .generate_current(station, &raw_args, "mcp")
+                .await
+            {
+                Ok(generated) => ok_envelope(
+                    format!("Generated and queued: {}", generated.title),
+                    Some(json!({
+                        "jobId": generated.job_id,
+                        "trackId": generated.track_id,
+                        "title": generated.title,
+                    })),
+                    bot_id,
+                    started,
+                    request_id,
+                ),
+                Err(msg) => {
+                    let code = if msg.to_ascii_lowercase().contains("rate limit") {
+                        "RATE_LIMITED"
+                    } else if msg.to_ascii_lowercase().contains("already running") {
+                        "BUSY"
+                    } else {
+                        "UNAVAILABLE"
+                    };
+                    err_envelope(code, msg, bot_id, started, request_id)
+                }
+            }
+        }
         "mod_mute" | "mod_kick" => {
             run_cmd(
                 st,
@@ -1238,7 +1293,7 @@ fn tool_desc(name: &str) -> &'static str {
         "econ_run" => "Org economy command (mine/refine/craft/econ/trade).",
         "workorder_run" => "Work-order shopping list (!workorder <args>).",
         "work_items" => "List aggregated work-order materials.",
-        "generate_music" => "ACE-Step music generation (not ported).",
+        "generate_music" => "Generate music via ACE-Step sidecar and queue it.",
         "mod_mute" => "Mute a client (MCP_ENABLE_MODERATION=1). High-impact.",
         "mod_kick" => "Kick a client (MCP_ENABLE_MODERATION=1). High-impact.",
         _ => "",

@@ -83,6 +83,10 @@ pub async fn rag_status(State(st): State<AppState>, _admin: AdminUser) -> Json<V
             "embeddingUrl": cfg.embedding_url,
             "embeddingModel": cfg.embedding_model,
             "ragCollection": cfg.rag_collection,
+            "rerankerEnabled": !cfg.reranker_url.trim().is_empty(),
+            "claimCheckEnabled": cfg.claim_check_enabled,
+            "playbooksEnabled": cfg.playbooks_enabled,
+            "playbookCount": 0,
         }));
     };
     let available = rag.rag_enabled();
@@ -95,6 +99,10 @@ pub async fn rag_status(State(st): State<AppState>, _admin: AdminUser) -> Json<V
         "embeddingUrl": cfg.embedding_url,
         "embeddingModel": cfg.embedding_model,
         "ragCollection": cfg.rag_collection,
+        "rerankerEnabled": rag.retrieval.reranker_enabled(),
+        "claimCheckEnabled": rag.claim_check_enabled(),
+        "playbooksEnabled": rag.playbooks_enabled(),
+        "playbookCount": rag.playbooks.list().len(),
     }))
 }
 

@@ -66,11 +66,14 @@ struct Inner {
 
 /// Opus bytes, called on the frame thread. Must not touch the player lock.
 type FrameSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+/// Decoded 48 kHz stereo s16le PCM bytes after gain, called off the player lock.
+pub type PcmTap = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 pub struct AudioPlayer {
     inner: Arc<Mutex<Inner>>,
     events: broadcast::Sender<PlayerEvent>,
     frame_sink: Arc<Mutex<Option<FrameSink>>>,
+    pcm_tap: Arc<Mutex<Option<PcmTap>>>,
     loop_running: Arc<AtomicBool>,
     dry_run: AtomicBool,
 }
@@ -111,6 +114,7 @@ impl AudioPlayer {
             })),
             events,
             frame_sink: Arc::new(Mutex::new(None)),
+            pcm_tap: Arc::new(Mutex::new(None)),
             loop_running: Arc::new(AtomicBool::new(false)),
             dry_run: AtomicBool::new(false),
         }
@@ -120,6 +124,11 @@ impl AudioPlayer {
     /// the 20 ms path.
     pub fn set_frame_sink(&self, sink: Arc<dyn Fn(Vec<u8>) + Send + Sync>) {
         *self.frame_sink.lock().expect("frame sink") = Some(sink);
+    }
+
+    /// Install or clear a secondary 48 kHz stereo s16le PCM tap (used by Icecast tee).
+    pub fn set_pcm_tap(&self, tap: Option<PcmTap>) {
+        *self.pcm_tap.lock().expect("pcm tap") = tap;
     }
 
     pub fn set_dry_run(&self, dry: bool) {
@@ -334,6 +343,7 @@ impl AudioPlayer {
         let events = self.events.clone();
         let running = Arc::clone(&self.loop_running);
         let frame_sink = Arc::clone(&self.frame_sink);
+        let pcm_tap = Arc::clone(&self.pcm_tap);
         std::thread::Builder::new()
             .name("mp-frames".into())
             .spawn(move || {
@@ -364,7 +374,7 @@ impl AudioPlayer {
                     }
                     next += frame;
                     sleep_until(next);
-                    let (ended, resume, opus) = {
+                    let (ended, resume, encoded) = {
                         let mut g = inner.lock().expect("player");
                         if g.state != PlayerState::Playing {
                             next = Instant::now();
@@ -377,7 +387,7 @@ impl AudioPlayer {
                             }
                             continue;
                         }
-                        let opus = send_next_frame(&mut g, &events);
+                        let encoded = send_next_frame(&mut g, &events);
                         let ended = stall_or_end(&mut g, &events);
                         let resume = if g.resuming {
                             g.resuming = false;
@@ -385,11 +395,14 @@ impl AudioPlayer {
                         } else {
                             None
                         };
-                        (ended, resume, opus)
+                        (ended, resume, encoded)
                     };
-                    if let Some(opus) = opus {
+                    if let Some((opus, adjusted_pcm)) = encoded {
                         let sink = frame_sink.lock().expect("frame sink").clone();
                         dispatch_opus(&events, sink.as_ref(), opus);
+                        if let Some(tap) = pcm_tap.lock().expect("pcm tap").clone() {
+                            tap(&adjusted_pcm);
+                        }
                     }
                     if let Some((url, seek, session)) = resume {
                         spawn_ffmpeg_reader(Arc::clone(&inner), events.clone(), url, seek, session);
@@ -641,7 +654,10 @@ fn spawn_ffmpeg_reader(
         .expect("ffmpeg thread");
 }
 
-fn send_next_frame(g: &mut Inner, events: &broadcast::Sender<PlayerEvent>) -> Option<Vec<u8>> {
+fn send_next_frame(
+    g: &mut Inner,
+    events: &broadcast::Sender<PlayerEvent>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     if g.pcm.len() < PCM_FRAME_BYTES {
         return None;
     }
@@ -670,7 +686,7 @@ fn send_next_frame(g: &mut Inner, events: &broadcast::Sender<PlayerEvent>) -> Op
             if g.frames_played >= 50 {
                 g.consecutive_failures = 0;
             }
-            Some(opus)
+            Some((opus, adjusted))
         }
         Err(e) => {
             let _ = events.send(PlayerEvent::Error(e.to_string()));

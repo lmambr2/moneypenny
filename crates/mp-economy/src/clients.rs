@@ -1261,6 +1261,7 @@ pub struct EconomyClients {
     pub sc_craft: ScCraftClient,
     pub uex: UexClient,
     pub sc_trade: ScTradeClient,
+    pub sc_wiki: crate::sc_wiki::ScWikiClient,
 }
 
 impl EconomyClients {
@@ -1269,6 +1270,7 @@ impl EconomyClients {
             sc_craft: ScCraftClient::from_env(),
             uex: UexClient::from_env(),
             sc_trade: ScTradeClient::from_env(),
+            sc_wiki: crate::sc_wiki::ScWikiClient::from_env(),
         }
     }
 
@@ -1277,6 +1279,7 @@ impl EconomyClients {
             "scCraft": self.sc_craft.is_enabled(),
             "scTrade": self.sc_trade.is_enabled(),
             "scTradeToken": self.sc_trade.has_token(),
+            "scWiki": self.sc_wiki.is_enabled(),
             "uex": self.uex.is_enabled(),
         })
     }
@@ -1285,11 +1288,12 @@ impl EconomyClients {
     pub fn cache_stats(&self) -> Value {
         let (u_files, u_fresh, u_stale, u_bytes) = self.uex.cache_stats();
         let (t_files, t_fresh, t_stale, t_bytes) = self.sc_trade.cache_stats();
+        let (w_files, w_fresh, w_stale, w_bytes) = self.sc_wiki.cache_stats();
         let seed_bytes = crate::catalog::ORES.len() * 256;
-        let total_files = 1 + u_files + t_files;
-        let total_bytes = seed_bytes + u_bytes + t_bytes;
+        let total_files = 1 + u_files + t_files + w_files;
+        let total_bytes = seed_bytes + u_bytes + t_bytes + w_bytes;
         json!({
-            "rootLabel": "in-memory + sqlite",
+            "rootLabel": "in-memory + disk + sqlite",
             "backend": "sqlite",
             "totalFiles": total_files,
             "totalBytes": total_bytes,
@@ -1297,6 +1301,7 @@ impl EconomyClients {
                 { "source": "seed", "files": 1, "fresh": 1, "stale": 0 },
                 { "source": "uex", "files": u_files, "fresh": u_fresh, "stale": u_stale },
                 { "source": "sc-trade", "files": t_files, "fresh": t_fresh, "stale": t_stale },
+                { "source": "sc-wiki", "files": w_files, "fresh": w_fresh, "stale": w_stale },
             ],
         })
     }
@@ -1397,8 +1402,9 @@ mod tests {
         let clients = EconomyClients::from_env();
         let stats = clients.cache_stats();
         let sources = stats["sources"].as_array().expect("sources array");
-        assert_eq!(sources.len(), 3);
+        assert_eq!(sources.len(), 4);
         assert_eq!(sources[0]["source"], "seed");
+        assert_eq!(sources[3]["source"], "sc-wiki");
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod floor;
 mod pipeline;
 mod probe;
 mod runtime;
+mod silero;
 mod speak;
 mod stt;
 mod tts;
@@ -26,7 +27,8 @@ pub use mp_config::{
 };
 pub use pipeline::{TranscriptOpts, VoiceGate, VoicePipeline, VoiceTurnResult};
 pub use probe::{probe_http_health, probe_http_stt, probe_http_tts};
-pub use runtime::{IngestResult, VoiceRuntime};
+pub use runtime::{IngestResult, StreamTurnEvent, VoiceRuntime};
+pub use silero::{HttpSileroVadClient, SpectralSpeechGate, VadMode};
 pub use speak::{
     push_stream_delta, split_spoken_sentences, text_to_spoken, tts_speak_chunks,
     tts_timeout_for_text,
@@ -83,6 +85,9 @@ pub struct VoiceStatus {
     pub inbound_packets: u64,
     pub duck_music_on_speech: bool,
     pub text_wake_fallback: bool,
+    pub vad_backend: String,
+    pub vad_active: String,
+    pub streaming_stt: bool,
     pub mode: String,
     pub floor: String,
     pub wake: String,

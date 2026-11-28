@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::complete::complete_turn;
 use crate::factory::{BrainTransport, transport_from_settings};
-use crate::in_process::{InProcessBrain, RetrieveFn};
+use crate::in_process::{InProcessBrain, PostCheckFn, RetrieveFn};
 use crate::llm::LlmSettings;
 use crate::types::{TurnRequest, TurnResponse};
 
@@ -24,6 +24,7 @@ struct Inner {
     settings: LlmSettings,
     transport: BrainTransport,
     retrieve: Option<RetrieveFn>,
+    post_check: Option<PostCheckFn>,
     plain_hook: Option<PlainHook>,
 }
 
@@ -35,6 +36,7 @@ impl BrainRuntime {
                 settings,
                 transport,
                 retrieve: None,
+                post_check: None,
                 plain_hook: None,
             }),
         })
@@ -46,6 +48,7 @@ impl BrainRuntime {
                 settings: LlmSettings::default(),
                 transport,
                 retrieve: None,
+                post_check: None,
                 plain_hook: None,
             }),
         })
@@ -304,14 +307,25 @@ impl BrainRuntime {
         g.retrieve = Some(retrieve);
         rebuild_transport(&mut g);
     }
+
+    pub async fn set_post_check(&self, post_check: PostCheckFn) {
+        let mut g = self.inner.write().await;
+        g.post_check = Some(post_check);
+        rebuild_transport(&mut g);
+    }
 }
 
 fn rebuild_transport(inner: &mut Inner) {
     let mut transport = transport_from_settings(&inner.settings);
-    if let Some(r) = inner.retrieve.clone()
-        && let BrainTransport::InProcess(b) = transport {
-            transport = BrainTransport::InProcess(b.with_retrieve(r));
+    if let BrainTransport::InProcess(mut b) = transport {
+        if let Some(r) = inner.retrieve.clone() {
+            b = b.with_retrieve(r);
         }
+        if let Some(p) = inner.post_check.clone() {
+            b = b.with_post_check(p);
+        }
+        transport = BrainTransport::InProcess(b);
+    }
     inner.transport = transport;
 }
 
