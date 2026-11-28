@@ -5,7 +5,7 @@
 # vk::LayerSettingEXT required by current ggml-vulkan.
 ARG WHISPER_VULKAN=0
 
-FROM ubuntu:24.04 AS build
+FROM ubuntu:26.04 AS build
 ARG WHISPER_VULKAN
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -38,7 +38,7 @@ RUN git clone --depth 1 --branch "${WHISPER_CPP_REF}" https://github.com/ggml-or
        | while read -r f; do cp -a "$f" /opt/whisper/lib/; done \
     && ls -la /opt/whisper/lib/
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 ARG WHISPER_VULKAN=0
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
