@@ -49,7 +49,7 @@ pub fn order_keys_with_separation(
         let idx = if let Some(i) = pick {
             i
         } else if !policy.relax_on_empty {
-            out.extend(remaining.drain(..));
+            out.append(&mut remaining);
             break;
         } else {
             softest(&remaining, &out, &meta_of, &policy)

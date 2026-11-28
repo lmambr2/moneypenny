@@ -71,7 +71,7 @@ impl InProcessBrain {
         self
     }
 
-    pub fn set_delta_hook(&self, hook: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+    pub fn set_delta_hook(&self, hook: Option<crate::llm::DeltaHook>) {
         if let Some(crate::llm::LlmBackend::OpenAi(llm)) = &self.llm {
             llm.set_delta_hook(hook);
         }
@@ -80,6 +80,16 @@ impl InProcessBrain {
     pub fn set_talker_resident(&self, on: bool) {
         if let Some(llm) = &self.llm {
             llm.set_talker_resident(on);
+        }
+    }
+
+    pub fn route_health(&self) -> Option<crate::llm::LlmRouteHealth> {
+        self.llm.as_ref().and_then(|l| l.route_health())
+    }
+
+    pub fn clear_history(&self, conversation_id: Option<&str>) {
+        if let Some(llm) = &self.llm {
+            llm.clear_history(conversation_id);
         }
     }
 
@@ -117,8 +127,8 @@ impl InProcessBrain {
             .options
             .as_ref()
             .and_then(|o| o.max_tools)
-            .unwrap_or(4)
-            .clamp(0, 16) as usize;
+            .unwrap_or(8)
+            .clamp(0, 32) as usize;
 
         if text.is_empty() {
             return empty_turn(turn_id, &req, "text is required");
@@ -131,8 +141,8 @@ impl InProcessBrain {
         };
 
         let mut sources: Vec<TurnSource> = Vec::new();
-        if include_sources {
-            if let Some(retrieve) = self.retrieve.as_ref() {
+        if include_sources
+            && let Some(retrieve) = self.retrieve.as_ref() {
                 let ctx = RetrieveCtx {
                     allowed_classifications: req
                         .subject
@@ -147,7 +157,6 @@ impl InProcessBrain {
                     }
                 }
             }
-        }
 
         let spoken = req.channel == TurnChannel::Voice;
         let skill = req.skill.as_deref();
@@ -438,10 +447,9 @@ fn intent_response(
     }
 }
 
-/// Doctrine and memory excerpts for the analyst. Capped so a wide retrieval
-/// does not turn the Hermes call into another 40k-token prefill.
+/// Doctrine and memory excerpts for the analyst, sized for the 65k server window.
 fn analyst_context(sources: &[TurnSource]) -> String {
-    const LIMIT: usize = 12_000;
+    const LIMIT: usize = 32_000;
     let mut out = String::new();
     for source in sources {
         let Some(text) = source
@@ -479,7 +487,7 @@ const NO_RETRIEVAL: &str = "No knowledge-base documents were retrieved for this 
 /// System block for `!ask`, plus the titles whose text actually fit.
 /// A source clipped by the window is not named in the footer.
 fn ask_grounding(sources: &[TurnSource]) -> (String, Vec<String>) {
-    let (body, names) = excerpts_within(sources, 12_000);
+    let (body, names) = excerpts_within(sources, 32_000);
     if body.is_empty() {
         return (NO_RETRIEVAL.into(), Vec::new());
     }

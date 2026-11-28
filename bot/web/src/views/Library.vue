@@ -32,7 +32,7 @@
         </button>
 
         <span class="upload-hint">
-          Multi-file OK (max ~20). Goes to <code>uploads/</code> under your MUSIC_DIR.
+          Multi-file OK (max 5). Goes to <code>uploads/</code> under your MUSIC_DIR.
           Re-indexes instantly (no restart). Refresh index picks up host-side adds.
         </span>
       </div>
@@ -687,12 +687,12 @@ const filteredLibraryTracks = computed(() => {
 async function loadLibraryTracks() {
   libraryLoading.value = true;
   try {
-    const res = await api.get('/api/music/library', { params: { limit: 2000 } });
+    const res = await api.get('/api/music/library');
     libraryTracks.value = res.data?.songs ?? [];
     // Keep Home/recent sample in sync with first slice when empty or after refresh.
     if (libraryTracks.value.length) {
       store.localRecent = libraryTracks.value.slice(0, 20);
-      store.localTrackCount = libraryTracks.value.length;
+      store.localTrackCount = res.data?.total ?? res.data?.count ?? libraryTracks.value.length;
     }
   } catch {
     // Fall back to the small home sample so the page is not empty.
@@ -1089,8 +1089,6 @@ const userSource = ref<Source>(loadTabSource('library.user', 'local'));
 watch(userSource, (v) => saveTabSource('library.user', v));
 
 onMounted(async () => {
-  loadDoctrine();
-  void loadExportCapabilities();
   window.addEventListener('keydown', onDoctrineEditorKeydown);
 
   if (!store.activeBotId) {
@@ -1101,6 +1099,8 @@ onMounted(async () => {
   await loadLibraryTracks();
   void loadTrackTagsForRecent();
   if (session.isAdmin.value) {
+    void loadDoctrine();
+    void loadExportCapabilities();
     void loadAnalyzerStatus();
     void loadBlacklist();
   }

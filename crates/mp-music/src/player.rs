@@ -641,57 +641,6 @@ fn spawn_ffmpeg_reader(
         .expect("ffmpeg thread");
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn late_frames_drop_only_once_the_loop_is_past_two_periods() {
-        assert_eq!(late_frame_drop_count(0), 0);
-        assert_eq!(late_frame_drop_count(20), 0);
-        assert_eq!(late_frame_drop_count(40), 0);
-        assert_eq!(late_frame_drop_count(41), 1);
-        assert_eq!(late_frame_drop_count(200), 9);
-        assert_eq!(late_frame_drop_count(10_000), 50);
-    }
-
-    #[test]
-    fn kill_process_group_stops_a_live_child() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
-        let mut child = cmd.spawn().expect("sleep");
-        let pgid = child.id();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        kill_process_group(pgid);
-        let status = child.wait().expect("reap");
-        assert!(!status.success());
-    }
-
-    #[test]
-    fn opus_with_a_sink_does_not_also_broadcast() {
-        let (events, mut rx) = broadcast::channel(4);
-        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let n2 = Arc::clone(&n);
-        let sink: FrameSink = Arc::new(move |opus| {
-            assert_eq!(opus, vec![1, 2, 3]);
-            n2.fetch_add(1, Ordering::SeqCst);
-        });
-        dispatch_opus(&events, Some(&sink), vec![1, 2, 3]);
-        assert_eq!(n.load(Ordering::SeqCst), 1);
-        assert!(rx.try_recv().is_err());
-
-        dispatch_opus(&events, None, vec![9]);
-        match rx.try_recv() {
-            Ok(PlayerEvent::Frame(b)) => assert_eq!(b, vec![9]),
-            other => panic!("expected frame, got {other:?}"),
-        }
-    }
-}
-
 fn send_next_frame(g: &mut Inner, events: &broadcast::Sender<PlayerEvent>) -> Option<Vec<u8>> {
     if g.pcm.len() < PCM_FRAME_BYTES {
         return None;
@@ -815,6 +764,57 @@ fn stall_or_end(g: &mut Inner, events: &broadcast::Sender<PlayerEvent>) -> bool 
 impl Default for AudioPlayer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_frames_drop_only_once_the_loop_is_past_two_periods() {
+        assert_eq!(late_frame_drop_count(0), 0);
+        assert_eq!(late_frame_drop_count(20), 0);
+        assert_eq!(late_frame_drop_count(40), 0);
+        assert_eq!(late_frame_drop_count(41), 1);
+        assert_eq!(late_frame_drop_count(200), 9);
+        assert_eq!(late_frame_drop_count(10_000), 50);
+    }
+
+    #[test]
+    fn kill_process_group_stops_a_live_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = cmd.spawn().expect("sleep");
+        let pgid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        kill_process_group(pgid);
+        let status = child.wait().expect("reap");
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn opus_with_a_sink_does_not_also_broadcast() {
+        let (events, mut rx) = broadcast::channel(4);
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        let sink: FrameSink = Arc::new(move |opus| {
+            assert_eq!(opus, vec![1, 2, 3]);
+            n2.fetch_add(1, Ordering::SeqCst);
+        });
+        dispatch_opus(&events, Some(&sink), vec![1, 2, 3]);
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        assert!(rx.try_recv().is_err());
+
+        dispatch_opus(&events, None, vec![9]);
+        match rx.try_recv() {
+            Ok(PlayerEvent::Frame(b)) => assert_eq!(b, vec![9]),
+            other => panic!("expected frame, got {other:?}"),
+        }
     }
 }
 

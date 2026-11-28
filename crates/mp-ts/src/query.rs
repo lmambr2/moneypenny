@@ -214,11 +214,10 @@ impl QueryClient {
             return Err("channel required".into());
         }
         let list = self.channel_list().await?;
-        if let Ok(id) = q.parse::<u64>() {
-            if let Some(ch) = list.iter().find(|c| c.cid == id) {
+        if let Ok(id) = q.parse::<u64>()
+            && let Some(ch) = list.iter().find(|c| c.cid == id) {
                 return Ok(ch.clone());
             }
-        }
         let lower = q.to_ascii_lowercase();
         let exact = list.iter().find(|c| c.name.eq_ignore_ascii_case(q));
         if let Some(ch) = exact {
@@ -245,7 +244,7 @@ impl QueryClient {
                 &serde_json::json!({ "clid": clid, "cid": cid }),
             )
             .await?;
-        if status < 200 || status >= 300 {
+        if !(200..300).contains(&status) {
             return Err(format!(
                 "clientmove failed ({status}): {}",
                 body.chars().take(80).collect::<String>()
@@ -305,11 +304,28 @@ impl QueryClient {
                     .and_then(|n| n.as_str())
                     .unwrap_or("")
                     .to_string();
+                let uid = row
+                    .get("client_unique_identifier")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let server_groups = row
+                    .get("client_servergroups")
+                    .and_then(|n| n.as_str())
+                    .map(|s| {
+                        s.split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Some(crate::PresenceClient {
                     id,
                     channel_id,
                     client_type,
                     nickname,
+                    uid,
+                    server_groups,
                 })
             })
             .collect())

@@ -165,7 +165,7 @@ impl KgService {
         if parsed.as_of.as_ref().is_some_and(|s| !is_iso_date(s)) {
             return "Invalid asof: date — use YYYY-MM-DD.".into();
         }
-        let as_of = parsed.as_of.clone().unwrap_or_else(|| chrono_today());
+        let as_of = parsed.as_of.clone().unwrap_or_else(chrono_today);
         let facts = self
             .db
             .kg()
@@ -296,8 +296,8 @@ impl KgService {
             return (false, msg, false);
         }
         let mut synced = false;
-        if let Some(mp) = self.use_mempalace() {
-            if let Some(row) = self.db.kg().list(1).ok().and_then(|v| v.into_iter().next()) {
+        if let Some(mp) = self.use_mempalace()
+            && let Some(row) = self.db.kg().list(1).ok().and_then(|v| v.into_iter().next()) {
                 let line = format_kg_record(
                     &row.subject,
                     &row.fact,
@@ -315,7 +315,6 @@ impl KgService {
                     )
                     .await;
             }
-        }
         (true, msg, synced)
     }
 

@@ -47,6 +47,7 @@ fn platform_flag(platform: Option<&str>) -> &'static str {
 }
 
 /// Missing/empty → youtube (Node parsePlatformOrDefault). Explicit unknown → 400.
+#[allow(clippy::result_large_err)]
 fn parse_platform_or_default(platform: Option<&str>) -> Result<mp_music::Platform, Response> {
     match platform.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(mp_music::Platform::Youtube),
@@ -64,6 +65,7 @@ fn parse_platform_or_default(platform: Option<&str>) -> Result<mp_music::Platfor
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn run_named(
     st: &AppState,
     user: &AuthUser,
@@ -380,11 +382,10 @@ pub async fn play_song(
     station.note_user_intent();
     let busy = station.player.get_state() != mp_music::PlayerState::Idle
         || station.queue.lock().expect("queue").size() > 0;
-    if busy {
-        if let Err(r) = deny_unless(&st, &user, "clear") {
+    if busy
+        && let Err(r) = deny_unless(&st, &user, "clear") {
             return r;
         }
-    }
     {
         let mut q = station.queue.lock().expect("queue");
         replace_queue_with_song(&mut q, queued.clone());
@@ -482,11 +483,10 @@ pub async fn play_by_id(
     let queued = QueuedSong::from_track(track, QueueSource::User);
     let busy = station.player.get_state() != mp_music::PlayerState::Idle
         || station.queue.lock().expect("queue").size() > 0;
-    if busy {
-        if let Err(r) = deny_unless(&st, &user, "clear") {
+    if busy
+        && let Err(r) = deny_unless(&st, &user, "clear") {
             return r;
         }
-    }
     {
         let mut q = station.queue.lock().expect("queue");
         replace_queue_with_song(&mut q, queued.clone());
@@ -694,11 +694,10 @@ pub async fn profile_put(
 }
 
 fn record_current(st: &AppState) {
-    if let Some(station) = st.station.as_ref() {
-        if let Some(s) = station.queue.lock().expect("queue").current() {
+    if let Some(station) = st.station.as_ref()
+        && let Some(s) = station.queue.lock().expect("queue").current() {
             record_song(st, &s);
         }
-    }
 }
 
 fn record_song(st: &AppState, s: &QueuedSong) {

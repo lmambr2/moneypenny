@@ -19,6 +19,7 @@ use mp_voice::VoiceRuntime;
 use crate::roast::RoastRuntime;
 use crate::sc_org::ScOrgRuntime;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch_command(
     parsed: &ParsedCommand,
     subject: &Subject,
@@ -35,14 +36,13 @@ pub async fn dispatch_command(
     listeners: VoteAudience,
     session: Option<&crate::session_roles::SessionHandle>,
 ) -> Option<String> {
-    if let Some(engine) = rights {
-        if !engine.can(subject, &parsed.name, scope) {
+    if let Some(engine) = rights
+        && !engine.can(subject, &parsed.name, scope) {
             return Some(format!(
                 "You don't have permission to use '{}'.",
                 parsed.name
             ));
         }
-    }
     match parsed.name.as_str() {
         "remember" => Some(cmd_remember(db, rag, &parsed.args, &subject.uid)),
         "recall" => Some(cmd_recall(db, &subject.uid)),
@@ -120,13 +120,17 @@ pub async fn dispatch_command(
         }
         "work-items" | "workitems" => Some(cmd_work_items(db, &executor.prefix)),
         "skip" | "next" => {
-            if let Some(r) = radio {
-                if r.enabled() {
+            if let Some(r) = radio
+                && r.enabled() {
                     executor.station.clear_user_pause();
                     return Some(skip_via_radio(r).await);
                 }
-            }
             executor.execute(parsed).await
+        }
+        "newchat" => {
+            brain.clear_history(Some(&format!("ts:{}", subject.uid))).await;
+            brain.clear_history(Some(&format!("voice:{}", subject.uid))).await;
+            Some("Started a fresh conversation window.".into())
         }
         _ => executor.execute(parsed).await,
     }
@@ -383,7 +387,6 @@ async fn cmd_ops(
     args: &str,
 ) -> String {
     let sub = args
-        .trim()
         .split_whitespace()
         .next()
         .unwrap_or("status")
@@ -467,17 +470,15 @@ fn cmd_remember(db: &Database, rag: Option<&mp_rag::RagRuntime>, args: &str, uid
     if let Err(e) = db.memory().add(uid, fact) {
         return format!("Couldn't save that: {e}");
     }
-    if let Some(r) = rag {
-        if r.mempalace_enabled() {
-            if let Some(c) = r.mempalace.clone() {
+    if let Some(r) = rag
+        && r.mempalace_enabled()
+            && let Some(c) = r.mempalace.clone() {
                 let uid = uid.to_string();
                 let fact = fact.to_string();
                 tokio::spawn(async move {
                     let _ = c.remember(&uid, &fact).await;
                 });
             }
-        }
-    }
     let injection = rag.is_some_and(|r| r.memory_enabled());
     if injection {
         "Noted — I shan't forget, darling.".into()
@@ -519,12 +520,11 @@ async fn cmd_forget(
     if trimmed == "all" {
         let n = db.memory().forget(uid).unwrap_or(0);
         let mut mp_note = String::new();
-        if let Some(c) = palace {
-            if !c.forget(uid, true, None).await {
+        if let Some(c) = palace
+            && !c.forget(uid, true, None).await {
                 tracing::warn!(uid, "MemPalace forget-all failed");
                 mp_note = " (MemPalace may still have copies — re-run Sync or forget again)".into();
             }
-        }
         return if n > 0 {
             format!(
                 "Forgotten {n} fact{}.{mp_note}",
@@ -768,6 +768,7 @@ fn cmd_unrate(db: &Database, executor: &CommandExecutor, subject: &Subject) -> S
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_ask(
     brain: &mp_brain::BrainRuntime,
     rights: Option<&RightsEngine>,
@@ -778,9 +779,23 @@ async fn cmd_ask(
     mode: TurnMode,
     verb: &str,
 ) -> String {
-    let q = args.trim();
+    let raw = args.trim();
+    let (fresh, q) = if let Some(rest) = raw.strip_prefix("--fresh")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        (true, rest.trim())
+    } else {
+        (false, raw)
+    };
     if q.is_empty() {
         return format!("Usage: !{verb} <question>");
+    }
+    let conv_id = match scope {
+        Scope::Voice => format!("voice:{}", subject.uid),
+        _ => format!("ts:{}", subject.uid),
+    };
+    if fresh {
+        brain.clear_history(Some(&conv_id)).await;
     }
     if mode == TurnMode::Ask
         && rag.is_some_and(|r| r.rag_enabled())
@@ -797,10 +812,7 @@ async fn cmd_ask(
         client_turn_id: None,
         channel,
         text: q.to_string(),
-        conversation_id: Some(match scope {
-            Scope::Voice => format!("voice:{}", subject.uid),
-            _ => format!("ts:{}", subject.uid),
-        }),
+        conversation_id: Some(conv_id),
         subject: Some(TurnSubject {
             uid: Some(subject.uid.clone()),
             server_groups: Some(subject.server_groups.clone()),
@@ -881,7 +893,7 @@ async fn cmd_ask_library(
         .await;
     let mut calls = Vec::new();
     let mut tool_results = Vec::new();
-    for round in 1..=3 {
+    for round in 1..=5 {
         if result.tool_proposals.is_empty() {
             break;
         }
@@ -901,9 +913,6 @@ async fn cmd_ask_library(
                 arguments: proposal.arguments.clone(),
             });
             tool_results.push(mp_brain::ToolResultTurn { id, content: text });
-        }
-        if round == 3 {
-            break;
         }
         result = brain
             .complete_follow_up(req.clone(), &tools, &system, &calls, &tool_results)
@@ -1240,8 +1249,10 @@ mod dispatch_tests {
                 .into_iter()
                 .next()
                 .unwrap();
-            let mut tags = mp_db::TrackTags::default();
-            tags.genre = Some(genre.into());
+            let tags = mp_db::TrackTags {
+                genre: Some(genre.into()),
+                ..Default::default()
+            };
             db.tags()
                 .upsert(&song.id, &tags, mp_db::TagSource::Analyzer)
                 .unwrap();
@@ -1496,15 +1507,20 @@ mod dispatch_tests {
                 (201, vec![2]),
             ])),
         });
-        let mut cfg = mp_config::BotConfig::default();
-        cfg.admin_groups = vec![9];
-        cfg.rights = Some(serde_json::json!({
-            "rules": [
-                {"match": {"serverGroups": [100, "101"]}, "scope": "not-a-scope"},
-                {"match": {"serverGroups": ["106"]}}
-            ]
-        }));
-        cfg.session_roles.group_ids = vec![100, 201];
+        let cfg = mp_config::BotConfig {
+            admin_groups: vec![9],
+            rights: Some(serde_json::json!({
+                "rules": [
+                    {"match": {"serverGroups": [100, "101"]}, "scope": "not-a-scope"},
+                    {"match": {"serverGroups": ["106"]}}
+                ]
+            })),
+            session_roles: mp_config::SessionRolesConfig {
+                group_ids: vec![100, 201],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let handle = crate::session_roles::SessionHandle::from_bot_config(
             &cfg,
             Some(query.clone() as std::sync::Arc<dyn crate::session_roles::SessionQuery>),
@@ -1581,10 +1597,12 @@ mod dispatch_tests {
     #[tokio::test]
     async fn intsum_sends_the_skeleton_and_saves_when_flagged() {
         let (db, ex, rights, _brain) = world();
-        let mut settings = mp_brain::LlmSettings::default();
-        settings.enabled = true;
-        settings.url = "http://127.0.0.1:9".into();
-        settings.model = "test".into();
+        let settings = mp_brain::LlmSettings {
+            enabled: true,
+            url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            ..Default::default()
+        };
         let brain = mp_brain::BrainRuntime::from_settings(settings);
         let seen = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
         let seen_hook = std::sync::Arc::clone(&seen);

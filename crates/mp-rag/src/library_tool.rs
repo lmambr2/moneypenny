@@ -12,9 +12,9 @@ use crate::frontmatter::parse_frontmatter;
 use crate::ingest::ingest_doctrine_doc;
 use crate::store::{RetrievalStore, RetrievedChunk};
 
-const LIST_CAP: usize = 60;
-const READ_CHARS: usize = 24_000;
-const GROUNDING_CHARS: usize = 12_000;
+const LIST_CAP: usize = 250;
+const READ_CHARS: usize = 64_000;
+const GROUNDING_CHARS: usize = 32_000;
 
 const NO_RETRIEVAL: &str = "No knowledge-base documents were retrieved for this question. Do not invent document titles, file names, charters, or policies. Ordinary conversation needs no citation. If the question asks for a document you were not given, say you have no document on it.";
 
@@ -317,13 +317,14 @@ mod tests {
     }
 
     #[test]
-    fn list_formatter_caps_at_sixty() {
-        let rows: Vec<(String, String, i64)> = (0..61)
-            .map(|i| (format!("d{i:02}.md"), "unclassified".into(), 1))
+    fn list_formatter_caps_at_list_cap() {
+        let rows: Vec<(String, String, i64)> = (0..=LIST_CAP)
+            .map(|i| (format!("d{i:03}.md"), "unclassified".into(), 1))
             .collect();
         let text = format_doc_list(&rows);
-        assert!(text.contains("d00.md"));
-        assert!(!text.contains("d60.md —"));
+        assert!(text.contains("d000.md"));
+        assert!(text.contains(&format!("d{:03}.md —", LIST_CAP - 1)));
+        assert!(!text.contains(&format!("d{LIST_CAP:03}.md —")));
         assert!(text.contains("… and 1 more."));
     }
 

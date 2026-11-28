@@ -22,10 +22,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["Lane Ambrose"]
 publish = false
-repository = "https://github.com/lmambr2/moneypenny"
-rust-version = "1.85"
 
 [workspace.dependencies]
 audiopus = "0.2"

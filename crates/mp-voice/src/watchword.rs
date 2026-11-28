@@ -66,7 +66,7 @@ pub fn normalize_for_watchword(text: &str) -> String {
 
 pub fn normalize_voice_transcript(transcript: &str) -> String {
     let t = transcript.trim();
-    t.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | ':'))
+    t.trim_end_matches(['.', '!', '?', ',', ';', ':'])
         .trim()
         .to_string()
 }
@@ -121,7 +121,7 @@ fn canonicalize_spoken_verb(raw: &str) -> String {
 pub fn normalize_voice_command(command: &str) -> String {
     let command = canonicalize_spoken_verb(command);
     let trimmed = command
-        .trim_start_matches(|c: char| matches!(c, ',' | ':' | ';' | '-' | '–' | '—' | ' ' | '\t'))
+        .trim_start_matches([',', ':', ';', '-', '–', '—', ' ', '\t'])
         .trim();
     let chunk = trimmed.split([',', ';']).next().unwrap_or("").trim();
     let chunk = first_spoken_sentence(chunk);
@@ -156,7 +156,7 @@ fn finalize_command(raw: &str) -> String {
 fn finalize_command_segment(raw: &str) -> String {
     let raw = canonicalize_spoken_verb(raw);
     let trimmed = raw
-        .trim_start_matches(|c: char| matches!(c, ',' | ':' | ';' | '-' | '–' | '—' | ' ' | '\t'))
+        .trim_start_matches([',', ':', ';', '-', '–', '—', ' ', '\t'])
         .trim();
     let chunk = trimmed.split([',', ';']).next().unwrap_or("").trim();
     let stripped = strip_leading_filler(chunk);
@@ -205,11 +205,10 @@ pub fn watchword_aliases(watchword: &str) -> Vec<String> {
 
 fn split_penny(word: &str) -> Option<String> {
     for end in ["penny", "penney"] {
-        if let Some(prefix) = word.strip_suffix(end) {
-            if prefix.len() >= 3 && prefix.chars().all(|c| c.is_ascii_lowercase()) {
+        if let Some(prefix) = word.strip_suffix(end)
+            && prefix.len() >= 3 && prefix.chars().all(|c| c.is_ascii_lowercase()) {
                 return Some(format!("{prefix} {end}"));
             }
-        }
     }
     None
 }
@@ -321,7 +320,7 @@ pub fn is_actionable_voice_command(command: &str, aliases: &HashMap<String, Stri
     };
     let name = parsed
         .name
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'));
+        .trim_end_matches(['.', ',', '!', '?', ';', ':']);
     if !is_known_command(name) {
         return false;
     }
@@ -337,13 +336,12 @@ pub fn is_partial_safe_voice_command(command: &str, aliases: &HashMap<String, St
     };
     let name = parsed
         .name
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'));
+        .trim_end_matches(['.', ',', '!', '?', ';', ':']);
     PARTIAL_SAFE_COMMANDS.contains(&name) && parsed.args.trim().is_empty()
 }
 
 pub fn partial_mentions_command(partial: &str, command: &str) -> bool {
     let verb = command
-        .trim()
         .split_whitespace()
         .next()
         .unwrap_or("")
@@ -420,8 +418,8 @@ pub fn extract_command_segment(transcript: &str, watchword: &str) -> String {
     }
     let empty = HashMap::new();
 
-    if let Some(rest) = strip_watchword_prefix(&norm, watchword) {
-        if !rest.is_empty() {
+    if let Some(rest) = strip_watchword_prefix(&norm, watchword)
+        && !rest.is_empty() {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             let verb = extract_playback_verb(&tokens);
             if !verb.is_empty() && (verb == "play" || is_actionable_voice_command(&verb, &empty)) {
@@ -433,7 +431,6 @@ pub fn extract_command_segment(transcript: &str, watchword: &str) -> String {
             }
             return String::new();
         }
-    }
 
     if let Some(after) = alias_infix_after(&norm, watchword) {
         if !after.is_empty() {

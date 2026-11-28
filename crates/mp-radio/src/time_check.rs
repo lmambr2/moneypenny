@@ -133,11 +133,10 @@ pub fn tz_chars_ok(zone: &str) -> bool {
 
 /// `+%-I:%M %p` under `TZ` when `zone` is set. `LC_ALL=C` keeps AM/PM.
 pub fn clock_at(zone: Option<&str>, unix: i64) -> Option<String> {
-    if let Some(z) = zone {
-        if !tz_chars_ok(z) || !zoneinfo_ok(z) {
+    if let Some(z) = zone
+        && (!tz_chars_ok(z) || !zoneinfo_ok(z)) {
             return None;
         }
-    }
     let mut cmd = Command::new("date");
     cmd.env("LC_ALL", "C");
     if let Some(z) = zone {

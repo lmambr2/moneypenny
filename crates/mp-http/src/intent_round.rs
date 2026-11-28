@@ -23,7 +23,7 @@ pub(crate) fn offer_intent_tools(
     let mut tools = music_control_tools();
     tools.retain(|tool| {
         let name = tool["function"]["name"].as_str().unwrap_or("");
-        mp_control::tool_right(name).is_some_and(|cmd| allows(cmd))
+        mp_control::tool_right(name).is_some_and(&allows)
     });
     if delegate_configured && allows("analyst") {
         tools.push(delegate_tool());

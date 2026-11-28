@@ -363,7 +363,7 @@ impl TagStore<'_> {
             keys = kept;
         }
         let cap = match f.limit {
-            Some(n) if n.is_finite() => (n.min(100.0)).max(1.0) as usize,
+            Some(n) if n.is_finite() => n.clamp(1.0, 100.0) as usize,
             _ => 25,
         };
         keys.truncate(cap);

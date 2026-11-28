@@ -80,21 +80,23 @@ mod live {
 
         println!("generating identity (level 8)…");
         let identity = tsclient_rs::generateIdentity(8);
-        let mut opts = ClientOptions::default();
-        opts.server_password = std::env::var("TS6_SERVER_PASSWORD")
-            .ok()
-            .filter(|s| !s.is_empty());
-        opts.default_channel = std::env::var("DEFAULT_CHANNEL")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let opts = ClientOptions {
+            server_password: std::env::var("TS6_SERVER_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            default_channel: std::env::var("DEFAULT_CHANNEL")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            ..Default::default()
+        };
 
         let mut client = Client::new(identity, addr, nick, opts);
 
         let connected = Arc::new(AtomicBool::new(false));
         let voice_n = Arc::new(AtomicU32::new(0));
         let chat_n = Arc::new(AtomicU32::new(0));
-        let last_voice: Arc<std::sync::Mutex<Option<(i32, i32, Vec<u8>)>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        type VoiceSlot = Arc<std::sync::Mutex<Option<(i32, i32, Vec<u8>)>>>;
+        let last_voice: VoiceSlot = Arc::new(std::sync::Mutex::new(None));
         {
             let c = connected.clone();
             client.on_connected(Arc::new(move || {
@@ -125,7 +127,7 @@ mod live {
             client.on_voice_data(Arc::new(move |ev| {
                 if let EventMap::VoiceData(v) = ev {
                     let i = n.fetch_add(1, Ordering::SeqCst) + 1;
-                    if i <= 8 || i % 50 == 0 {
+                    if i <= 8 || i.is_multiple_of(50) {
                         println!(
                             "[4] voiceData #{i} clid={} codec={} bytes={}",
                             v.client_id,
@@ -190,8 +192,8 @@ mod live {
         }
         let inbound = voice_n.load(Ordering::SeqCst);
         println!("[4] inbound voice frames={inbound}");
-        if let Some((clid, codec, data)) = last_voice.lock().ok().and_then(|g| g.clone()) {
-            if let Some(ref mut dec) = decoder {
+        if let Some((clid, codec, data)) = last_voice.lock().ok().and_then(|g| g.clone())
+            && let Some(ref mut dec) = decoder {
                 match dec.decode_voice(&data) {
                     Ok(r) => println!(
                         "[4] decode last packet clid={clid} codec={codec} ok={} reason={} pcm={} frames={}",
@@ -203,7 +205,6 @@ mod live {
                     Err(e) => println!("[4] decode last packet FAILED: {e}"),
                 }
             }
-        }
 
         // Short Opus music send (2s) after listen so it does not eat the talk window.
         println!("[3] encoding 2s Opus music (CODEC_OPUS_MUSIC={CODEC_OPUS_MUSIC})…");

@@ -80,6 +80,7 @@ impl<S> Clone for BotLoop<S> {
 }
 
 impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         session: Arc<S>,
         station: Arc<MusicStation>,
@@ -272,15 +273,12 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
         let Some(mut n) = census else {
             return;
         };
-        if n == 0 {
-            if self.follow.maybe_follow(&*self.session, 0).await.is_some() {
-                if let Ok(all) = self.session.list_clients_result().await {
-                    if let Some(n2) = AutoFollow::humans_in_own(&*self.session, &all) {
+        if n == 0
+            && self.follow.maybe_follow(&*self.session, 0).await.is_some()
+                && let Ok(all) = self.session.list_clients_result().await
+                    && let Some(n2) = AutoFollow::humans_in_own(&*self.session, &all) {
                         n = n2;
                     }
-                }
-            }
-        }
         self.radio.on_poll(n);
         self.voice.on_channel_humans(n);
         self.note_llm_idle(n);
@@ -378,7 +376,7 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
     async fn reply_channel(&self, text: String) {
         {
             let mut last = self.reply_dedupe.lock().expect("dedupe");
-            if should_dedupe(&*last, &text) {
+            if should_dedupe(&last, &text) {
                 warn!(preview = %text.chars().take(80).collect::<String>(), "suppressing identical channel reply");
                 return;
             }
@@ -556,14 +554,13 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
         let reply = self
             .dispose_cmd(&parsed, &subject, Scope::Chat, invoker_id)
             .await;
-        if parsed.name == "ask" {
-            if let Some(text) = reply.clone() {
+        if parsed.name == "ask"
+            && let Some(text) = reply.clone() {
                 let this = self.clone();
                 tokio::spawn(async move {
                     this.speak_ask_reply(&text).await;
                 });
             }
-        }
         reply
     }
 
@@ -604,28 +601,26 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
         invoker_clid: i32,
     ) -> Option<String> {
         if matches!(parsed.name.as_str(), "mute" | "kick") {
-            if let Some(engine) = self.rights.as_deref() {
-                if !engine.can(subject, &parsed.name, scope) {
+            if let Some(engine) = self.rights.as_deref()
+                && !engine.can(subject, &parsed.name, scope) {
                     return Some(format!(
                         "You don't have permission to use '{}'.",
                         parsed.name
                     ));
                 }
-            }
             return Some(self.moderation(&parsed.name, &parsed.args, subject).await);
         }
         if matches!(
             parsed.name.as_str(),
             "move" | "moveclient" | "moveall" | "follow"
         ) {
-            if let Some(engine) = self.rights.as_deref() {
-                if !engine.can(subject, &parsed.name, scope) {
+            if let Some(engine) = self.rights.as_deref()
+                && !engine.can(subject, &parsed.name, scope) {
                     return Some(format!(
                         "You don't have permission to use '{}'.",
                         parsed.name
                     ));
                 }
-            }
             return Some(
                 self.moves
                     .handle(
@@ -866,14 +861,13 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
                                 parsed.name.as_str(),
                                 "move" | "moveclient" | "moveall" | "follow"
                             ) {
-                                if let Some(engine) = rights.as_deref() {
-                                    if !engine.can(&subject, &parsed.name, Scope::Voice) {
+                                if let Some(engine) = rights.as_deref()
+                                    && !engine.can(&subject, &parsed.name, Scope::Voice) {
                                         return Some(format!(
                                             "You don't have permission to use '{}'.",
                                             parsed.name
                                         ));
                                     }
-                                }
                                 return Some(
                                     moves
                                         .handle(
@@ -928,11 +922,10 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
                     },
                 )
                 .await;
-            if let Some(reply) = turn.reply.as_deref() {
-                if let Err(e) = session.send_text(Target::Channel, reply).await {
+            if let Some(reply) = turn.reply.as_deref()
+                && let Err(e) = session.send_text(Target::Channel, reply).await {
                     warn!(error = %e, "voice reply send_text failed");
                 }
-            }
             services.brain.set_delta_hook(None).await;
             {
                 let rest = {
@@ -970,10 +963,7 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
 
 fn should_dedupe(last: &Option<(String, Instant)>, text: &str) -> bool {
     let trimmed = text.trim();
-    match last {
-        Some((prev, at)) if prev == trimmed && at.elapsed().as_millis() < REPLY_DEDUPE_MS => true,
-        _ => false,
-    }
+    matches!(last, Some((prev, at)) if prev == trimmed && at.elapsed().as_millis() < REPLY_DEDUPE_MS)
 }
 
 #[allow(dead_code)]

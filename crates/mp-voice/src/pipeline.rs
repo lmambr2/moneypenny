@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use mp_config::{MIN_LISTEN_WINDOW_MS, VoiceConfig};
 
-use crate::speak::text_to_spoken;
 use crate::tts::HttpTtsClient;
 use crate::watchword::{
     PreparedVoiceCommand, WatchwordOptions, extract_watchword_command, is_actionable_voice_command,
@@ -224,9 +223,9 @@ impl VoicePipeline {
                 let should_speak = opts.speak.unwrap_or(true);
                 let mut tts_bytes = 0;
                 let mut tts_audio = None;
-                if should_speak && self.respond_with_voice {
-                    if let Some(tts) = tts {
-                        if let Some(ref r) = reply {
+                if should_speak && self.respond_with_voice
+                    && let Some(tts) = tts
+                        && let Some(ref r) = reply {
                             let spoken = voice_spoken_line(Some(r));
                             let chunks = spoken
                                 .map(|s| vec![s])
@@ -250,8 +249,6 @@ impl VoicePipeline {
                                 tts_audio = Some(audio_all);
                             }
                         }
-                    }
-                }
                 VoiceTurnResult {
                     reply,
                     watchword_only: false,
@@ -270,9 +267,11 @@ mod tests {
     use mp_config::VoiceConfig;
 
     fn pipe() -> VoicePipeline {
-        let mut cfg = VoiceConfig::default();
-        cfg.require_watchword = true;
-        cfg.text_wake_fallback = true;
+        let cfg = VoiceConfig {
+            require_watchword: true,
+            text_wake_fallback: true,
+            ..Default::default()
+        };
         VoicePipeline::from_config(&cfg, HashMap::new())
     }
 

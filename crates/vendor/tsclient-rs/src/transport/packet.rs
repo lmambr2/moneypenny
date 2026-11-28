@@ -35,12 +35,31 @@ pub struct Packet {
     pub received_at: std::time::Instant,
 }
 
-/// 与 JS `(p.typeFlagged & 0x0f) as PacketType` 对应：直接 transmute 保留原值，
-/// 不做 catch-all 映射。
+/// Convert the low 4-bit type nibble to a `PacketType`, returning `None` for
+/// undefined values (`9..=15`) so malformed UDP packets cannot trigger UB.
+pub fn try_packet_type_u8(raw: u8) -> Option<PacketType> {
+    match raw & 0x0f {
+        0 => Some(PacketType::Voice),
+        1 => Some(PacketType::VoiceWhisper),
+        2 => Some(PacketType::Command),
+        3 => Some(PacketType::CommandLow),
+        4 => Some(PacketType::Ping),
+        5 => Some(PacketType::Pong),
+        6 => Some(PacketType::Ack),
+        7 => Some(PacketType::AckLow),
+        8 => Some(PacketType::Init1),
+        _ => None,
+    }
+}
+
+pub fn try_packet_type(p: &Packet) -> Option<PacketType> {
+    try_packet_type_u8(p.type_flagged)
+}
+
+/// Extract a validated `PacketType` (callers on untrusted wire data must check
+/// `try_packet_type` / `try_packet_type_u8` first).
 pub fn packet_type(p: &Packet) -> PacketType {
-    // SAFETY: PacketType 为 #[repr(u8)]，低 4 位值域 0-8 均有对应变体。
-    // TS3 协议保证 type 字段不会超出已定义的变体范围。
-    unsafe { std::mem::transmute(p.type_flagged & 0x0f) }
+    try_packet_type(p).expect("packet_type called on invalid packet type nibble")
 }
 
 pub fn packet_flags(p: &Packet) -> u8 {

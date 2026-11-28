@@ -24,8 +24,8 @@ impl Qlz {
         let mut dest = vec![0u8; decompressed_size];
 
         if flags & 0x01 == 0 {
-            // 与 JS `dest.set(data.slice(headerLen, headerLen + decompressedSize))` 对应：
-            // slice 超出 data 长度时截断，set 只复制可用部分，剩余保持 0
+            // Mirrors JS `dest.set(data.slice(headerLen, headerLen + decompressedSize))`:
+            // if slice exceeds data length, copy available bytes and leave trailing zeros.
             let src = &data[header_len..];
             let n = src.len().min(decompressed_size);
             dest[..n].copy_from_slice(&src[..n]);

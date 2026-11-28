@@ -1,21 +1,15 @@
-# Moneypenny — Server edition overlay (x86_64, ideally NVIDIA GPU)
+# Moneypenny — Server overlay (x86_64 + GPU/CPU)
 #
 # Use with the base file:
 #   docker compose -f docker-compose.yml -f docker-compose.server.yml \
 #     --profile core --profile ollama --profile rag --profile voice-server up -d
 #
-# Or: ./install.sh --edition server
-#
 # Defaults: local Gemma 4 12B chat, Whisper medium (Vulkan on AMD), Piper TTS.
-# Can also act as the LAN LLM host for an SBC edition (docs/editions.md).
 
 services:
   bot:
     environment:
-      - RKLLAMA_URL=${RKLLAMA_URL:-http://ollama:11434}
-      - RKLLAMA_MODEL=${RKLLAMA_MODEL:-hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL}
       - EMBEDDING_URL=${EMBEDDING_URL:-http://ollama:11434}
-      # Higher-quality English embed on server (1024-d). SBC uses nomic v2.
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-bge-large-en-v1.5}
       - EMBEDDING_TIMEOUT_MS=${EMBEDDING_TIMEOUT_MS:-120000}
       - VECTOR_DB_URL=${VECTOR_DB_URL:-http://turbovec:6333}
@@ -24,7 +18,7 @@ services:
   ollama:
     environment:
       - OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS:-3}
-      - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-2}
+      - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-4}
     # Uncomment when nvidia-container-toolkit is installed:
     # deploy:
     #   resources:

@@ -95,12 +95,11 @@ pub(crate) async fn delete_device(
             return unavailable();
         }
     };
-    if device.revoked_at.is_none() {
-        if let Err(e) = st.db.handsets().revoke(&device.id) {
+    if device.revoked_at.is_none()
+        && let Err(e) = st.db.handsets().revoke(&device.id) {
             tracing::warn!(error = %e, "handset revoke failed");
             return unavailable();
         }
-    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -179,6 +178,7 @@ fn advertised(st: &AppState) -> Option<SocketAddr> {
     crate::parse_handset_advertise(&raw, admin)
 }
 
+#[allow(clippy::result_large_err)]
 fn active_devices(st: &AppState) -> Result<i64, Response> {
     match st.db.handsets().list() {
         Ok(rows) => Ok(rows.iter().filter(|d| d.revoked_at.is_none()).count() as i64),

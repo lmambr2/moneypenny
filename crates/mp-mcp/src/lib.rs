@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 
 pub const HIGH_IMPACT_TOOLS: &[&str] = &[
     "music_ban",
-    "music_stop",
-    "music_clear",
     "mod_mute",
     "mod_kick",
 ];
@@ -190,15 +188,21 @@ impl McpConfig {
 }
 
 pub fn is_high_impact(name: &str) -> bool {
-    HIGH_IMPACT_TOOLS.iter().any(|t| *t == name)
+    HIGH_IMPACT_TOOLS.contains(&name)
 }
 
-/// Timing-safe-ish compare (equal length XOR fold).
+/// Timing-safe compare without early return on length mismatch.
 pub fn token_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let x = *ab.get(i).unwrap_or(&0) as usize;
+        let y = *bb.get(i).unwrap_or(&0) as usize;
+        diff |= x ^ y;
     }
-    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    diff == 0
 }
 
 pub fn extract_bearer(authorization: Option<&str>) -> Option<String> {
@@ -314,14 +318,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confirm_blocks_stop_not_skip() {
+    fn confirm_blocks_ban_not_stop_or_skip() {
         let cfg = McpConfig {
             require_confirm: true,
             ..McpConfig::default()
         };
         let t = std::time::Instant::now();
-        assert!(check_confirm(&cfg, "music_stop", false, None, t, "r").is_some());
-        assert!(check_confirm(&cfg, "music_stop", true, None, t, "r").is_none());
+        assert!(check_confirm(&cfg, "music_ban", false, None, t, "r").is_some());
+        assert!(check_confirm(&cfg, "music_ban", true, None, t, "r").is_none());
+        assert!(check_confirm(&cfg, "music_stop", false, None, t, "r").is_none());
         assert!(check_confirm(&cfg, "music_skip", false, None, t, "r").is_none());
     }
 

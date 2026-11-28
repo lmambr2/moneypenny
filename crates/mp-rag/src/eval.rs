@@ -91,23 +91,20 @@ pub fn compute_memory_axes(
         injection_dedup_rate: None,
         latency_ms,
     };
-    if let (Some(gold), Some(top)) = (gold_hits, top_k_hits) {
-        if top > 0 {
+    if let (Some(gold), Some(top)) = (gold_hits, top_k_hits)
+        && top > 0 {
             axes.retrieval_precision = Some(f64::from(gold) / f64::from(top));
         }
-    }
-    if let Some(total) = total_claims {
-        if total > 0 {
+    if let Some(total) = total_claims
+        && total > 0 {
             axes.unsupported_claim_rate =
                 Some(f64::from(unsupported_claims.unwrap_or(0)) / f64::from(total));
         }
-    }
-    if let Some(cand) = candidates {
-        if cand > 0 {
+    if let Some(cand) = candidates
+        && cand > 0 {
             axes.injection_dedup_rate =
                 Some(f64::from(skipped_dedup.unwrap_or(0)) / f64::from(cand));
         }
-    }
     axes
 }
 
@@ -213,8 +210,8 @@ pub fn run_eval_case(c: &EvalCase, doctrine: &[EvalHit], org: &[String]) -> Eval
         }
     };
 
-    if pass {
-        if let Some(needle) = c.expect_includes.as_deref() {
+    if pass
+        && let Some(needle) = c.expect_includes.as_deref() {
             let blob = doctrine
                 .iter()
                 .map(|h| format!("{}{}", h.text, h.source))
@@ -227,7 +224,6 @@ pub fn run_eval_case(c: &EvalCase, doctrine: &[EvalHit], org: &[String]) -> Eval
                 reason = Some(format!("missing expected substring \"{needle}\""));
             }
         }
-    }
 
     if pass
         && matches!(c.expect, EvalExpect::Doctrine)

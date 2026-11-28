@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: MIT
 
 //! Static operator skills (PR-H2). Markdown in `{data_dir}/skills/`.
-//! Caps: 4 files, 2 KiB each, 6 KiB total. Overflow drops whole files.
-//! No `when:` router and no playbook capture.
+//! Caps: 32 files, 16 KiB each, 64 KiB total. Overflow drops whole files.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-pub const SKILL_MAX_FILES: usize = 4;
-pub const SKILL_MAX_FILE_BYTES: usize = 2 * 1024;
-pub const SKILL_MAX_TOTAL_BYTES: usize = 6 * 1024;
+pub const SKILL_MAX_FILES: usize = 32;
+pub const SKILL_MAX_FILE_BYTES: usize = 16 * 1024;
+pub const SKILL_MAX_TOTAL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadedSkills {
@@ -67,14 +66,13 @@ pub fn load_skills(dir: &Path) -> LoadedSkills {
         for t in &listed {
             loaded.tools.insert(t.clone());
         }
-        if let Some(steps) = meta.get("maxSteps").and_then(|s| s.parse::<u32>().ok()) {
-            if steps > 0 {
+        if let Some(steps) = meta.get("maxSteps").and_then(|s| s.parse::<u32>().ok())
+            && steps > 0 {
                 loaded.max_steps = Some(match loaded.max_steps {
                     Some(prev) => prev.min(steps),
                     None => steps,
                 });
             }
-        }
         let name = meta
             .get("name")
             .cloned()

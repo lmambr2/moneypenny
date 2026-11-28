@@ -160,6 +160,7 @@ pub fn may_run(st: &AppState, user: &AuthUser, command: &str) -> bool {
     engine.can(&subject, command, mp_rights::Scope::Chat)
 }
 
+#[allow(clippy::result_large_err)]
 pub fn deny_unless(st: &AppState, user: &AuthUser, command: &str) -> Result<(), Response> {
     if may_run(st, user, command) {
         return Ok(());

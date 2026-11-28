@@ -45,6 +45,7 @@ pub trait BumperFactory: Send + Sync {
 
 pub struct DirectorHooks {
     pub play_next: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    #[allow(clippy::type_complexity)]
     pub play_bumper: Arc<dyn Fn(&BuiltBumper, u32) + Send + Sync>,
     pub auto_program: Arc<dyn Fn() -> bool + Send + Sync>,
     pub stop_empty: Arc<dyn Fn() + Send + Sync>,
@@ -83,6 +84,7 @@ pub struct RadioDirector<F> {
     inner: Mutex<Inner>,
     dead_air_gen: AtomicU64,
     now_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    #[allow(clippy::type_complexity)]
     voice_floor: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
@@ -613,13 +615,11 @@ fn local_minutes_now() -> u32 {
         .arg("+%H:%M")
         .output()
         .ok();
-    if let Some(o) = out {
-        if let Ok(s) = String::from_utf8(o.stdout) {
-            if let Some(m) = parse_hhmm(s.trim()) {
+    if let Some(o) = out
+        && let Ok(s) = String::from_utf8(o.stdout)
+            && let Some(m) = parse_hhmm(s.trim()) {
                 return m;
             }
-        }
-    }
     0
 }
 
@@ -644,6 +644,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn harness(
         enabled: bool,
         every_n: u32,

@@ -208,7 +208,7 @@ pub fn parse_command(
     }
     let parts: Vec<&str> = without.split_whitespace().collect();
     let mut name = parts[0]
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
+        .trim_end_matches(['.', ',', '!', '?', ';', ':'])
         .to_lowercase();
     if let Some(alias) = aliases.get(&name) {
         name = alias.clone();

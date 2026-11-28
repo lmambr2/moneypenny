@@ -2,7 +2,7 @@
 """
 Moneypenny STT — whisper.cpp track (Server edition / AMD Vulkan).
 
-Same HTTP contract as services/stt-whisper and stt-rknn:
+Same HTTP contract as services/stt-whisper:
   GET  /health
   POST /asr
   POST /asr/stream
@@ -34,12 +34,13 @@ PORT = int(os.environ.get("PORT", "9000"))
 STT_MODEL = os.environ.get("STT_MODEL", "small").strip()
 STT_MODEL_PATH = os.environ.get("STT_MODEL_PATH", "").strip()
 STT_DEVICE = os.environ.get("STT_DEVICE", "auto").strip().lower()
+STT_LANGUAGE = os.environ.get("STT_LANGUAGE", "en").strip().lower()
 WHISPER_BIN = os.environ.get("WHISPER_BIN", "whisper-cli").strip()
 MODELS_DIR = Path(os.environ.get("STT_MODELS_DIR", "/models"))
 MAX_PCM_BYTES = int(os.environ.get("MAX_PCM_BYTES", str(25 * 1024 * 1024)))
 MIN_SPEECH_PEAK = float(os.environ.get("MIN_SPEECH_PEAK", "0.01"))
 SILENCE_TAIL_S = float(os.environ.get("SILENCE_TAIL_S", "0.8"))
-MAX_UTTERANCE_S = float(os.environ.get("MAX_UTTERANCE_S", "12"))
+MAX_UTTERANCE_S = float(os.environ.get("MAX_UTTERANCE_S", "45"))
 TARGET_SR = 16000
 ENGINE = "whisper-cpp"
 
@@ -52,9 +53,10 @@ _TX_LOCK = threading.Lock()
 def _resolve_device() -> str:
     if STT_DEVICE != "auto":
         return STT_DEVICE
-    # Prefer Vulkan when ICD present (AMD Server); else CPU.
-    if Path("/usr/share/vulkan/icd.d").exists() or Path("/etc/vulkan/icd.d").exists():
-        # Don't assume AMD only — if any ICD exists, try vulkan.
+    # Prefer Vulkan only when a GPU render device AND ICD are present; else CPU.
+    has_gpu = Path("/dev/dri").exists() and any(Path("/dev/dri").glob("renderD*"))
+    has_icd = Path("/usr/share/vulkan/icd.d").exists() or Path("/etc/vulkan/icd.d").exists()
+    if has_gpu and has_icd:
         return "vulkan"
     return "cpu"
 
@@ -112,9 +114,15 @@ def ensure_ready() -> None:
 def pcm_s16le_to_float(pcm: bytes, sample_rate: int, channels: int):
     import numpy as np
 
+    if sample_rate <= 0 or channels <= 0:
+        raise ValueError("sample_rate and channels must be positive")
     if len(pcm) < 2:
         return np.zeros(0, dtype=np.float32), sample_rate
     n = len(pcm) // 2
+    if channels > 1:
+        n -= n % channels
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32), sample_rate
     samples = np.frombuffer(pcm, dtype=np.int16, count=n).astype(np.float32) / 32768.0
     if channels > 1:
         samples = samples.reshape(-1, channels).mean(axis=1)
@@ -148,8 +156,6 @@ def _write_wav(path: Path, audio, sample_rate: int) -> None:
 
 
 def transcribe_audio(audio, sample_rate: int = TARGET_SR) -> str:
-    import numpy as np
-
     if audio is None or len(audio) < int(0.1 * sample_rate):
         return ""
     ensure_ready()
@@ -164,11 +170,11 @@ def transcribe_audio(audio, sample_rate: int = TARGET_SR) -> str:
             str(model),
             "-f",
             str(wav),
-            "-l",
-            "en",
             "-nt",  # no timestamps in stdout
             "-np",  # no prints progress noise where supported
         ]
+        if STT_LANGUAGE and STT_LANGUAGE != "auto":
+            cmd += ["-l", STT_LANGUAGE]
         # Device flags (whisper.cpp versions differ slightly; ignore unknown via fallback).
         env = os.environ.copy()
         if device in ("vulkan", "cuda"):
@@ -189,87 +195,132 @@ def transcribe_audio(audio, sample_rate: int = TARGET_SR) -> str:
             except subprocess.TimeoutExpired:
                 return ""
             if proc.returncode != 0:
-                # Minimal retry (flag differences across whisper.cpp versions).
-                retry = [WHISPER_BIN, "-m", str(model), "-f", str(wav), "-l", "en", "-nt"]
-                if device == "cpu":
-                    retry += ["--no-gpu"]
-                proc = subprocess.run(
-                    retry,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    env=env,
-                    check=False,
-                )
+                # Minimal CPU fallback retry when GPU/flag invocation fails.
+                retry = [WHISPER_BIN, "-m", str(model), "-f", str(wav), "-nt", "--no-gpu"]
+                if STT_LANGUAGE and STT_LANGUAGE != "auto":
+                    retry += ["-l", STT_LANGUAGE]
+                try:
+                    proc = subprocess.run(
+                        retry,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        env=env,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    return ""
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:300]
+            raise RuntimeError(f"whisper-cli failed (rc={proc.returncode}): {err}")
         out = (proc.stdout or "").strip()
-        if not out and proc.stderr:
-            # Some builds print transcript to stderr with -nt
-            err_lines = [
-                ln.strip()
-                for ln in proc.stderr.splitlines()
-                if ln.strip() and not ln.strip().startswith("[")
-            ]
-            out = " ".join(err_lines).strip()
         # whisper-cli often prefixes with whitespace / quotes
         return " ".join(out.split()).strip().strip('"')
 
 
-def _stream_state(client_id: str) -> dict[str, Any]:
-    with _STREAM_LOCK:
-        st = _STREAMS.get(client_id)
-        if st is None:
-            st = {
-                "chunks": [],
-                "last_voice": 0.0,
-                "started": 0.0,
-                "speaking": False,
-            }
-            _STREAMS[client_id] = st
-        return st
+STREAM_IDLE_TTL_S = 120.0
+
+
+def _stream_state_locked(client_id: str, now: float) -> dict[str, Any]:
+    stale = [
+        cid for cid, st in _STREAMS.items() if now - st.get("updated", now) > STREAM_IDLE_TTL_S
+    ]
+    for cid in stale:
+        _STREAMS.pop(cid, None)
+    st = _STREAMS.get(client_id)
+    if st is None:
+        st = {
+            "chunks": [],
+            "last_voice": 0.0,
+            "started": 0.0,
+            "updated": now,
+            "speaking": False,
+        }
+        _STREAMS[client_id] = st
+    else:
+        st["updated"] = now
+    return st
 
 
 def feed_stream(
-    client_id: str, pcm: bytes, sample_rate: int, channels: int
+    client_id: str,
+    pcm: bytes,
+    sample_rate: int,
+    channels: int,
+    command_mode: str = "",
 ) -> dict[str, Any]:
     import numpy as np
 
-    audio, sr = pcm_s16le_to_float(pcm, sample_rate, channels)
-    st = _stream_state(client_id)
+    mode = command_mode.strip().lower()
     now = time.time()
-    if st["started"] == 0.0 and len(audio):
-        st["started"] = now
-    pk = peak_float(audio)
-    if pk >= MIN_SPEECH_PEAK:
-        st["last_voice"] = now
-        st["speaking"] = True
-        st["chunks"].append(audio)
-    elif st["speaking"] and len(audio):
-        st["chunks"].append(audio)
-
-    duration = sum(len(c) for c in st["chunks"]) / float(sr or TARGET_SR)
-    silence = (now - st["last_voice"]) if st["last_voice"] else 0.0
-    should_final = st["speaking"] and (
-        (st["last_voice"] and silence >= SILENCE_TAIL_S and duration >= 0.25)
-        or duration >= MAX_UTTERANCE_S
-    )
-    # Stay passive until final — no KWS command mode (see stt-rknn comment).
-    if not should_final:
+    if mode == "clear":
+        with _STREAM_LOCK:
+            _STREAMS.pop(client_id, None)
         return {
             "partial": "",
             "final": None,
-            "speaking": st["speaking"],
+            "speaking": False,
             "listening": "passive",
             "keyword": None,
             "commandFinal": False,
         }
-    full = np.concatenate(st["chunks"]) if st["chunks"] else np.zeros(0, dtype=np.float32)
+    if mode == "extend":
+        with _STREAM_LOCK:
+            st = _stream_state_locked(client_id, now)
+            if st["speaking"]:
+                st["last_voice"] = now
+            speaking = st["speaking"]
+        return {
+            "partial": "",
+            "final": None,
+            "speaking": speaking,
+            "listening": "passive",
+            "keyword": None,
+            "commandFinal": False,
+        }
+
+    audio, sr = pcm_s16le_to_float(pcm, sample_rate, channels)
+    pk = peak_float(audio)
+    chunks_to_transcribe: list[Any] | None = None
+    with _STREAM_LOCK:
+        st = _stream_state_locked(client_id, now)
+        if st["started"] == 0.0 and len(audio):
+            st["started"] = now
+        if pk >= MIN_SPEECH_PEAK:
+            st["last_voice"] = now
+            st["speaking"] = True
+            st["chunks"].append(audio)
+        elif st["speaking"] and len(audio):
+            st["chunks"].append(audio)
+
+        duration = sum(len(c) for c in st["chunks"]) / float(sr or TARGET_SR)
+        silence = (now - st["last_voice"]) if st["last_voice"] else 0.0
+        should_final = st["speaking"] and (
+            (st["last_voice"] and silence >= SILENCE_TAIL_S and duration >= 0.25)
+            or duration >= MAX_UTTERANCE_S
+        )
+        # Stay passive until final — no KWS command mode on Whisper path.
+        if not should_final:
+            return {
+                "partial": "",
+                "final": None,
+                "speaking": st["speaking"],
+                "listening": "passive",
+                "keyword": None,
+                "commandFinal": False,
+            }
+        chunks_to_transcribe = list(st["chunks"])
+        _STREAMS.pop(client_id, None)
+    full = (
+        np.concatenate(chunks_to_transcribe)
+        if chunks_to_transcribe
+        else np.zeros(0, dtype=np.float32)
+    )
     text = ""
     try:
         text = transcribe_audio(full, sr)
     except Exception:
         traceback.print_exc()
-    with _STREAM_LOCK:
-        _STREAMS.pop(client_id, None)
     return {
         "partial": "",
         "final": text or None,
@@ -328,17 +379,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.split("?")[0]
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            sr = int(self.headers.get("X-Sample-Rate", "16000") or 16000)
+            ch = int(self.headers.get("X-Channels", "1") or 1)
+        except ValueError:
+            self._json(400, {"error": "invalid numeric header"})
+            return
+        if length < 0 or sr <= 0 or ch <= 0:
+            self._json(400, {"error": "invalid header values"})
+            return
         if length > MAX_PCM_BYTES:
             self._json(413, {"error": f"payload too large (max {MAX_PCM_BYTES} bytes)"})
             return
         pcm = self.rfile.read(length) if length else b""
-        sr = int(self.headers.get("X-Sample-Rate", "16000") or 16000)
-        ch = int(self.headers.get("X-Channels", "1") or 1)
         if path == "/asr/stream":
             cid = self.headers.get("X-Client-Id", "").strip() or "0"
+            cmd_mode = self.headers.get("X-Command-Mode", "")
             try:
-                out = feed_stream(cid, pcm, sr, ch)
+                out = feed_stream(cid, pcm, sr, ch, cmd_mode)
             except Exception as e:
                 traceback.print_exc()
                 self._json(500, {"error": str(e)})

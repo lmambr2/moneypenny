@@ -291,16 +291,14 @@ pub fn is_fact_active_at(valid_from: Option<&str>, valid_until: Option<&str>, as
     if !is_iso_date(as_of) {
         return true;
     }
-    if let Some(from) = valid_from.filter(|s| is_iso_date(s)) {
-        if as_of < from {
+    if let Some(from) = valid_from.filter(|s| is_iso_date(s))
+        && as_of < from {
             return false;
         }
-    }
-    if let Some(until) = valid_until.filter(|s| is_iso_date(s)) {
-        if as_of > until {
+    if let Some(until) = valid_until.filter(|s| is_iso_date(s))
+        && as_of > until {
             return false;
         }
-    }
     true
 }
 

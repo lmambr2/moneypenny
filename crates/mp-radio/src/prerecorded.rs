@@ -32,11 +32,10 @@ impl PrerecordedPool {
 
     fn ensure_scanned(&self) {
         let mut at = self.scanned_at.lock().expect("scan");
-        if let Some(t) = *at {
-            if t.elapsed() < RESCAN && !self.files.lock().expect("files").is_empty() {
+        if let Some(t) = *at
+            && t.elapsed() < RESCAN && !self.files.lock().expect("files").is_empty() {
                 return;
             }
-        }
         *at = Some(Instant::now());
         let dir = self.dir.lock().expect("dir").clone();
         let mut files = Vec::new();

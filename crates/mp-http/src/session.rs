@@ -301,11 +301,10 @@ pub fn extract_session_token(header: Option<&axum::http::HeaderValue>) -> Option
     let raw = header?.to_str().ok()?;
     for part in raw.split(';') {
         let part = part.trim();
-        if let Some(v) = part.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-            if !v.is_empty() {
+        if let Some(v) = part.strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+            && !v.is_empty() {
                 return Some(v.to_string());
             }
-        }
     }
     None
 }
@@ -355,6 +354,7 @@ fn client_ip(req: &Request<Body>, st: &AppState) -> String {
         .to_string()
 }
 
+#[allow(clippy::result_large_err)]
 async fn read_json<T: serde::de::DeserializeOwned>(req: Request<Body>) -> Result<T, Response> {
     let bytes = axum::body::to_bytes(req.into_body(), 100 * 1024)
         .await

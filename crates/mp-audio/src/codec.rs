@@ -130,8 +130,8 @@ impl NativeOpus {
                 frames: 1,
             });
         }
-        if let Some(frames) = split_opus_frames(packet) {
-            if frames.len() > 1 {
+        if let Some(frames) = split_opus_frames(packet)
+            && frames.len() > 1 {
                 let mut parts = Vec::new();
                 let mut n = 0u32;
                 for frame in &frames {
@@ -149,7 +149,6 @@ impl NativeOpus {
                     });
                 }
             }
-        }
         let reason = if packet.len() as u32 <= OPUS_DTX_MAX_BYTES {
             "dtx"
         } else {

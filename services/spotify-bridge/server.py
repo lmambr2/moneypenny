@@ -31,6 +31,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,6 +44,8 @@ CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
 ACCESS_TOKEN = os.environ.get("SPOTIFY_ACCESS_TOKEN", "").strip()
 REFRESH_TOKEN = os.environ.get("SPOTIFY_REFRESH_TOKEN", "").strip()
+_TOKEN_LOCK = threading.Lock()
+_TOKEN_EXPIRES_AT = 0.0
 
 
 def _json(handler: BaseHTTPRequestHandler, code: int, obj: dict) -> None:
@@ -58,7 +62,7 @@ def track_id(ref: str) -> str | None:
     m = re.search(r"spotify:track:([A-Za-z0-9]+)", ref)
     if m:
         return m.group(1)
-    m = re.search(r"open\.spotify\.com/track/([A-Za-z0-9]+)", ref)
+    m = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?track/([A-Za-z0-9]+)", ref, re.I)
     if m:
         return m.group(1)
     return None
@@ -69,55 +73,74 @@ def playlist_id(ref: str) -> str | None:
     m = re.search(r"spotify:playlist:([A-Za-z0-9]+)", ref)
     if m:
         return m.group(1)
-    m = re.search(r"open\.spotify\.com/playlist/([A-Za-z0-9]+)", ref)
+    m = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?playlist/([A-Za-z0-9]+)", ref, re.I)
     if m:
         return m.group(1)
     return None
 
 
-def _api_token() -> str | None:
-    global ACCESS_TOKEN
-    if ACCESS_TOKEN:
-        return ACCESS_TOKEN
-    if not (CLIENT_ID and CLIENT_SECRET and REFRESH_TOKEN):
-        return None
-    data = urllib.parse.urlencode(
-        {
-            "grant_type": "refresh_token",
-            "refresh_token": REFRESH_TOKEN,
-            "client_id": CLIENT_ID,
-            "client_secret": CLIENT_SECRET,
-        }
-    ).encode()
-    req = urllib.request.Request(
-        "https://accounts.spotify.com/api/token",
-        data=data,
-        method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode())
-            ACCESS_TOKEN = payload.get("access_token") or ""
+def _api_token(force_refresh: bool = False) -> str | None:
+    global ACCESS_TOKEN, _TOKEN_EXPIRES_AT
+    with _TOKEN_LOCK:
+        now = time.time()
+        can_refresh = bool(CLIENT_ID and CLIENT_SECRET and REFRESH_TOKEN)
+        if ACCESS_TOKEN and not force_refresh:
+            if not can_refresh or _TOKEN_EXPIRES_AT == 0.0 or now < _TOKEN_EXPIRES_AT:
+                return ACCESS_TOKEN
+        if not can_refresh:
             return ACCESS_TOKEN or None
-    except Exception as e:
-        print(f"[spotify-bridge] token refresh failed: {e}", flush=True)
-        return None
+        data = urllib.parse.urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": REFRESH_TOKEN,
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+            }
+        ).encode()
+        req = urllib.request.Request(
+            "https://accounts.spotify.com/api/token",
+            data=data,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode())
+                ACCESS_TOKEN = payload.get("access_token") or ""
+                ttl = int(payload.get("expires_in") or 3600)
+                _TOKEN_EXPIRES_AT = time.time() + max(60, ttl - 60)
+                return ACCESS_TOKEN or None
+        except Exception as e:
+            print(f"[spotify-bridge] token refresh failed: {e}", flush=True)
+            if force_refresh:
+                ACCESS_TOKEN = ""
+                _TOKEN_EXPIRES_AT = 0.0
+            return None
 
 
-def _api_get(path: str) -> dict | None:
-    tok = _api_token()
+def _api_get(path_or_url: str, _retried: bool = False) -> dict | None:
+    tok = _api_token(force_refresh=_retried)
     if not tok:
         return None
+    url = (
+        path_or_url
+        if path_or_url.startswith("https://api.spotify.com/")
+        else f"https://api.spotify.com/v1{path_or_url}"
+    )
     req = urllib.request.Request(
-        f"https://api.spotify.com/v1{path}",
+        url,
         headers={"Authorization": f"Bearer {tok}"},
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 401 and not _retried and CLIENT_ID and CLIENT_SECRET and REFRESH_TOKEN:
+            return _api_get(path_or_url, _retried=True)
+        print(f"[spotify-bridge] API {path_or_url} failed: {e}", flush=True)
+        return None
     except Exception as e:
-        print(f"[spotify-bridge] API {path} failed: {e}", flush=True)
+        print(f"[spotify-bridge] API {path_or_url} failed: {e}", flush=True)
         return None
 
 
@@ -215,32 +238,40 @@ class Handler(BaseHTTPRequestHandler):
             if not pid:
                 _json(self, 400, {"error": f"no Spotify playlist id in '{ref}'"})
                 return
-            data = _api_get(f"/playlists/{pid}/tracks?limit=100")
-            if data is None:
-                _json(
-                    self,
-                    503,
-                    {
-                        "error": "Spotify Web API unavailable — set SPOTIFY_CLIENT_ID/SECRET + refresh token",
-                        "tracks": [],
-                    },
-                )
-                return
+            next_path: str | None = f"/playlists/{pid}/tracks?limit=100"
             tracks = []
-            for item in data.get("items") or []:
-                t = item.get("track") or {}
-                if not t.get("id"):
-                    continue
-                arts = t.get("artists") or []
-                tracks.append(
-                    {
-                        "uri": t.get("uri") or f"spotify:track:{t['id']}",
-                        "title": t.get("name"),
-                        "artist": arts[0].get("name") if arts else "Spotify",
-                        "durationSec": int((t.get("duration_ms") or 0) / 1000) or None,
-                        "coverUrl": ((t.get("album") or {}).get("images") or [{}])[0].get("url"),
-                    }
-                )
+            pages = 0
+            while next_path and pages < 5:
+                data = _api_get(next_path)
+                if data is None:
+                    if pages == 0:
+                        _json(
+                            self,
+                            503,
+                            {
+                                "error": "Spotify Web API unavailable — set SPOTIFY_CLIENT_ID/SECRET + refresh token",
+                                "tracks": [],
+                            },
+                        )
+                        return
+                    break
+                pages += 1
+                for item in data.get("items") or []:
+                    t = item.get("track") or {}
+                    if not t.get("id"):
+                        continue
+                    arts = t.get("artists") or []
+                    tracks.append(
+                        {
+                            "uri": t.get("uri") or f"spotify:track:{t['id']}",
+                            "title": t.get("name"),
+                            "artist": arts[0].get("name") if arts else "Spotify",
+                            "durationSec": int((t.get("duration_ms") or 0) / 1000) or None,
+                            "coverUrl": ((t.get("album") or {}).get("images") or [{}])[0].get("url"),
+                        }
+                    )
+                nxt = data.get("next")
+                next_path = nxt if isinstance(nxt, str) and nxt.startswith("https://api.spotify.com/") else None
             _json(self, 200, {"tracks": tracks})
             return
 

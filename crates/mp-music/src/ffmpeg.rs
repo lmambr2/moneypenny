@@ -121,7 +121,7 @@ pub fn build_ffmpeg_args(
     audio_filter: Option<&str>,
     max_seconds: Option<f64>,
 ) -> Vec<String> {
-    let mut args = Vec::new();
+    let mut args = vec!["-loglevel".into(), "error".into(), "-nostats".into()];
     if url.starts_with("http://") || url.starts_with("https://") {
         args.extend(
             [
@@ -148,12 +148,11 @@ pub fn build_ffmpeg_args(
     args.push("file,http,https,tcp,tls,crypto".into());
     args.push("-i".into());
     args.push(url.to_string());
-    if let Some(max) = max_seconds {
-        if max.is_finite() && max > 0.0 {
+    if let Some(max) = max_seconds
+        && max.is_finite() && max > 0.0 {
             args.push("-t".into());
             args.push((max.floor() as i64).to_string());
         }
-    }
     if let Some(af) = audio_filter {
         let af = af.trim();
         if !af.is_empty()
@@ -244,9 +243,8 @@ mod tests {
             !a.iter()
                 .any(|s| s.contains("reconnect") || s.contains("http"))
         );
-        assert_eq!(
-            build_ffmpeg_pipe_args(0.0).iter().any(|s| s == "-ss"),
-            false
+        assert!(
+            !build_ffmpeg_pipe_args(0.0).iter().any(|s| s == "-ss")
         );
     }
 

@@ -101,11 +101,10 @@ fn from_fields(fields: Vec<(String, String)>, body: String) -> DocFrontmatter {
         match k.as_str() {
             "classification" => classification = norm_classification(&v),
             "tags" => tags = parse_list(&v),
-            "valid_until" | "validuntil" => {
-                if !v.is_empty() {
+            "valid_until" | "validuntil"
+                if !v.is_empty() => {
                     valid_until = Some(v);
                 }
-            }
             _ => {}
         }
     }

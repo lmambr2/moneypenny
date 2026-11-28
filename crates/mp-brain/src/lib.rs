@@ -25,9 +25,11 @@ pub use http::{FetchFn, HttpBrain, RawHttp};
 pub use idle::{IdleEvent, LLM_IDLE_UNLOAD_SECONDS_DEFAULT, LlmIdleGate};
 pub use in_process::{InProcessBrain, RetrieveCtx, RetrieveFn};
 pub use llm::{
-    ANALYST_DENIED, ANALYST_OFFLINE, DELEGATE_UNCONFIGURED, IntentResult, IntentToolCall,
-    LlmBackend, LlmSettings, OpenAiLlm, ScriptedLlm, ToolResultTurn, delegate_api_key_from_env,
-    delegate_complete, normalize_llm_base_url, tool_choice_for,
+    ANALYST_DENIED, ANALYST_OFFLINE, DELEGATE_UNCONFIGURED, HISTORY_MAX_PAIRS, HISTORY_MAX_TOKENS,
+    HISTORY_TTL_SECS, IntentResult, IntentToolCall, LLM_DELEGATE_MAX_TOKENS, LLM_NUM_CTX,
+    LlmBackend, LlmRouteHealth, LlmSettings, OpenAiLlm, ScriptedLlm, TALKER_RESIDENT_NUM_CTX,
+    ToolResultTurn, configured_num_ctx, delegate_api_key_from_env, delegate_complete,
+    extract_url_host, normalize_llm_base_url, penny_num_ctx, tool_choice_for,
 };
 pub use runtime::BrainRuntime;
 pub use text::extract_assistant_text;
@@ -124,7 +126,7 @@ mod tests {
                 Ok(vec![
                     TurnSource {
                         source: "kept.md".into(),
-                        text: Some("x".repeat(12_000)),
+                        text: Some("x".repeat(32_000)),
                         classification: Some("unclassified".into()),
                         score: Some(0.9),
                     },

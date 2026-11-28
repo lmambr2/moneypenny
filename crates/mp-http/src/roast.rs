@@ -416,12 +416,11 @@ fn strip_bbcode_and_urls(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(end) = s[i..].find(']') {
+        if bytes[i] == b'['
+            && let Some(end) = s[i..].find(']') {
                 i += end + 1;
                 continue;
             }
-        }
         if s[i..].starts_with("http://") || s[i..].starts_with("https://") {
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                 i += 1;

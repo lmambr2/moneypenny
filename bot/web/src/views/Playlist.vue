@@ -84,22 +84,22 @@ onMounted(async () => {
   const id = route.params.id as string;
   const platform = (route.query.platform as Source) || 'local';
 
-  const detailUrl =
-    kind === 'album' ? `/api/music/album/${id}/detail` : `/api/music/playlist/${id}/detail`;
-  const songsUrl = kind === 'album' ? `/api/music/album/${id}` : `/api/music/playlist/${id}`;
+  const encodedId = encodeURIComponent(id);
+  const songsUrl =
+    kind === 'album' ? `/api/music/album/${encodedId}` : `/api/music/playlist/${encodedId}`;
 
-  // allSettled, not Promise.all — if detail 404s but songs is fine
-  // (e.g., a playlist whose detail endpoint flaked but the song list
-  // resolved), we still want to show the songs rather than
-  // the "not found" empty state. For albums, detail always 404s — that
-  // is intentional; the fallback stub below handles it.
-  const [detailRes, songsRes] = await Promise.allSettled([
-    api.get(detailUrl, { params: { platform } }),
-    api.get(songsUrl, { params: { platform } }),
-  ]);
-
-  const detail = detailRes.status === 'fulfilled' ? detailRes.value.data?.playlist : null;
-  const songList = songsRes.status === 'fulfilled' ? (songsRes.value.data?.songs ?? []) : [];
+  let detail: PlaylistDetail | null = null;
+  let songList: Song[] = [];
+  let loadErr: any = null;
+  try {
+    const songsRes = await api.get(songsUrl, { params: { platform } });
+    detail = songsRes.data?.playlist ?? null;
+    songList = songsRes.data?.songs ?? [];
+  } catch (err) {
+    loadErr = err;
+    detail = null;
+    songList = [];
+  }
 
   if (detail) {
     playlist.value = detail;
@@ -116,12 +116,8 @@ onMounted(async () => {
     };
   } else {
     playlist.value = null;
-    if (detailRes.status === 'rejected') {
-      console.error(
-        'Failed to load detail:',
-        (detailRes.reason as any)?.response?.status,
-        (detailRes.reason as any)?.message,
-      );
+    if (loadErr) {
+      console.error('Failed to load playlist/album:', loadErr?.response?.status, loadErr?.message);
     }
   }
   songs.value = songList;

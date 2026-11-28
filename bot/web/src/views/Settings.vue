@@ -253,23 +253,8 @@
       </div>
     </section>
 
-    <!-- Command Prefix -->
-    <section class="settings-section">
-      <h2 class="section-title">Command Prefix</h2>
-      <div class="setting-row">
-        <div class="setting-label">
-          <Icon icon="mdi:console" class="setting-icon" />
-          Command Prefix
-        </div>
-        <div class="prefix-input-wrap">
-          <input v-model="commandPrefix" class="input input-sm" placeholder="!" />
-          <button class="btn-primary" @click="savePrefix">Save</button>
-        </div>
-      </div>
-    </section>
-    
     <!-- Idle Timeout -->
-    <section class="settings-section">
+    <section v-if="session.isAdmin.value" class="settings-section">
       <h2 class="section-title">Behavior</h2>
       <div class="setting-row">
         <div class="setting-label">
@@ -328,7 +313,7 @@
           <div class="profile-toggle-label">
             <Icon icon="mdi:robot-outline" class="setting-icon" /> AI assistant
           </div>
-          <div class="profile-toggle-hint">Enables <code>!ask</code> Q&amp;A and natural-language music control. Point at any OpenAI-compatible endpoint — local ollama/RKLLama on the Pi, or a remote GPU box.</div>
+          <div class="profile-toggle-hint">Enables <code>!ask</code> Q&amp;A and natural-language music control. Point at any OpenAI-compatible endpoint — local Ollama or a remote GPU host.</div>
         </div>
         <input type="checkbox" class="profile-toggle-switch" v-model="ai.llmEnabled" />
       </label>
@@ -338,9 +323,8 @@
         <div class="preset-row">
           <select v-model="ai.llmPreset" class="input" @change="applyLlmPreset">
             <option value="custom">Custom</option>
-            <option value="local_ollama">Local — ollama (Orange Pi, recommended)</option>
-            <option value="local_rkllama">Local — RKLLama (NPU)</option>
-            <option value="remote_chat_local_embed">Remote chat (LAN) + local embeddings (Pi)</option>
+            <option value="local_ollama">Local — Ollama (recommended)</option>
+            <option value="remote_chat_local_embed">Remote chat (LAN) + local embeddings</option>
             <option value="remote_gpu">Remote GPU server (chat + embeddings)</option>
           </select>
         </div>
@@ -1497,8 +1481,7 @@
           <div class="profile-toggle-hint">
             Inbound voice → STT → control router → optional TTS reply. Say the
             <strong>watchword</strong> first (default <code>Moneypenny</code>), e.g. “Moneypenny, pause”.
-            Needs dual-track Whisper STT + <strong>Piper</strong> TTS
-            (<code>voice-edge</code> / <code>voice-server</code>). Samples:
+            Needs Whisper STT (<code>voice-server</code>) + <strong>Piper</strong> TTS. Samples:
             <a href="https://rhasspy.github.io/piper-samples/" target="_blank" rel="noopener">piper-samples</a>.
           </div>
         </div>
@@ -1609,7 +1592,7 @@
         <p v-if="voicePanel.error" class="user-error">{{ voicePanel.error }}</p>
         <p class="profile-toggle-hint">
           Smoke test routes a transcript through the control router (no Opus capture). Save settings first — needs an active bot connection.
-          STT: <code>http://stt-whisper:9000</code> (SBC: profile <code>voice-edge</code> / Whisper base NPU; Server: <code>voice-server</code>). TTS: Piper. Mock: <code>voice-dev</code> on :9001.
+          STT: <code>http://stt-whisper:9000</code> (profile <code>voice-server</code>). TTS: Piper. Mock: <code>voice-dev</code> on :9001.
         </p>
         <div class="llm-status-card" style="margin-top:10px">
           <div class="profile-toggle-label" style="margin-bottom:6px">
@@ -1830,8 +1813,6 @@ const editForm = reactive({
   serverPassword: '',
 });
 
-const commandPrefix = ref('!');
-
 async function createBot() {
   if (!newBotName.value || !newBotServer.value) return;
   try {
@@ -1943,10 +1924,6 @@ async function toggleBot(botId: string, connected: boolean) {
   }
 }
 
-async function savePrefix() {
-  // Prefix is saved client-side for now
-}
-
 // Idle timeout
 const idleTimeout = ref(0);
 
@@ -2021,12 +1998,7 @@ async function saveAutoFollow() {
 }
 
 // --- AI & Permissions (admin only) ---
-type LlmPresetId =
-  | 'custom'
-  | 'local_ollama'
-  | 'local_rkllama'
-  | 'remote_chat_local_embed'
-  | 'remote_gpu';
+type LlmPresetId = 'custom' | 'local_ollama' | 'remote_chat_local_embed' | 'remote_gpu';
 
 const LLM_PRESETS: Record<
   LlmPresetId,
@@ -2053,44 +2025,34 @@ const LLM_PRESETS: Record<
   },
   local_ollama: {
     llmUrl: 'http://ollama:11434',
-    llmModel: 'hf.co/unsloth/gemma-4-E2B-it-qat-GGUF:UD-Q4_K_XL',
+    llmModel: 'hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL',
     llmFallbackUrl: '',
     llmFallbackModel: '',
     llmDelegateUrl: '',
     llmDelegateModel: '',
     embeddingUrl: 'http://ollama:11434',
-    embeddingModel: 'embeddinggemma',
-  },
-  local_rkllama: {
-    llmUrl: 'http://rkllama:8080',
-    llmModel: 'npu-llm',
-    llmFallbackUrl: '',
-    llmFallbackModel: '',
-    llmDelegateUrl: '',
-    llmDelegateModel: '',
-    embeddingUrl: 'http://ollama:11434',
-    embeddingModel: 'embeddinggemma',
+    embeddingModel: 'bge-large-en-v1.5',
   },
   // Presets never enable 31B analyst — that is an explicit toggle (VRAM).
   remote_chat_local_embed: {
     llmUrl: 'http://gpu-host:11434',
     llmModel: 'hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL',
     llmFallbackUrl: 'http://ollama:11434',
-    llmFallbackModel: 'hf.co/unsloth/gemma-4-E2B-it-qat-GGUF:UD-Q4_K_XL',
+    llmFallbackModel: 'hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL',
     llmDelegateUrl: '',
     llmDelegateModel: '',
     embeddingUrl: 'http://ollama:11434',
-    embeddingModel: 'embeddinggemma',
+    embeddingModel: 'bge-large-en-v1.5',
   },
   remote_gpu: {
     llmUrl: 'http://gpu-host:11434',
     llmModel: 'hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL',
     llmFallbackUrl: 'http://ollama:11434',
-    llmFallbackModel: 'hf.co/unsloth/gemma-4-E2B-it-qat-GGUF:UD-Q4_K_XL',
+    llmFallbackModel: 'hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL',
     llmDelegateUrl: '',
     llmDelegateModel: '',
     embeddingUrl: 'http://gpu-host:11434',
-    embeddingModel: 'embeddinggemma',
+    embeddingModel: 'bge-large-en-v1.5',
   },
 };
 
@@ -3120,15 +3082,18 @@ const llm = reactive({
 
 const llmStatusLabel = computed(() => {
   if (!llm.configured) return 'Not configured';
-  if (llm.available && llm.activeFallback) return 'Reachable via Pi NPU fallback';
+  if (llm.available && llm.activeFallback) return 'Reachable via fallback';
+  if (llm.available && llm.delegateConfigured && !llm.delegateAvailable) {
+    return 'Primary OK — analyst node unreachable';
+  }
+  if (llm.available && llm.delegateConfigured && llm.delegateAvailable) {
+    return 'Primary + analyst reachable';
+  }
   if (llm.available && llm.fallbackConfigured && llm.primaryAvailable) {
     return 'Primary reachable (fallback ready)';
   }
   if (llm.available) return 'Reachable';
   if (llm.fallbackConfigured && llm.fallbackAvailable) return 'Primary down — fallback only';
-  if (llm.delegateConfigured && !llm.delegateAvailable)
-    return 'Primary OK — analyst node unreachable';
-  if (llm.delegateConfigured && llm.delegateAvailable) return 'Primary + analyst reachable';
   return 'Configured but unreachable';
 });
 
@@ -3676,8 +3641,8 @@ function auditActionClass(action: string): string {
 onMounted(() => {
   store.fetchBots(); // Refresh bot status on page visit
   store.fetchHomeData(); // Library track count + home cards (YT saves land in /music/youtube/)
-  loadIdleTimeout();
   if (session.isAdmin.value) {
+    loadIdleTimeout();
     loadUsers();
     loadAudit();
     loadAiSettings();

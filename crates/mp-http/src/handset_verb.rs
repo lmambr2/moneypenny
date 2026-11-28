@@ -164,6 +164,7 @@ async fn finish_verb(
     tracing::info!(tool = %prepared.name, status, "handset verb finished");
 }
 
+#[allow(clippy::result_large_err)]
 fn prepare(body: &[u8]) -> Result<Prepared, Response> {
     let parsed: VerbBody = match serde_json::from_slice(body) {
         Ok(parsed) => parsed,
@@ -233,6 +234,7 @@ fn unexpected_field(name: &str, body: &VerbBody) -> Option<&'static str> {
     None
 }
 
+#[allow(clippy::result_large_err)]
 fn arguments_for(name: &str, body: &VerbBody) -> Result<Value, Response> {
     match name {
         "pause" | "resume" | "skip" | "stop" | "now_playing" => Ok(json!({})),
@@ -275,6 +277,7 @@ fn parse_level(level: Option<&Value>) -> Result<i64, ()> {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn required_query(query: Option<&Value>) -> Result<String, Response> {
     let Some(Value::String(query)) = query else {
         return Err(coded(
@@ -301,6 +304,7 @@ fn required_query(query: Option<&Value>) -> Result<String, Response> {
     Ok(query.to_string())
 }
 
+#[allow(clippy::result_large_err)]
 fn parse_source(source: &Value) -> Result<&str, Response> {
     let Some(source) = source.as_str() else {
         return Err(bad_source());

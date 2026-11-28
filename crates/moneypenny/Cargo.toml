@@ -13,9 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["ts6"]
 ts6 = ["mp-ts/tsclient-rs"]
-sbc = []
 server = []
-npu = []
 
 [dependencies]
 clap.workspace = true

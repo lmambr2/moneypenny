@@ -33,19 +33,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Capture the caller's overrides BEFORE sourcing: deploy-common.sh assigns Pi
-# defaults (dietpi@opi5) at source time, so a `${DEPLOY_HOST:-...}` afterwards
-# would silently inherit the decommissioned Pi instead of the x86 server.
-_caller_host="${DEPLOY_HOST:-}"
-_caller_path="${DEPLOY_PATH:-}"
-_caller_ssh="${DEPLOY_SSH_OPTS:-}"
+_deploy_die()  { echo "deploy: $*" >&2; exit 1; }
+_deploy_ok()   { echo "OK: $*"; }
+_deploy_warn() { echo "WARN: $*" >&2; }
 
-# shellcheck source=scripts/lib/deploy-common.sh
-source "$ROOT/scripts/lib/deploy-common.sh"
-
-DEPLOY_HOST="${_caller_host:-allie@192.168.1.89}"
-DEPLOY_PATH="${_caller_path:-/media/storage/moneypenny}"
-DEPLOY_SSH_OPTS="${_caller_ssh:--o ClearAllForwardings=yes -o ConnectTimeout=20}"
+DEPLOY_HOST="${DEPLOY_HOST:-allie@192.168.1.89}"
+DEPLOY_PATH="${DEPLOY_PATH:-/media/storage/moneypenny}"
+DEPLOY_SSH_OPTS="${DEPLOY_SSH_OPTS:--o ClearAllForwardings=yes -o ConnectTimeout=20}"
 
 # The overlay MUST come last so its host-network/bind settings win.
 COMPOSE_FLAGS='-f docker-compose.yml -f docker-compose.server.yml -f docker-compose.rootless-fix.yml'
@@ -119,10 +113,10 @@ verify() {
 
   # 3. TeamSpeak. A bot that is up but not connected looks identical to success
   #    from the health endpoint alone.
-  if remote "docker logs moneypenny_bot_1 2>&1 | tail -200 | grep -qa 'connected to server'"; then
+  if remote "docker logs moneypenny_bot_1 2>&1 | tail -200 | grep -qaE 'ts connected|ts session: live'"; then
     _deploy_ok "connected to TeamSpeak"
   else
-    _deploy_warn "no 'connected to server' in recent bot logs"
+    _deploy_warn "no 'ts connected' / 'ts session: live' in recent bot logs"
     fail=1
   fi
 

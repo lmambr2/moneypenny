@@ -33,11 +33,7 @@ pub async fn complete_turn_opts(
                     error: Some(err.to_string()),
                 };
             }
-            let turn_id = if matches!(err, BrainError::Unavailable(_)) {
-                format!("brain-down-{}", now_tag())
-            } else {
-                format!("brain-down-{}", now_tag())
-            };
+            let turn_id = format!("brain-down-{}", now_tag());
             TurnResponse {
                 turn_id,
                 client_turn_id: req.client_turn_id,

@@ -96,11 +96,10 @@ impl AutoFollow {
         let cooldown = Duration::from_secs(self.settings.cooldown_sec());
         {
             let last = self.last_move.lock().expect("last move");
-            if let Some(at) = *last {
-                if at.elapsed() < cooldown {
+            if let Some(at) = *last
+                && at.elapsed() < cooldown {
                     return None;
                 }
-            }
         }
         let all = session.list_clients().await;
         if all.is_empty() {

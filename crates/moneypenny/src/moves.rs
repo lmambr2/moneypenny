@@ -35,7 +35,7 @@ impl MoveRuntime {
         let now = Instant::now();
         let mut g = self.moves.lock().expect("moves");
         g.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-        if g.len() >= 5 {
+        if g.len() >= 30 {
             return false;
         }
         g.push(now);
@@ -178,9 +178,9 @@ impl MoveRuntime {
         if targets.is_empty() {
             return "Nobody else is in this channel to move.".into();
         }
-        if targets.len() > 10 {
+        if targets.len() > 100 {
             return format!(
-                "Too many clients ({}) — max 10 per mass move. Move individuals with moveclient.",
+                "Too many clients ({}) — max 100 per mass move. Move individuals with moveclient.",
                 targets.len()
             );
         }
@@ -227,11 +227,10 @@ impl MoveRuntime {
 }
 
 async fn resolve_clid(q: &QueryClient, target: &str) -> Result<i32, String> {
-    if let Ok(id) = target.parse::<i32>() {
-        if id > 0 {
+    if let Ok(id) = target.parse::<i32>()
+        && id > 0 {
             return Ok(id);
         }
-    }
     let list = q.client_list_groups().await?;
     let lower = target.to_ascii_lowercase();
     list.into_iter()

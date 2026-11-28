@@ -112,9 +112,11 @@ impl LiveSession {
         let identity = load_or_create_identity(&self.config.identity_path)?;
         let addr = format!("{}:{}", self.config.host, self.config.port);
         tracing::info!(addr = %addr, nick = %self.config.nick, "ts connect");
-        let mut opts = ClientOptions::default();
-        opts.server_password = self.config.server_password.clone();
-        opts.default_channel = self.config.default_channel.clone();
+        let opts = ClientOptions {
+            server_password: self.config.server_password.clone(),
+            default_channel: self.config.default_channel.clone(),
+            ..Default::default()
+        };
         let mut client = Client::new(identity, addr, self.config.nick.clone(), opts);
 
         let tx = self.tx.clone();
@@ -302,11 +304,10 @@ impl LiveSession {
         if q.is_empty() {
             return None;
         }
-        if let Some(qc) = self.query.as_ref() {
-            if let Ok(ch) = qc.resolve_channel(q).await {
+        if let Some(qc) = self.query.as_ref()
+            && let Ok(ch) = qc.resolve_channel(q).await {
                 return Some(ch.cid);
             }
-        }
         let c = self.client_arc().await?;
         let rows = c
             .exec_command_with_response("channellist", 4000)
@@ -526,10 +527,25 @@ fn row_to_presence(row: std::collections::HashMap<String, String>) -> Option<Pre
         .or_else(|| row.get("nickname"))
         .cloned()
         .unwrap_or_default();
+    let uid = row
+        .get("client_unique_identifier")
+        .cloned()
+        .unwrap_or_default();
+    let server_groups = row
+        .get("client_servergroups")
+        .map(|s| {
+            s.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     Some(PresenceClient {
         id,
         channel_id,
         client_type,
         nickname,
+        uid,
+        server_groups,
     })
 }

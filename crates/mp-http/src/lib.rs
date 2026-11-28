@@ -282,10 +282,15 @@ struct LlmHealth {
     route: &'static str,
     degraded: bool,
     last_age_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url_host: Option<String>,
 }
 
-async fn health() -> Json<HealthBody> {
+async fn health(State(st): State<AppState>) -> Json<HealthBody> {
     let native = mp_audio::native_audio_backend() == "rust-libopus";
+    let h = st.brain.llm_health().await;
     Json(HealthBody {
         status: "ok",
         version: "0.1.0",
@@ -294,9 +299,11 @@ async fn health() -> Json<HealthBody> {
             active: if native { "native" } else { "unavailable" },
         },
         llm: LlmHealth {
-            route: "none",
-            degraded: false,
-            last_age_sec: None,
+            route: h.route,
+            degraded: h.degraded,
+            last_age_sec: h.last_age_sec,
+            model: (!h.model.trim().is_empty()).then_some(h.model),
+            url_host: h.url_host,
         },
     })
 }
@@ -321,13 +328,7 @@ fn security_headers() -> SetResponseHeaderLayer<HeaderValue> {
 }
 
 pub fn router(state: AppState) -> Router {
-    let public = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/healthz", get(healthz))
-        .route("/api/config/public-url", get(public_url))
-        .route("/api/openapi.json", get(openapi::openapi_json))
-        .route("/api/docs", get(openapi::docs_html))
-        .route("/api/docs/", get(openapi::docs_html))
+    let public_session = Router::new()
         .route("/api/session/needs-setup", get(session::needs_setup))
         .route("/api/session/setup", post(session::setup))
         .route("/api/session/login", post(session::login))
@@ -337,7 +338,17 @@ pub fn router(state: AppState) -> Router {
             "/api/session/change-password",
             post(session::change_password),
         )
-        .route("/v1/turn", post(brain::turn));
+        .layer(DefaultBodyLimit::max(100 * 1024));
+
+    let public = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/healthz", get(healthz))
+        .route("/api/config/public-url", get(public_url))
+        .route("/api/openapi.json", get(openapi::openapi_json))
+        .route("/api/docs", get(openapi::docs_html))
+        .route("/api/docs/", get(openapi::docs_html))
+        .route("/v1/turn", post(brain::turn))
+        .merge(public_session);
 
     let protected = Router::new()
         .route(
@@ -438,7 +449,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/music/tracks/{id}", delete(music_api::track_delete))
         .route("/api/music/analyze/status", get(music_api::analyze_status))
         .route("/api/music/analyze", post(music_api::analyze_post))
-        .route("/api/music/upload", post(music_api::music_upload))
+        .route(
+            "/api/music/upload",
+            post(music_api::music_upload).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
         .route("/api/bot/ace-step/generate", post(stubs::not_ported))
         .route("/api/rag/doctrine/new", post(rag_api::doctrine_new))
         .route("/api/rag/doctrine/reindex", post(rag_api::doctrine_reindex))
@@ -4480,7 +4494,9 @@ mod tests {
                     .uri("/mcp/tools/call")
                     .header("content-type", "application/json")
                     .header("authorization", "Bearer phase8-test")
-                    .body(Body::from(r#"{"name":"music_stop","arguments":{}}"#))
+                    .body(Body::from(
+                        r#"{"name":"music_ban","arguments":{"query":"bad song"}}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -4501,7 +4517,7 @@ mod tests {
                     .uri("/mcp/tools/call")
                     .header("content-type", "application/json")
                     .header("authorization", "Bearer phase8-test")
-                    .body(Body::from(r#"{"name":"music_skip","arguments":{}}"#))
+                    .body(Body::from(r#"{"name":"music_stop","arguments":{}}"#))
                     .unwrap(),
             )
             .await
@@ -4521,7 +4537,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .header("authorization", "Bearer phase8-test")
                     .body(Body::from(
-                        r#"{"name":"music_stop","arguments":{"confirm":true}}"#,
+                        r#"{"name":"music_ban","arguments":{"query":"bad song","confirm":true}}"#,
                     ))
                     .unwrap(),
             )
@@ -5726,11 +5742,13 @@ mod tests {
             sock.write_all(chunk.as_bytes()).await.unwrap();
             sock.write_all(b"0\r\n\r\n").await.unwrap();
         });
-        let mut settings = mp_brain::LlmSettings::default();
-        settings.enabled = true;
-        settings.url = format!("http://{}", addr);
-        settings.model = "test".into();
-        settings.timeout_ms = 5_000;
+        let settings = mp_brain::LlmSettings {
+            enabled: true,
+            url: format!("http://{}", addr),
+            model: "test".into(),
+            timeout_ms: 5_000,
+            ..Default::default()
+        };
         let llm = mp_brain::OpenAiLlm::from_settings(&settings);
         let buf = Arc::new(std::sync::Mutex::new(String::new()));
         let spoken = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

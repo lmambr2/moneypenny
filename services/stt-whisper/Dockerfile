@@ -20,5 +20,7 @@ ENV PORT=9000 \
     STT_EAGER_LOAD=1
 
 EXPOSE 9000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD python3 -c "import os,urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','9000')+'/health',timeout=3).status==200 else 1)"
 # Models download to /root/.cache — use a volume in compose for persistence.
 CMD ["python3", "-u", "/app/server.py"]

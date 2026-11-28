@@ -37,7 +37,11 @@ pub fn install_local_seed(state: &AppState) {
 }
 
 fn saturated_ids(db: &Database, policy: &AutoDjRepeat) -> HashSet<String> {
-    if !policy.enabled || policy.max_plays < 1 || !(policy.cooldown_hours > 0.0) {
+    if !policy.enabled
+        || policy.max_plays < 1
+        || !policy.cooldown_hours.is_finite()
+        || policy.cooldown_hours <= 0.0
+    {
         return HashSet::new();
     }
     let bot_id = db.profile().active_id();

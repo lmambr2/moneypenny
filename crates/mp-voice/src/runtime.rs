@@ -49,6 +49,7 @@ pub struct VoiceRuntime {
     watch: Mutex<DuplexWatch>,
     duplex_health: Mutex<Option<DuplexHealth>>,
     talker_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    #[allow(clippy::type_complexity)]
     send_opus: Mutex<Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>>,
     pump: Mutex<DuplexPcmPump>,
     encoder: Mutex<Option<mp_audio::NativeOpus>>,
@@ -260,9 +261,7 @@ impl VoiceRuntime {
                 "Voice: first inbound packet"
             );
         }
-        let Some(dec) = cap.decoder.as_mut() else {
-            return None;
-        };
+        let dec = cap.decoder.as_mut()?;
         let decoded = dec.decode_voice(opus).ok()?;
         if !decoded.ok {
             return None;
@@ -605,14 +604,12 @@ impl VoiceRuntime {
                 let should_speak = opts.speak.unwrap_or(true);
                 let mut tts_bytes = 0;
                 let mut tts_audio = None;
-                if should_speak && cfg.respond_with_voice {
-                    if let Some(ref r) = reply {
-                        if let Some(audio) = self.synthesize_reply(r).await {
+                if should_speak && cfg.respond_with_voice
+                    && let Some(ref r) = reply
+                        && let Some(audio) = self.synthesize_reply(r).await {
                             tts_bytes = audio.len();
                             tts_audio = Some(audio);
                         }
-                    }
-                }
                 VoiceTurnResult {
                     reply,
                     watchword_only: false,

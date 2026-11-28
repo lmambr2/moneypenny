@@ -1,29 +1,18 @@
 # Moneypenny — docker compose orchestration
 #
-# TWO EDITIONS (docs/editions.md, RELEASES.md):
-#   sbc:    -f docker-compose.yml -f docker-compose.sbc.yml
-#   server: -f docker-compose.yml -f docker-compose.server.yml
-# ./install.sh --edition sbc|server|auto writes COMPOSE_FILE + COMPOSE_PROFILES.
+# Use with the server overlay:
+#   docker compose -f docker-compose.yml -f docker-compose.server.yml \
+#     --profile core --profile ollama --profile rag --profile voice-server up -d
 #
 # Profiles:
 #   core        : the bot itself (always)
-#   npu         : rkllama on the RK3588 NPU (SBC offline opt-in only)
-#   ollama      : Ollama CPU/GPU inference (embeddings both; chat on server)
-#   voice-edge  : Whisper STT base (RKNN NPU) + piper-tts — SBC (stt-rknn overlay)
-#   voice-server: Whisper STT medium + piper-tts — Server (whisper.cpp)
+#   ollama      : Ollama CPU/GPU inference (chat + embeddings)
+#   voice-server: Whisper STT (whisper.cpp + optional Vulkan) + piper-tts
 #   voice-dev   : stt-mock only (CI)
-#   (Removed: profile "voice" / sherpa-stt / Kokoro — V2 2026-07)
 #   rag         : TurboVec vector store (services/turbovec-bridge)
 #   memory      : MemPalace semantic memory bridge
-#   stream      : Tidal bridge
+#   stream      : Tidal bridge (+ optional spotify)
 #   server      : optional TS6 server container
-#
-# Examples:
-#   Server:  docker compose -f docker-compose.yml -f docker-compose.server.yml \
-#              --profile core --profile ollama --profile rag --profile voice-server up -d
-#   SBC:     docker compose -f docker-compose.yml -f docker-compose.sbc.yml \
-#              --profile core --profile ollama --profile rag --profile voice-edge up -d
-#   NPU opt: ... -f docker-compose.npu.yml --profile npu
 
 services:
   # Optional: stand up a TS6 instance (use only if you don't already have one).
@@ -60,32 +49,15 @@ services:
     networks:
       - moneypenny
 
-  # Hand-rolled RKLLama gateway — OpenAI /v1 over librkllmrt 1.3.x (aarch64 / RK3588).
-  # Model: ./models/npu-llm/*.rkllm (see docker-compose.npu.yml for NPU mounts).
-  rkllama:
-    build:
-      context: ./services/rkllama
-      dockerfile: Dockerfile
-    profiles: ["npu"]
-    privileged: true
-    restart: unless-stopped
-    volumes:
-      - ./models:/models
-    ports:
-      - "127.0.0.1:8080:8080"   # OpenAI-compatible API — localhost only
-    networks:
-      - moneypenny
-
-  # The Moneypenny bot itself (fork + our changes)
+  # The Moneypenny bot itself (Rust binary + Vue 3 SPA)
   bot:
     build:
-      context: ./bot
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: crates/Dockerfile
     profiles: ["core"]
     restart: unless-stopped
     # No hard depends_on the LLM: the bot starts fine without one (LLM features
-    # are gated and configurable from the web UI), and the backend varies by
-    # arch (rkllama / ollama / external). It reaches the chosen one via RKLLAMA_URL.
+    # are gated and configurable from the web UI).
     env_file:
       # Optional — the bot also configures via the web UI / config.json, so a
       # missing .env (e.g. before first setup) shouldn't block startup.
@@ -105,23 +77,32 @@ services:
       # NOT merge `environment` keys defined in more than one file (the base
       # value wins), so an overlay alone silently fails to take effect.
       - BIND_ADDRESS=${BIND_ADDRESS:-0.0.0.0}
-      # OpenAI-compatible LLM endpoint. Defaults to Ollama + Gemma 4 E2B (the
-      # validated default — NPU gives no decode speedup, see ROADMAP); the
-      # installer overrides via .env, and --llm npu repoints these at rkllama.
-      - RKLLAMA_URL=${RKLLAMA_URL:-http://ollama:11434}
-      - RKLLAMA_MODEL=${RKLLAMA_MODEL:-hf.co/unsloth/gemma-4-E2B-it-qat-GGUF:UD-Q4_K_XL}
+      - WEB_PORT=${WEB_PORT:-3000}
+      - TRUST_PROXY=${TRUST_PROXY:-}
+      - TRUST_PROXY_HOPS=${TRUST_PROXY_HOPS:-}
+      - RIGHTS_ENABLED=${RIGHTS_ENABLED:-}
+      - ADMIN_GROUPS=${ADMIN_GROUPS:-}
+      # OpenAI-compatible LLM endpoint (defaults to local Ollama in config).
+      # RKLLAMA_URL / RKLLAMA_MODEL are kept as silent fallbacks for existing .env files.
+      - LLM_URL=${LLM_URL:-}
+      - LLM_MODEL=${LLM_MODEL:-}
+      - LLM_FALLBACK_URL=${LLM_FALLBACK_URL:-}
+      - LLM_FALLBACK_MODEL=${LLM_FALLBACK_MODEL:-}
+      - LLM_DELEGATE_URL=${LLM_DELEGATE_URL:-}
+      - LLM_DELEGATE_MODEL=${LLM_DELEGATE_MODEL:-}
+      - RKLLAMA_URL=${RKLLAMA_URL:-}
+      - RKLLAMA_MODEL=${RKLLAMA_MODEL:-}
       # RAG (Phase 5). Empty embedding URL → reuses ollama.
-      # SBC default nomic-embed-text-v2-moe; Server overlay may set bge-large-en-v1.5.
       - VECTOR_DB_URL=${VECTOR_DB_URL:-http://turbovec:6333}
       - EMBEDDING_URL=${EMBEDDING_URL:-}
-      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-nomic-embed-text-v2-moe}
-      - EMBEDDING_TIMEOUT_MS=${EMBEDDING_TIMEOUT_MS:-600000}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-bge-large-en-v1.5}
+      - EMBEDDING_TIMEOUT_MS=${EMBEDDING_TIMEOUT_MS:-120000}
       # Optional cross-encoder (TEI /rerank). Empty = ANN only.
       - RERANKER_URL=${RERANKER_URL:-}
       - RERANKER_MODEL=${RERANKER_MODEL:-bge-reranker-large}
       # Phase 7 MemPalace (profile memory). URL only — enable toggles in Settings.
       - MEMPALACE_URL=${MEMPALACE_URL:-}
-      # File-drop disk mount (optional — see TS6_FILES_HOST_DIR volume above)
+      # File-drop disk mount (optional — see TS6_FILES_HOST_DIR volume below)
       - TS6_FILES_DIR=${TS6_FILES_DIR:-}
       - TS6_VIRTUAL_SERVER_ID=${TS6_VIRTUAL_SERVER_ID:-1}
       # Container path is always /music (volume mount below). .env MUSIC_DIR is the
@@ -174,8 +155,7 @@ services:
     networks:
       - moneypenny
 
-  # Ollama — CPU/GPU LLM inference (OpenAI-compatible at /v1) for x86-64 and any
-  # non-NPU host. The installer pulls a small model after first start.
+  # Ollama — CPU/GPU LLM inference (OpenAI-compatible at /v1).
   ollama:
     image: ollama/ollama:latest
     profiles: ["ollama"]
@@ -185,9 +165,8 @@ services:
     ports:
       - "127.0.0.1:11434:11434"   # OpenAI-compatible API — localhost only
     environment:
-      # Keep LLM + embedding models resident — !ask needs both on the Pi.
-      - OLLAMA_MAX_LOADED_MODELS=2
-      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=3
+      - OLLAMA_NUM_PARALLEL=2
     networks:
       - moneypenny
     # NVIDIA GPU: install nvidia-container-toolkit on the host and uncomment:
@@ -200,10 +179,10 @@ services:
     #           capabilities: [gpu]
 
   # One-shot: pull embedding model(s) into the shared ollama volume.
-  # Profiles: ollama + rag. Override EMBEDDING_MODEL / EMBEDDING_MODEL_EXTRA.
+  # Profile: ollama only (so --profile rag works with external/host Ollama).
   ollama-embed-pull:
     image: ollama/ollama:latest
-    profiles: ["ollama", "rag"]
+    profiles: ["ollama"]
     restart: "no"
     depends_on:
       - ollama
@@ -211,7 +190,7 @@ services:
       - ollama-models:/root/.ollama
     environment:
       - OLLAMA_HOST=http://ollama:11434
-      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-nomic-embed-text-v2-moe}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-bge-large-en-v1.5}
       - EMBEDDING_MODEL_EXTRA=${EMBEDDING_MODEL_EXTRA:-}
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -232,29 +211,25 @@ services:
     networks:
       - moneypenny
 
-  # Dual-track STT (same service name → bot always uses http://stt-whisper:9000).
-  # Edition overlays swap the image:
-  #   SBC:    services/stt-rknn        (NPU RKNN → faster-whisper CPU fallback)
-  #   Server: services/stt-whisper-cpp (whisper.cpp + optional Vulkan)
-  # Base build = legacy faster-whisper (dev / unoverlaid).
-  # Bot: voice.sttUrl=http://stt-whisper:9000  + textWakeFallback=true
+  # Whisper STT sidecar (bot always uses http://stt-whisper:9000).
+  # Server overlay swaps to services/stt-whisper-cpp (+ optional Vulkan).
+  # Base build = faster-whisper CPU fallback.
+  # Bot: voice.sttUrl=http://stt-whisper:9000 + textWakeFallback=true
   stt-whisper:
     build:
       context: ./services/stt-whisper
       dockerfile: Dockerfile
-    profiles: ["voice-edge", "voice-server"]
+    profiles: ["voice-server"]
     restart: unless-stopped
     ports:
       - "127.0.0.1:9000:9000"
     environment:
-      - STT_MODEL=${STT_MODEL:-tiny}
+      - STT_MODEL=${STT_MODEL:-medium}
       - STT_DEVICE=${STT_DEVICE:-auto}
       - STT_COMPUTE_TYPE=${STT_COMPUTE_TYPE:-}
       - STT_BACKEND=${STT_BACKEND:-faster-whisper}
       - STT_EAGER_LOAD=${STT_EAGER_LOAD:-1}
       - STT_MODELS_DIR=${STT_MODELS_DIR:-/models}
-      - RKNN_MODELS_DIR=${RKNN_MODELS_DIR:-/models/rknn}
-      - STT_FALLBACK=${STT_FALLBACK:-faster-whisper}
     volumes:
       - whisper-models:/models
       - whisper-fw-cache:/root/.cache
@@ -275,14 +250,14 @@ services:
     networks:
       - moneypenny
 
-  # Piper TTS — OpenAI /v1/audio/speech (KokoroTtsClient name is historical).
+  # Piper TTS — OpenAI /v1/audio/speech.
   # Bot: voice.ttsUrl=http://piper-tts:8880
   # Optional: mount a Piper .onnx and set PIPER_MODEL=/models/voice.onnx
   piper-tts:
     build:
       context: ./services/piper-tts
       dockerfile: Dockerfile
-    profiles: ["voice-edge", "voice-server"]
+    profiles: ["voice-server"]
     restart: unless-stopped
     ports:
       - "127.0.0.1:8880:8880"
@@ -363,7 +338,6 @@ services:
 
 volumes:
   ts-data:
-  rkllama-cache:
   ollama-models:
   whisper-models:
   whisper-fw-cache:

@@ -253,6 +253,7 @@ enum Heard {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish(
     st: AppState,
     guard: OwnedMutexGuard<()>,
@@ -326,7 +327,8 @@ fn speak_line(reply: &str, tools: &[Value]) -> Option<String> {
     let source = if !reply.is_empty() {
         reply.to_string()
     } else {
-        let result = tools.iter().find_map(|tool| {
+        
+        tools.iter().find_map(|tool| {
             if tool.get("ok")?.as_bool() != Some(true) {
                 return None;
             }
@@ -340,8 +342,7 @@ fn speak_line(reply: &str, tools: &[Value]) -> Option<String> {
             } else {
                 Some(result.to_string())
             }
-        })?;
-        result
+        })?
     };
     let chunks = mp_voice::tts_speak_chunks(&source);
     let first = chunks.first().map(String::as_str).unwrap_or("");

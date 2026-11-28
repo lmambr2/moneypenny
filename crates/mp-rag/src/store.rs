@@ -12,7 +12,7 @@ use crate::error::{RagError, Result};
 use crate::validity::is_doctrine_expired;
 use crate::vector::{VectorPoint, VectorStore};
 
-const EMBED_BATCH_SIZE: usize = 8;
+const EMBED_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RetrievedChunk {
@@ -86,7 +86,7 @@ impl RetrievalStore {
         }
         let points: Vec<VectorPoint> = chunks
             .iter()
-            .zip(vectors.into_iter())
+            .zip(vectors)
             .map(|(c, vector)| VectorPoint {
                 id: c.id.clone(),
                 vector,

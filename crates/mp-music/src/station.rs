@@ -41,6 +41,7 @@ pub struct MusicStation {
     votes: Mutex<VoteState>,
     /// Bumped when a person asks for a track, so an in-flight radio seed can drop.
     playback_epoch: AtomicU64,
+    #[allow(clippy::type_complexity)]
     on_user_playback: Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>,
 }
 
@@ -61,7 +62,7 @@ pub enum VoteAudience {
 }
 
 pub fn vote_needed(listeners_excluding_bot: u32) -> u32 {
-    ((listeners_excluding_bot + 1) / 2).max(1)
+    listeners_excluding_bot.div_ceil(2).max(1)
 }
 
 impl MusicStation {
@@ -272,15 +273,14 @@ impl MusicStation {
         if !flags.contains(&'l') && YoutubeClient::can_handle(q) {
             return Err(());
         }
-        if !flags.contains(&'l') && (is_spotify_ref(q) || is_tidal_url(q)) {
-            if let Some(t) = self
+        if !flags.contains(&'l') && (is_spotify_ref(q) || is_tidal_url(q))
+            && let Some(t) = self
                 .stream_bridge
                 .resolve_track(q)
                 .filter(|t| !self.blocked(t))
             {
                 return Ok(Some(t));
             }
-        }
         if !flags.contains(&'l') && is_streamable_url(q) {
             return Ok(stream_track(q).filter(|t| !self.blocked(t)));
         }
@@ -470,8 +470,8 @@ impl MusicStation {
         }
         self.player
             .play(url, elapsed.max(0.0), song.duration as f64);
-        if song.platform == Platform::Youtube && self.youtube_save_enabled() {
-            if let Some(lib) = self.yt_library.lock().expect("yt lib").clone() {
+        if song.platform == Platform::Youtube && self.youtube_save_enabled()
+            && let Some(lib) = self.yt_library.lock().expect("yt lib").clone() {
                 lib.save_in_background(
                     song.id.clone(),
                     song.name.clone(),
@@ -479,7 +479,6 @@ impl MusicStation {
                     song.duration,
                 );
             }
-        }
         self.arm_prefetch();
         true
     }
@@ -528,9 +527,7 @@ impl MusicStation {
             let mut q = self.queue.lock().expect("queue");
             replace_queue_with_tracks(&mut q, songs, mode)
         };
-        let Some(first) = first else {
-            return None;
-        };
+        let first = first?;
         self.player.reset_failures();
         let _ = self.resolve_and_play_async(&first).await;
         Some(first)
@@ -556,11 +553,10 @@ impl MusicStation {
                 } else {
                     song.id.as_str()
                 };
-                if let Some(lib) = self.yt_library.lock().expect("yt lib").as_ref() {
-                    if let Some(p) = lib.lookup(key) {
+                if let Some(lib) = self.yt_library.lock().expect("yt lib").as_ref()
+                    && let Some(p) = lib.lookup(key) {
                         return Some(p);
                     }
-                }
                 self.youtube.playback_url(key)
             }
             Platform::Stream => {
@@ -619,9 +615,7 @@ impl MusicStation {
                 let mut q = self.queue.lock().expect("queue");
                 q.next()
             };
-            let Some(song) = next else {
-                return None;
-            };
+            let song = next?;
             if self.resolve_and_play(&song) {
                 return Some(song);
             }
@@ -636,9 +630,7 @@ impl MusicStation {
                 let mut q = self.queue.lock().expect("queue");
                 q.next()
             };
-            let Some(song) = next else {
-                return None;
-            };
+            let song = next?;
             if self.resolve_and_play_async(&song).await {
                 return Some(song);
             }
@@ -693,15 +685,12 @@ impl MusicStation {
 
     fn find_local_by_video_id(&self, video_id: &str) -> Option<Track> {
         let tag = format!("[{video_id}]");
-        if let Some(lib) = self.yt_library.lock().expect("yt lib").as_ref() {
-            if let Some(path) = lib.lookup(video_id) {
-                if let Some(ResolveHit::Song(t)) = self.local.resolve_input(&path) {
-                    if !self.blocked(&t) {
+        if let Some(lib) = self.yt_library.lock().expect("yt lib").as_ref()
+            && let Some(path) = lib.lookup(video_id)
+                && let Some(ResolveHit::Song(t)) = self.local.resolve_input(&path)
+                    && !self.blocked(&t) {
                         return Some(t);
                     }
-                }
-            }
-        }
         for t in self.local.search(video_id, 32) {
             if self.blocked(&t) {
                 continue;
@@ -765,10 +754,12 @@ impl MusicStation {
     pub fn pause_playback(&self) -> String {
         let state = self.player.get_state();
         let current = self.queue.lock().expect("queue").current();
-        if (state == PlayerState::Playing || state == PlayerState::Paused) && current.is_some() {
+        if (state == PlayerState::Playing || state == PlayerState::Paused)
+            && let Some(ref cur) = current
+        {
             let elapsed = self.player.get_elapsed().max(0.0).floor();
             *self.user_pause.lock().expect("pause") = Some(UserPause {
-                song_id: current.as_ref().unwrap().id.clone(),
+                song_id: cur.id.clone(),
                 elapsed,
             });
             self.player.stop();
@@ -799,17 +790,16 @@ impl MusicStation {
         }
         let current = self.queue.lock().expect("queue").current();
         let checkpoint = self.user_pause.lock().expect("pause");
-        if let (Some(cur), Some(cp)) = (current.as_ref(), checkpoint.as_ref()) {
-            if cur.id == cp.song_id {
+        if let (Some(cur), Some(cp)) = (current.as_ref(), checkpoint.as_ref())
+            && cur.id == cp.song_id {
                 let elapsed = cp.elapsed;
                 drop(checkpoint);
-                if !self.resume_song_at(&cur, elapsed) {
+                if !self.resume_song_at(cur, elapsed) {
                     return "Could not resume — try play again".into();
                 }
                 *self.user_pause.lock().expect("pause") = None;
                 return "Resumed".into();
             }
-        }
         "Nothing to resume".into()
     }
 }
@@ -983,7 +973,7 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(st.player.get_state(), PlayerState::Playing);
         assert_eq!(st.queue.lock().unwrap().current().unwrap().id, alpha);
-        let n2 = st.enqueue_local_ids(&[beta.clone()]).await;
+        let n2 = st.enqueue_local_ids(std::slice::from_ref(&beta)).await;
         assert_eq!(n2, 1);
         assert_eq!(st.queue.lock().unwrap().current().unwrap().id, alpha);
         assert_eq!(st.enqueue_local_ids(&["missing".into()]).await, 0);

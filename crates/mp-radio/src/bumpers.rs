@@ -220,14 +220,13 @@ impl LiveBumperFactory {
             return None;
         }
         let voice = self.tts_voice.lock().expect("tts").clone();
-        if cacheable {
-            if let Some(path) = self.cache.get(&voice, text) {
+        if cacheable
+            && let Some(path) = self.cache.get(&voice, text) {
                 return Some(BuiltBumper {
                     path: path.to_string_lossy().into_owned(),
                     label: label.into(),
                 });
             }
-        }
         let url = self.tts_url.lock().expect("tts").clone();
         if url.trim().is_empty() {
             tracing::debug!(label, "radio: bumper skipped — no TTS URL");
@@ -245,8 +244,8 @@ impl LiveBumperFactory {
             tracing::warn!(label, "radio: bumper TTS returned empty audio");
             return None;
         }
-        if cacheable {
-            if let Some(path) = self
+        if cacheable
+            && let Some(path) = self
                 .cache
                 .put(&voice, text, &audio, &format, "unclassified")
             {
@@ -255,7 +254,6 @@ impl LiveBumperFactory {
                     label: label.into(),
                 });
             }
-        }
         let ext = if format.is_empty() {
             "wav"
         } else {
@@ -658,14 +656,9 @@ pub fn is_meta_bumper_script(text: &str) -> bool {
         return true;
     }
     let words = t.split_whitespace().count();
-    if words <= 12
-        && (low.contains("radio bumper")
+    words <= 12 && (low.contains("radio bumper")
             || low.contains("spoken line")
             || low.contains("announcement"))
-    {
-        return true;
-    }
-    false
 }
 
 pub fn is_bumper_eligible_material(text: &str) -> bool {
@@ -694,17 +687,14 @@ pub fn is_bumper_eligible_material(text: &str) -> bool {
         }
     }
     let low = t.to_ascii_lowercase();
-    if TOOLING_PHRASES.iter().any(|p| low.contains(p)) {
-        return false;
-    }
-    true
+    !TOOLING_PHRASES.iter().any(|p| low.contains(p))
 }
 
 fn clip_material_for_speech(material: &str, cap: usize) -> Option<String> {
     if !is_bumper_eligible_material(material) {
         return None;
     }
-    let limit = cap.min(45);
+    let limit = cap.max(12);
     let sentences = sentence_matches(material.trim());
     if sentences.is_empty() {
         return None;
@@ -716,7 +706,7 @@ fn clip_material_for_speech(material: &str, cap: usize) -> Option<String> {
         let Some(first) = sentence.chars().next() else {
             continue;
         };
-        if !(first.is_ascii_uppercase() || first.is_ascii_digit()) || sentence.len() < 16 {
+        if first.is_control() || sentence.len() < 12 {
             continue;
         }
         let n = sentence.split_whitespace().count();
@@ -725,9 +715,6 @@ fn clip_material_for_speech(material: &str, cap: usize) -> Option<String> {
         }
         out.push(sentence.to_string());
         words += n;
-        if out.len() >= 2 {
-            break;
-        }
     }
     let clip = out.join(" ").trim().to_string();
     if clip.is_empty() || is_meta_bumper_script(&clip) {
@@ -761,11 +748,12 @@ fn sentence_matches(material: &str) -> Vec<String> {
 }
 
 fn speakable_clip(material: &str, cap: usize) -> Option<String> {
-    let clipped = clip_words(material, 120);
-    if let Some(s) = clip_material_for_speech(&clipped, cap) {
+    let limit = cap.max(12);
+    let clipped = clip_words(material, limit.max(120));
+    if let Some(s) = clip_material_for_speech(&clipped, limit) {
         return Some(s);
     }
-    let fallback = clip_words(&clipped, cap.min(45));
+    let fallback = clip_words(&clipped, limit);
     if fallback.len() >= 12
         && is_bumper_eligible_material(&fallback)
         && !is_meta_bumper_script(&fallback)
@@ -887,11 +875,10 @@ pub fn clean_bumper_script(raw: &str) -> Option<String> {
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»'))
         .trim()
         .to_string();
-    if t.to_ascii_lowercase().starts_with("rewrite") {
-        if let Some(i) = t.find(['.', '!', '?']) {
+    if t.to_ascii_lowercase().starts_with("rewrite")
+        && let Some(i) = t.find(['.', '!', '?']) {
             t = t[i + 1..].trim().to_string();
         }
-    }
     if t.is_empty() || is_meta_bumper_script(&t) {
         None
     } else {
@@ -999,8 +986,10 @@ mod tests {
         assert!(plain.starts_with("The time is "), "{plain}");
         assert!(plain.contains(" AM") || plain.contains(" PM"), "{plain}");
 
-        let mut cfg = RadioConfig::default();
-        cfg.time_check_timezones = vec!["America/Denver|Stargate Command".into()];
+        let cfg = RadioConfig {
+            time_check_timezones: vec!["America/Denver|Stargate Command".into()],
+            ..Default::default()
+        };
         let zoned = f.time_check_text(&cfg);
         assert!(zoned.contains("in Stargate Command"), "{zoned}");
         assert!(zoned.contains(" AM") || zoned.contains(" PM"), "{zoned}");

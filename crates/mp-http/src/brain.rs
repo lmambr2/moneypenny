@@ -178,7 +178,7 @@ pub async fn turn(
             let mut calls = Vec::new();
             let mut tool_results = Vec::new();
             let mut pending = std::mem::take(&mut result.tool_proposals);
-            for round in 1..=3 {
+            for round in 1..=5 {
                 let Some(batch) =
                     dispose_round(&st, &pending, &rank_subject, dry_run, allow_dangerous).await
                 else {
@@ -192,9 +192,6 @@ pub async fn turn(
                 disposed.extend(batch);
                 calls.extend(round_calls);
                 tool_results.extend(round_results);
-                if round == 3 {
-                    break;
-                }
                 let follow = st
                     .brain
                     .complete_follow_up(turn_req.clone(), &offered, &system, &calls, &tool_results)
@@ -207,11 +204,10 @@ pub async fn turn(
                 }
                 pending = follow.tool_proposals;
             }
-            if result.reply_text.trim().is_empty() {
-                if let Some(last) = tool_results.last() {
+            if result.reply_text.trim().is_empty()
+                && let Some(last) = tool_results.last() {
                     result.reply_text = last.content.clone();
                 }
-            }
         } else if let Some(batch) = dispose_round(
             &st,
             &result.tool_proposals,

@@ -153,8 +153,8 @@ pub async fn harness_ask(
     let max_rounds = loaded
         .max_steps
         .filter(|n| *n > 0)
-        .map(|n| n.min(4))
-        .unwrap_or(4);
+        .map(|n| n.min(16))
+        .unwrap_or(8);
 
     let mut tools: Vec<Value> = Vec::new();
     let mut sources: Vec<Value> = Vec::new();
@@ -191,8 +191,9 @@ pub async fn harness_ask(
     let mut prior_results: Vec<ToolResultTurn> = Vec::new();
     let mut pending_follow: Option<(Vec<IntentToolCall>, Vec<ToolResultTurn>)> = None;
 
+    const MAX_HARNESS_TOOLS: usize = 32;
     for _round in 0..max_rounds {
-        if tools.len() >= 8 {
+        if tools.len() >= MAX_HARNESS_TOOLS {
             break;
         }
         let turn_req = TurnRequest {
@@ -208,7 +209,7 @@ pub async fn harness_ask(
             mode: Some(mode.clone()),
             options: Some(TurnOptions {
                 include_sources: Some(true),
-                max_tools: Some((8 - tools.len()) as u32),
+                max_tools: Some((MAX_HARNESS_TOOLS - tools.len()) as u32),
             }),
             skill: skill.clone(),
         };

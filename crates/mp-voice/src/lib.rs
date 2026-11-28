@@ -32,7 +32,7 @@ pub use speak::{
     tts_timeout_for_text,
 };
 pub use stt::HttpSttClient;
-pub use tts::HttpTtsClient;
+pub use tts::{HttpTtsClient, merge_wav_clips};
 pub use under_music::{
     UnderMusicConfig, WakePath, plan_under_music, run_under_music_smoke, simulate_under_music_turn,
 };

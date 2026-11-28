@@ -175,11 +175,10 @@ pub async fn ores(Query(q): Query<Q>, _user: AuthUser) -> Json<Value> {
                     })
                     .unwrap_or(false)
         });
-        if list.is_empty() {
-            if let Some(o) = find_ore(&q.q) {
+        if list.is_empty()
+            && let Some(o) = find_ore(&q.q) {
                 list.push(ore_json(o));
             }
-        }
     }
     Json(json!({ "ores": list, "asOf": CATALOG_AS_OF }))
 }
@@ -214,7 +213,7 @@ pub async fn boxes(Query(q): Query<Q>, _user: AuthUser) -> Response {
         "label": summary.label,
         "largestCrate": summary.largest_crate,
         "maxBoxSizeInScu": if max_box > 0 { json!(max_box) } else { json!(null) },
-        "largestCrateThatFits": max_box.max(0).checked_sub(0).and_then(|_| if max_box > 0 { largest_crate_that_fits(max_box) } else { None }),
+        "largestCrateThatFits": max_box.checked_sub(0).and_then(|_| if max_box > 0 { largest_crate_that_fits(max_box) } else { None }),
         "fitsShip": if max_box > 0 { json!(summary.largest_crate <= max_box || summary.scu == 0) } else { json!(null) },
     }))
     .into_response()

@@ -21,6 +21,7 @@ pub struct PlayHistoryStore<'a> {
 }
 
 impl PlayHistoryStore<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &self,
         bot_id: &str,
@@ -49,7 +50,8 @@ impl PlayHistoryStore<'_> {
         max_plays: u32,
         cooldown_hours: f64,
     ) -> Result<HashSet<String>> {
-        if bot_id.is_empty() || max_plays < 1 || !(cooldown_hours > 0.0) {
+        if bot_id.is_empty() || max_plays < 1 || !cooldown_hours.is_finite() || cooldown_hours <= 0.0
+        {
             return Ok(HashSet::new());
         }
         let hours = cooldown_hours.clamp(0.25, 24.0 * 30.0);

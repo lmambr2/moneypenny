@@ -35,17 +35,9 @@ pub const BCRYPT_COST: u32 = 12;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub const DEFAULT_WEB_PORT: u16 = 3000;
 
-/// Station default genre blocklist (`music/genre-block.ts`).
-pub const DEFAULT_MUSIC_BLOCKED_GENRES: &[&str] = &[
-    "rap",
-    "hip hop",
-    "hip-hop",
-    "hiphop",
-    "r&b",
-    "rnb",
-    "r and b",
-    "rhythm and blues",
-];
+/// Default genre blocklist is empty so missing config does not invent a ban list.
+/// Operator overrides in `config.json` (`musicBlockedGenres`) are preserved as-is.
+pub const DEFAULT_MUSIC_BLOCKED_GENRES: &[&str] = &[];
 
 fn default_session_prefix() -> String {
     "Session /".into()
@@ -160,6 +152,10 @@ pub struct BotConfig {
     pub harness_intent_allow_dangerous: bool,
     #[serde(default = "default_true")]
     pub poke_commands_enabled: bool,
+    #[serde(default)]
+    pub file_drop_enabled: bool,
+    #[serde(default = "default_file_drop_poll_sec")]
+    pub file_drop_poll_sec: u64,
     #[serde(default = "default_music_opus")]
     pub music_opus_bitrate_kbps: u32,
     #[serde(default = "default_blocked_genres")]
@@ -262,11 +258,7 @@ pub const KARAOKE_DUCK_VOLUME: u32 = 80;
 pub const MIN_LISTEN_WINDOW_MS: u64 = 15_000;
 
 pub fn normalize_duck_music_volume(raw: Option<u32>) -> u32 {
-    let duck = match raw {
-        None | Some(2) | Some(20) | Some(25) => DEFAULT_DUCK_MUSIC_VOLUME,
-        Some(v) => v,
-    };
-    duck.min(100)
+    raw.unwrap_or(DEFAULT_DUCK_MUSIC_VOLUME).min(100)
 }
 
 pub fn effective_duck_volume(karaoke_mode: bool, duck_music_volume: u32) -> u32 {
@@ -307,6 +299,9 @@ fn default_trust_proxy_hops() -> u32 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_file_drop_poll_sec() -> u64 {
+    30
 }
 fn default_music_opus() -> u32 {
     64
@@ -772,6 +767,8 @@ impl Default for BotConfig {
             recordings_enabled: false,
             harness_intent_allow_dangerous: false,
             poke_commands_enabled: true,
+            file_drop_enabled: false,
+            file_drop_poll_sec: default_file_drop_poll_sec(),
             music_opus_bitrate_kbps: 64,
             music_blocked_genres: default_blocked_genres(),
             auto_follow_enabled: false,
@@ -874,14 +871,13 @@ pub fn save_config_merge(path: &Path, patch: &Value) -> Result<()> {
         return Err(ConfigError::NotObject);
     }
     merge_json_objects(&mut root, patch);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-    }
     let pretty = serde_json::to_string_pretty(&root)?;
     let tmp = match path.file_name() {
         Some(n) => path.with_file_name(format!("{}.tmp", n.to_string_lossy())),
@@ -945,38 +941,31 @@ pub fn load_config(path: &Path) -> Result<BotConfig> {
 }
 
 fn apply_env(cfg: &mut BotConfig) {
-    if let Ok(v) = std::env::var("BIND_ADDRESS") {
-        if !v.is_empty() {
+    if let Ok(v) = std::env::var("BIND_ADDRESS")
+        && !v.is_empty() {
             cfg.bind_address = v;
         }
-    }
-    if let Ok(v) = std::env::var("BOT_WEB_PORT") {
-        if let Ok(p) = v.parse() {
+    if let Ok(v) = std::env::var("BOT_WEB_PORT")
+        && let Ok(p) = v.parse() {
             cfg.web_port = p;
         }
-    }
-    if cfg.llm_url.is_empty() {
-        if let Ok(v) = std::env::var("RKLLAMA_URL") {
+    if cfg.llm_url.is_empty()
+        && let Ok(v) = std::env::var("RKLLAMA_URL") {
             cfg.llm_url = v;
         }
-    }
-    if cfg.llm_model.is_empty() {
-        if let Ok(v) = std::env::var("RKLLAMA_MODEL") {
+    if cfg.llm_model.is_empty()
+        && let Ok(v) = std::env::var("RKLLAMA_MODEL") {
             cfg.llm_model = v;
         }
-    }
-    if cfg.embedding_url.is_empty() {
-        if let Ok(v) = std::env::var("EMBEDDING_URL") {
+    if cfg.embedding_url.is_empty()
+        && let Ok(v) = std::env::var("EMBEDDING_URL") {
             cfg.embedding_url = v;
         }
-    }
-    if cfg.vector_db_url.is_empty() {
-        if let Ok(v) = std::env::var("VECTOR_DB_URL") {
-            if !v.is_empty() {
+    if cfg.vector_db_url.is_empty()
+        && let Ok(v) = std::env::var("VECTOR_DB_URL")
+            && !v.is_empty() {
                 cfg.vector_db_url = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("RAG_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -997,20 +986,16 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.llm_enabled = false;
         }
     }
-    if cfg.llm_url.is_empty() {
-        if let Ok(v) = std::env::var("LLM_URL") {
-            if !v.is_empty() {
+    if cfg.llm_url.is_empty()
+        && let Ok(v) = std::env::var("LLM_URL")
+            && !v.is_empty() {
                 cfg.llm_url = v;
             }
-        }
-    }
-    if cfg.llm_model.is_empty() {
-        if let Ok(v) = std::env::var("LLM_MODEL") {
-            if !v.is_empty() {
+    if cfg.llm_model.is_empty()
+        && let Ok(v) = std::env::var("LLM_MODEL")
+            && !v.is_empty() {
                 cfg.llm_model = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("VOICE_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -1019,25 +1004,20 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.voice.enabled = false;
         }
     }
-    if cfg.voice.stt_url.is_empty() {
-        if let Ok(v) = std::env::var("STT_URL") {
-            if !v.is_empty() {
+    if cfg.voice.stt_url.is_empty()
+        && let Ok(v) = std::env::var("STT_URL")
+            && !v.is_empty() {
                 cfg.voice.stt_url = v;
             }
-        }
-    }
-    if cfg.voice.tts_url.is_empty() {
-        if let Ok(v) = std::env::var("TTS_URL") {
-            if !v.is_empty() {
+    if cfg.voice.tts_url.is_empty()
+        && let Ok(v) = std::env::var("TTS_URL")
+            && !v.is_empty() {
                 cfg.voice.tts_url = v;
             }
-        }
-    }
-    if let Ok(v) = std::env::var("TTS_VOICE") {
-        if !v.is_empty() {
+    if let Ok(v) = std::env::var("TTS_VOICE")
+        && !v.is_empty() {
             cfg.voice.tts_voice = v;
         }
-    }
     if let Ok(v) = std::env::var("RADIO_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -1046,13 +1026,11 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.radio.enabled = false;
         }
     }
-    if cfg.mempalace_url.is_empty() {
-        if let Ok(v) = std::env::var("MEMPALACE_URL") {
-            if !v.is_empty() {
+    if cfg.mempalace_url.is_empty()
+        && let Ok(v) = std::env::var("MEMPALACE_URL")
+            && !v.is_empty() {
                 cfg.mempalace_url = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("KG_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -1067,33 +1045,27 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.mempalace_enabled = true;
         }
     }
-    if cfg.sc_org_status_url.is_empty() {
-        if let Ok(v) = std::env::var("SC_ORG_STATUS_URL") {
-            if !v.is_empty() {
+    if cfg.sc_org_status_url.is_empty()
+        && let Ok(v) = std::env::var("SC_ORG_STATUS_URL")
+            && !v.is_empty() {
                 cfg.sc_org_status_url = v;
             }
-        }
-    }
-    if cfg.sc_org_name.is_empty() {
-        if let Ok(v) = std::env::var("SC_ORG_NAME") {
-            if !v.is_empty() {
+    if cfg.sc_org_name.is_empty()
+        && let Ok(v) = std::env::var("SC_ORG_NAME")
+            && !v.is_empty() {
                 cfg.sc_org_name = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("YOUTUBE_SAVE_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
             cfg.youtube_save_enabled = true;
         }
     }
-    if cfg.stream_bridge_url.is_empty() {
-        if let Ok(v) = std::env::var("STREAM_BRIDGE_URL") {
-            if !v.is_empty() {
+    if cfg.stream_bridge_url.is_empty()
+        && let Ok(v) = std::env::var("STREAM_BRIDGE_URL")
+            && !v.is_empty() {
                 cfg.stream_bridge_url = v;
             }
-        }
-    }
     if let Ok(v) = std::env::var("ROAST_ENABLED") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
@@ -1119,7 +1091,11 @@ mod tests {
         let empty: BotConfig = serde_json::from_str("{}").unwrap();
         assert!(empty.rights_enabled);
         assert_eq!(c.music_opus_bitrate_kbps, 64);
-        assert!(c.music_blocked_genres.iter().any(|g| g == "rap"));
+        assert!(c.music_blocked_genres.is_empty());
+        assert_eq!(normalize_duck_music_volume(None), DEFAULT_DUCK_MUSIC_VOLUME);
+        assert_eq!(normalize_duck_music_volume(Some(2)), 2);
+        assert_eq!(normalize_duck_music_volume(Some(20)), 20);
+        assert_eq!(normalize_duck_music_volume(Some(25)), 25);
         assert!(!c.voice.enabled);
         assert_eq!(c.voice.watchword, "moneypenny");
         assert_eq!(c.voice.energy_threshold, 200.0);

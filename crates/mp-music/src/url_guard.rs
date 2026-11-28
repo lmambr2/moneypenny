@@ -8,16 +8,19 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 const BLOCKED_HOSTNAMES: &[&str] = &[
     "localhost",
     "qdrant",
+    "turbovec",
     "ollama",
     "bot",
-    "rkllama",
+    "bot-rust",
     "stt-mock",
     "stt-whisper",
+    "stt-whisper-cpp",
     "piper-tts",
     "mempalace-bridge",
     "tidal-bridge",
     "spotify-bridge",
     "ace-step",
+    "ace-step-adapter",
     "teamspeak",
     "host.docker.internal",
     "metadata.google.internal",
@@ -68,10 +71,29 @@ fn ipv6_blocked(v: Ipv6Addr) -> bool {
         return is_private_ipv4(v4.octets());
     }
     // Deprecated IPv4-compatible (::1.2.3.4) and other embedded v4.
-    if let Some(v4) = v.to_ipv4() {
-        if is_private_ipv4(v4.octets()) {
+    if let Some(v4) = v.to_ipv4()
+        && is_private_ipv4(v4.octets()) {
             return true;
         }
+    let segs = v.segments();
+    // IPv4-translated (::ffff:0:0/96) and well-known NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
+    let embedded_v4 = ((segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0))
+        .then(|| {
+            [
+                (segs[6] >> 8) as u8,
+                (segs[6] & 0xff) as u8,
+                (segs[7] >> 8) as u8,
+                (segs[7] & 0xff) as u8,
+            ]
+        });
+    if let Some(octets) = embedded_v4
+        && is_private_ipv4(octets) {
+            return true;
+        }
+    // Local-use NAT64 prefix 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 1 {
+        return true;
     }
     v.is_loopback()
         || v.is_unspecified()
@@ -81,7 +103,7 @@ fn ipv6_blocked(v: Ipv6Addr) -> bool {
 }
 
 fn host_to_ip(host: &str) -> Option<IpAddr> {
-    let h = host.trim_matches(|c| c == '[' || c == ']');
+    let h = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.');
     if let Ok(ip) = h.parse::<IpAddr>() {
         return Some(ip);
     }
@@ -89,26 +111,72 @@ fn host_to_ip(host: &str) -> Option<IpAddr> {
         return Some(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3])));
     }
     // Decimal IPv4 (ffmpeg/curl treat http://2130706433/ as 127.0.0.1).
-    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(n) = h.parse::<u32>() {
+    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit())
+        && let Ok(n) = h.parse::<u32>() {
             return Some(IpAddr::V4(Ipv4Addr::from(n)));
         }
-    }
     None
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn is_explicitly_allowed_stream_host(host: &str) -> bool {
+    let Ok(raw) = std::env::var("STREAM_ALLOWED_HOSTS") else {
+        return false;
+    };
+    raw.split(',').any(|entry| {
+        let e = entry
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        !e.is_empty() && e == host
+    })
+}
+
+fn is_lan_rfc1918_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, ..] = v.octets();
+            a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+        }
+        IpAddr::V6(v) => v.is_unique_local(),
+    }
+}
+
+fn ip_blocked_for_playback(ip: IpAddr) -> bool {
+    if !ip_blocked(ip) {
+        return false;
+    }
+    if env_truthy("STREAM_ALLOW_LAN") && is_lan_rfc1918_ip(ip) {
+        return false;
+    }
+    true
 }
 
 fn host_blocked_literal(host: &str) -> bool {
     let h = host
         .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if h.is_empty() {
         return true;
     }
-    if BLOCKED_HOSTNAMES.contains(&h.as_str()) {
+    if BLOCKED_HOSTNAMES.contains(&h.as_str()) || h.ends_with(".localhost") {
         return true;
     }
+    if is_explicitly_allowed_stream_host(&h) {
+        return false;
+    }
     if let Some(ip) = host_to_ip(&h) {
-        return ip_blocked(ip);
+        return ip_blocked_for_playback(ip);
     }
     false
 }
@@ -138,6 +206,28 @@ pub fn is_public_playback_url(input: &str) -> bool {
     !host_blocked_literal(&host)
 }
 
+/// Returns true when `url` shares exact scheme + host + port with the
+/// operator-configured `LIBRESPOT_HTTP_BASE` (so self-hosted Spotify bridge
+/// audio can stream from internal librespot without relaxing global SSRF).
+pub fn is_configured_librespot_url(url: &str) -> bool {
+    let Ok(base) = std::env::var("LIBRESPOT_HTTP_BASE") else {
+        return false;
+    };
+    let base = base.trim();
+    if base.is_empty() {
+        return false;
+    }
+    let (Ok(b), Ok(u)) = (reqwest::Url::parse(base), reqwest::Url::parse(url.trim())) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    b.scheme() == u.scheme()
+        && b.host_str() == u.host_str()
+        && b.port_or_known_default() == u.port_or_known_default()
+}
+
 /// Also resolve DNS and reject private A/AAAA. Fail-closed on lookup error.
 pub fn assert_public_playback_url(input: &str) -> bool {
     if !is_public_playback_url(input) {
@@ -146,7 +236,11 @@ pub fn assert_public_playback_url(input: &str) -> bool {
     let Some((host, _)) = parse_http_host(input) else {
         return false;
     };
-    if host_to_ip(&host).is_some() {
+    let h = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_explicitly_allowed_stream_host(&h) || host_to_ip(&host).is_some() {
         return true;
     }
     let lookup = format!("{host}:443").to_socket_addrs();
@@ -156,11 +250,82 @@ pub fn assert_public_playback_url(input: &str) -> bool {
     let mut any = false;
     for a in addrs {
         any = true;
-        if ip_blocked(a.ip()) {
+        if ip_blocked_for_playback(a.ip()) {
             return false;
         }
     }
     any
+}
+
+/// Async DNS-checked SSRF guard with a 1500 ms lookup timeout.
+#[allow(dead_code)]
+pub async fn assert_public_playback_url_async(input: &str) -> bool {
+    if !is_public_playback_url(input) {
+        return false;
+    }
+    let Some((host, _)) = parse_http_host(input) else {
+        return false;
+    };
+    let h = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_explicitly_allowed_stream_host(&h) || host_to_ip(&host).is_some() {
+        return true;
+    }
+    let target = format!("{host}:443");
+    let res = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        tokio::net::lookup_host(target),
+    )
+    .await;
+    let Ok(Ok(addrs)) = res else {
+        return false;
+    };
+    let mut any = false;
+    for a in addrs {
+        any = true;
+        if ip_blocked_for_playback(a.ip()) {
+            return false;
+        }
+    }
+    any
+}
+
+/// Follow up to 5 HTTP redirects manually, validating every hop against the
+/// SSRF guard so ffmpeg cannot be bounced via 302 to internal services.
+pub async fn resolve_safe_playback_url_async(input: &str) -> Option<String> {
+    let mut current = input.trim().to_string();
+    if !assert_public_playback_url_async(&current).await {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .ok()?;
+    for _ in 0..5 {
+        let res = match client.head(&current).send().await {
+            Ok(r) => r,
+            Err(_) => return Some(current),
+        };
+        if res.status().is_redirection() {
+            let loc = res
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())?;
+            let base = reqwest::Url::parse(&current).ok()?;
+            let next = base.join(loc).ok()?.to_string();
+            if !assert_public_playback_url_async(&next).await {
+                return None;
+            }
+            current = next;
+        } else {
+            return Some(current);
+        }
+    }
+    // Too many redirects — fail closed.
+    None
 }
 
 #[cfg(test)]

@@ -71,7 +71,7 @@ impl Default for SegmenterOptions {
             energy_threshold: 500.0,
             hangover_ms: 600.0,
             min_speech_ms: 250.0,
-            max_utterance_ms: 12_000.0,
+            max_utterance_ms: 45_000.0,
         }
     }
 }
@@ -109,7 +109,7 @@ impl SilenceSegmenter {
             energy_threshold,
             hangover_ms: 600.0,
             min_speech_ms: 250.0,
-            max_utterance_ms: 12_000.0,
+            max_utterance_ms: 45_000.0,
         })
     }
 

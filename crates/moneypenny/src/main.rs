@@ -7,6 +7,7 @@
 
 mod auto_follow;
 mod bot;
+mod file_drop;
 mod moves;
 mod phase0;
 
@@ -255,9 +256,9 @@ async fn main() {
                         });
                     }
                 }
-                if rag.memory_enabled() {
-                    if let Some(uid) = ctx.user_uid.as_deref() {
-                        if let Ok(facts) = db.memory().recall(uid, 10) {
+                if rag.memory_enabled()
+                    && let Some(uid) = ctx.user_uid.as_deref() {
+                        if let Ok(facts) = db.memory().recall(uid, 25) {
                             for f in facts {
                                 sources.push(mp_brain::TurnSource {
                                     source: "your memory".into(),
@@ -267,9 +268,9 @@ async fn main() {
                                 });
                             }
                         }
-                        if rag.mempalace_enabled() {
-                            if let Some(c) = rag.mempalace.clone() {
-                                for fact in c.search(uid, &q, 5).await {
+                        if rag.mempalace_enabled()
+                            && let Some(c) = rag.mempalace.clone() {
+                                for fact in c.search(uid, &q, 15).await {
                                     sources.push(mp_brain::TurnSource {
                                         source: "your memory".into(),
                                         text: Some(fact),
@@ -278,9 +279,7 @@ async fn main() {
                                     });
                                 }
                             }
-                        }
                     }
-                }
                 Ok(sources)
             })
         });
@@ -362,6 +361,7 @@ async fn main() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_teamspeak(
     station: Arc<mp_music::MusicStation>,
     rights: Option<Arc<mp_rights::RightsEngine>>,
@@ -423,6 +423,14 @@ async fn start_teamspeak(
                     Arc::new(HttpQuerySession { client }) as Arc<dyn mp_http::SessionQuery>
                 }),
             ));
+            file_drop::spawn_file_drop_poller(
+                Arc::clone(&session),
+                Arc::clone(&services.db),
+                Arc::clone(&station),
+                services.rag.clone(),
+                Arc::new(std::sync::RwLock::new(bot_config.as_ref().clone())),
+                shutdown.clone(),
+            );
             // Shutdown still needs the radio handle after the loop takes its own.
             let radio_stop = Arc::clone(&radio);
             let loop_ = bot::BotLoop::new(
@@ -543,12 +551,11 @@ fn start_watchdog() {
             interval.tick().await;
             if limit_mb > 0 {
                 // RSS via /proc; 0 on non-linux.
-                if let Some(rss) = rss_mb() {
-                    if rss > limit_mb {
+                if let Some(rss) = rss_mb()
+                    && rss > limit_mb {
                         error!(rss_mb = rss, limit_mb, "memory ceiling exceeded");
                         std::process::exit(2);
                     }
-                }
             }
             tracing::debug!(uptime_s = started.elapsed().as_secs(), "watchdog tick");
         }

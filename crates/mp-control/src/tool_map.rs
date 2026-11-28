@@ -98,8 +98,8 @@ fn map_queue(a: &Value) -> Option<ParsedCommand> {
 
 fn map_select_tracks(a: &Value) -> Option<ParsedCommand> {
     let genres = a.get("genreAny").and_then(|v| v.as_array());
-    if let Some(genres) = genres {
-        if genres.len() == 1
+    if let Some(genres) = genres
+        && genres.len() == 1
             && genres[0].as_str().is_some()
             && js_falsy(a.get("mood"))
             && js_falsy(a.get("bpmMin"))
@@ -115,7 +115,6 @@ fn map_select_tracks(a: &Value) -> Option<ParsedCommand> {
                 return Some(make("play", q, HashSet::new()));
             }
         }
-    }
     let json = serde_json::to_string(a).unwrap_or_else(|_| "{}".into());
     Some(make("selecttracks", &json, HashSet::new()))
 }
@@ -207,17 +206,15 @@ pub fn tool_call_to_command(name: &str, arguments: &Value) -> Option<ParsedComma
     let aliases = simple_tool_alias_map();
     let cmd_name = aliases.get(name)?;
 
-    if name == "skip"
+    if (name == "skip"
         || name == "pause"
         || name == "resume"
         || name == "stop"
         || name == "now_playing"
-        || cmd_name == name
-    {
-        if matches!(name, "now_playing" | "skip" | "pause" | "resume" | "stop") {
+        || cmd_name == name)
+        && matches!(name, "now_playing" | "skip" | "pause" | "resume" | "stop") {
             return Some(make(cmd_name, "", HashSet::new()));
         }
-    }
 
     let q = a
         .get("query")

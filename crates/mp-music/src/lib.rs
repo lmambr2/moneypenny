@@ -26,8 +26,9 @@ pub use blacklist::{
     normalize_blacklist_text,
 };
 pub use enrich::{
-    CivilClock, HourWindow, Id3Tags, NIGHT_INDEX_WINDOW, id3_enrich_due, is_in_local_hour_window,
-    ms_until_window_closes, ms_until_window_opens, parse_id3v2,
+    CivilClock, HourWindow, Id3Tags, NIGHT_INDEX_WINDOW, civil_now, id3_enrich_due,
+    is_in_local_hour_window, ms_until_window_closes, ms_until_window_opens, parse_id3v2,
+    read_id3v2_header,
 };
 pub use ffmpeg::{
     FRAME_DURATION_MS, MUSIC_OPUS_BITRATE_KBPS_DEFAULT, PCM_FRAME_BYTES, STARTUP_STALL_SEC,
@@ -46,10 +47,12 @@ pub use stream::{
     is_x_twitter_url, is_youtube_url, stream_track,
 };
 pub use track::{Platform, QueueSource, QueuedSong, Track};
+pub use url_guard::resolve_safe_playback_url_async;
 pub use youtube::{
     DEFAULT_DEMO_VIDEO_ID, DEFAULT_DEMO_VIDEO_URL, SG1_THEME_URL, SG1_THEME_VIDEO_ID,
     YOUTUBE_MAX_DURATION_SEC, YoutubeClient, YoutubePolicy, is_demo_test_track,
-    is_youtube_full_album_title, is_youtube_livestream_radio_title, should_block_youtube_song,
+    is_youtube_full_album_title, is_youtube_livestream_radio_title, is_youtube_too_long,
+    should_block_youtube_song,
 };
 pub use ytlibrary::{SAVE_SUBDIR, YtLibrary, sanitize_base};
 

@@ -43,6 +43,7 @@ pub struct RadioRuntime {
     director: RwLock<Option<Arc<RadioDirector<ArcFactory>>>>,
     factory: Arc<ConfigFactory>,
     dead_air_gen: AtomicU64,
+    #[allow(clippy::type_complexity)]
     voice_floor: std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Installed after `bind_station`. Read on every auto-program, not captured once.
     local_seed: Arc<Mutex<Option<SeedHook>>>,
@@ -223,10 +224,7 @@ impl RadioRuntime {
 
     /// Song ids the next auto-DJ pool should skip. Installed with the database
     /// so the 24h play-count cooldown survives a restart.
-    pub fn set_avoid_hook(
-        &self,
-        hook: Arc<dyn Fn(&AutoDjRepeat) -> HashSet<String> + Send + Sync>,
-    ) {
+    pub fn set_avoid_hook(&self, hook: AvoidHook) {
         *self.avoid_hook.lock().expect("avoid") = Some(hook);
     }
 
@@ -325,15 +323,13 @@ impl RadioRuntime {
 
     pub fn set_enabled(&self, on: bool) {
         self.config.write().expect("cfg").enabled = on;
-        if on {
-            if let Some(st) = self.station.read().expect("st").as_ref() {
-                if st.player.get_state() == PlayerState::Idle {
+        if on
+            && let Some(st) = self.station.read().expect("st").as_ref()
+                && st.player.get_state() == PlayerState::Idle {
                     let cfg = self.config();
                     let plan = plan_from_slot(&self.local_seed, &cfg);
                     let _ = self.program_now(st, &cfg, &plan);
                 }
-            }
-        }
     }
 
     pub fn set_profile(&self, name: &str) -> Result<usize, String> {

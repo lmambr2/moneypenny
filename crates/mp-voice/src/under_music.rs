@@ -108,9 +108,10 @@ pub fn simulate_under_music_turn(
     if match_.matched {
         if kws_detected {
             path = WakePath::Kws;
-        } else if armed && !cfg.text_wake_fallback {
-            path = WakePath::Armed;
-        } else if armed && !text.to_ascii_lowercase().contains(&cfg.watchword) {
+        } else if armed
+            && (!cfg.text_wake_fallback
+                || !text.to_ascii_lowercase().contains(&cfg.watchword))
+        {
             path = WakePath::Armed;
         } else if cfg.text_wake_fallback {
             path = WakePath::TextWake;
@@ -126,9 +127,7 @@ pub fn simulate_under_music_turn(
     let would_duck = cfg.duck_music_on_speech && match_.matched;
     let fallback = if !command.is_empty() {
         Some(command.clone())
-    } else if armed {
-        Some(text.to_string())
-    } else if !match_.matched && regex_transport(text) {
+    } else if armed || (!match_.matched && regex_transport(text)) {
         Some(text.to_string())
     } else {
         None
@@ -222,25 +221,21 @@ pub fn run_under_music_smoke(cfg: &UnderMusicConfig) -> serde_json::Value {
             simulate_under_music_turn(c.transcript, &case_cfg, c.kws_detected, c.armed);
         let mut pass = matched == c.expect_matched;
         let mut reason = None;
-        if pass {
-            if let Some(inc) = c.expect_command_includes {
-                if !command
+        if pass
+            && let Some(inc) = c.expect_command_includes
+                && !command
                     .to_ascii_lowercase()
                     .contains(&inc.to_ascii_lowercase())
                 {
                     pass = false;
                     reason = Some(format!("command \"{command}\" missing \"{inc}\""));
                 }
-            }
-        }
-        if pass {
-            if let Some(ep) = &c.expect_path {
-                if path != *ep {
+        if pass
+            && let Some(ep) = &c.expect_path
+                && path != *ep {
                     pass = false;
                     reason = Some(format!("path {} !== {}", path.as_str(), ep.as_str()));
                 }
-            }
-        }
         if !pass && reason.is_none() {
             reason = Some(format!("matched={matched} expected={}", c.expect_matched));
         }

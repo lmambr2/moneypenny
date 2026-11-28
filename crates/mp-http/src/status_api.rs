@@ -63,11 +63,10 @@ async fn probe_llm(url: &str) -> bool {
         Err(_) => return false,
     };
     for path in ["/v1/models", "/api/tags", "/health"] {
-        if let Ok(res) = client.get(format!("{base}{path}")).send().await {
-            if res.status().is_success() {
+        if let Ok(res) = client.get(format!("{base}{path}")).send().await
+            && res.status().is_success() {
                 return true;
             }
-        }
     }
     false
 }

@@ -98,13 +98,14 @@ impl PlayQueue {
         } else {
             self.current_index as usize + 1
         };
-        let mut insert_at = self.songs.len();
-        for i in start..self.songs.len() {
-            if self.songs[i].is_radio_fill() {
-                insert_at = i;
-                break;
-            }
-        }
+        let insert_at = self
+            .songs
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(_, s)| s.is_radio_fill())
+            .map(|(i, _)| i)
+            .unwrap_or(self.songs.len());
         if insert_at >= self.songs.len() {
             self.songs.push(song);
             return self.songs.len() - 1;
@@ -238,6 +239,7 @@ impl PlayQueue {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<QueuedSong> {
         if self.songs.is_empty() {
             return None;
@@ -404,12 +406,11 @@ impl PlayQueue {
         self.clear();
         self.set_mode(PlayMode::Sequential);
 
-        if preserve_current {
-            if let Some(cur) = current.clone() {
+        if preserve_current
+            && let Some(cur) = current.clone() {
                 self.add(cur);
                 let _ = self.play_at(0);
             }
-        }
         for song in user_pending {
             self.add(song);
         }

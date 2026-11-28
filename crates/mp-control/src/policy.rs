@@ -13,19 +13,17 @@ pub const HARNESS_SAFE_TOOLS: &[&str] = &[
     "skip",
     "pause",
     "resume",
-    "now_playing",
-    "list_library_docs",
-    "read_library_doc",
-];
-
-pub const HARNESS_DANGEROUS_TOOLS: &[&str] = &[
     "stop",
     "set_volume",
     "move_client",
-    "move_all_clients",
     "delegate_to_agent",
+    "now_playing",
+    "list_library_docs",
+    "read_library_doc",
     "edit_library_doc",
 ];
+
+pub const HARNESS_DANGEROUS_TOOLS: &[&str] = &["move_all_clients"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessToolDecision {
@@ -88,41 +86,34 @@ mod tests {
     }
 
     #[test]
-    fn stop_blocked_without_dangerous() {
-        match decide_harness_tool("stop", false, false, None) {
-            HarnessToolDecision::Block { reason } => {
-                assert!(reason.contains("allowDangerous"));
-            }
-            other => panic!("{other:?}"),
+    fn stop_volume_and_library_edit_follow_rank_without_dangerous() {
+        for tool in [
+            "stop",
+            "set_volume",
+            "move_client",
+            "delegate_to_agent",
+            "read_library_doc",
+            "list_library_docs",
+            "edit_library_doc",
+        ] {
+            assert_eq!(
+                decide_harness_tool(tool, false, false, None),
+                HarnessToolDecision::Execute,
+                "{tool}"
+            );
         }
     }
 
     #[test]
-    fn stop_ok_with_dangerous() {
-        assert_eq!(
-            decide_harness_tool("stop", false, true, None),
-            HarnessToolDecision::Execute
-        );
-    }
-
-    #[test]
-    fn library_read_is_safe_and_edit_needs_dangerous() {
-        assert_eq!(
-            decide_harness_tool("read_library_doc", false, false, None),
-            HarnessToolDecision::Execute
-        );
-        assert_eq!(
-            decide_harness_tool("list_library_docs", false, false, None),
-            HarnessToolDecision::Execute
-        );
-        match decide_harness_tool("edit_library_doc", false, false, None) {
+    fn move_all_clients_requires_dangerous() {
+        match decide_harness_tool("move_all_clients", false, false, None) {
             HarnessToolDecision::Block { reason } => {
                 assert!(reason.contains("allowDangerous"));
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            decide_harness_tool("edit_library_doc", false, true, None),
+            decide_harness_tool("move_all_clients", false, true, None),
             HarnessToolDecision::Execute
         );
     }

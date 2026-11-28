@@ -104,7 +104,7 @@ pub fn live_status(st: &AppState) -> Value {
         let queue: Vec<Value> = q
             .list()
             .iter()
-            .take(20)
+            .take(100)
             .map(|s| json!({ "name": s.name, "artist": s.artist }))
             .collect();
         (now, queue)
@@ -209,8 +209,8 @@ pub async fn settings_get(State(st): State<AppState>, _admin: AdminUser) -> Json
         "aceStepTimeoutMs": 300000,
         "aceStepOutputDir": "generated/ace-step",
         "aceStepMaxFiles": 40,
-        "fileDropEnabled": false,
-        "fileDropPollSec": 30,
+        "fileDropEnabled": c.file_drop_enabled,
+        "fileDropPollSec": c.file_drop_poll_sec,
         "rightsEnabled": c.rights_enabled,
         "adminGroups": c.admin_groups,
         "rights": c.rights,
@@ -236,11 +236,10 @@ pub async fn settings_post(
     _admin: AdminUser,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    if let Some(kbps) = body.get("musicOpusBitrateKbps").and_then(|v| v.as_i64()) {
-        if let Some(station) = st.station.as_ref() {
+    if let Some(kbps) = body.get("musicOpusBitrateKbps").and_then(|v| v.as_i64())
+        && let Some(station) = st.station.as_ref() {
             station.player.set_bitrate_kbps(kbps as i32);
         }
-    }
     if let Some(on) = body.get("autoFollowEnabled").and_then(|v| v.as_bool()) {
         st.follow.set_enabled(on);
     }
@@ -258,25 +257,22 @@ pub async fn settings_post(
     if let Some(s) = body.get("scOrgName").and_then(|v| v.as_str()) {
         st.sc_org.set_name(s.trim().to_string());
     }
-    if let Some(on) = body.get("youtubeSaveEnabled").and_then(|v| v.as_bool()) {
-        if let Some(station) = st.station.as_ref() {
+    if let Some(on) = body.get("youtubeSaveEnabled").and_then(|v| v.as_bool())
+        && let Some(station) = st.station.as_ref() {
             station.set_youtube_save_enabled(on);
         }
-    }
-    if let Some(rag) = st.rag.as_ref() {
-        if let Some(v) = body.get("mempalaceEnabled").and_then(|v| v.as_bool()) {
+    if let Some(rag) = st.rag.as_ref()
+        && let Some(v) = body.get("mempalaceEnabled").and_then(|v| v.as_bool()) {
             rag.set_mempalace_enabled(v);
         }
-    }
-    if let Some(v) = body.get("rights") {
-        if !v.is_null() && mp_rights::parse_rights_config(v).is_none() {
+    if let Some(v) = body.get("rights")
+        && !v.is_null() && mp_rights::parse_rights_config(v).is_none() {
             return Json(json!({
                 "ok": false,
                 "error": "rights JSON is invalid",
                 "code": "VALIDATION_ERROR"
             }));
         }
-    }
     if body.get("llmEnabled").is_some()
         || body.get("llmUrl").is_some()
         || body.get("llmModel").is_some()
@@ -479,12 +475,24 @@ fn persist_settings(st: &AppState, body: &Value) -> Result<(), String> {
         "adminGroups",
         "rights",
         "pokeCommandsEnabled",
+        "fileDropEnabled",
+        "fileDropPollSec",
         "trustProxy",
         "trustProxyHops",
     ];
     for k in KEYS {
         if let Some(v) = body.get(*k) {
             patch.insert((*k).to_string(), v.clone());
+        }
+    }
+    if let Some(obj) = body.as_object() {
+        let skipped: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !KEYS.contains(k) && *k != "voice" && *k != "radio")
+            .collect();
+        if !skipped.is_empty() {
+            tracing::warn!(keys = ?skipped, "settings save ignored unknown keys");
         }
     }
     if body.get("voice").is_some() {
@@ -624,6 +632,12 @@ fn sync_saved_config(st: &AppState, body: &Value) -> Result<(), String> {
     }
     if let Some(b) = body.get("pokeCommandsEnabled").and_then(|v| v.as_bool()) {
         cfg.poke_commands_enabled = b;
+    }
+    if let Some(b) = body.get("fileDropEnabled").and_then(|v| v.as_bool()) {
+        cfg.file_drop_enabled = b;
+    }
+    if let Some(n) = body.get("fileDropPollSec").and_then(|v| v.as_u64()) {
+        cfg.file_drop_poll_sec = n.max(5);
     }
     if let Some(b) = body.get("trustProxy").and_then(|v| v.as_bool()) {
         cfg.trust_proxy = b;

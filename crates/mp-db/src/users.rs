@@ -205,11 +205,10 @@ impl UserStore<'_> {
         if row.role == new_role {
             return Ok("ok");
         }
-        if row.role == UserRole::Admin && new_role == UserRole::Member {
-            if self.count_admins()? <= 1 {
+        if row.role == UserRole::Admin && new_role == UserRole::Member
+            && self.count_admins()? <= 1 {
                 return Ok("would_orphan");
             }
-        }
         let now = now_ms();
         self.db.with_conn(|conn| {
             conn.execute(

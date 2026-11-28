@@ -124,11 +124,10 @@ pub async fn run_pcm_link(
                 let Some(msg) = msg else { break };
                 let Ok(msg) = msg else { break };
                 let Message::Binary(bytes) = msg else { continue };
-                if let Some(frame) = decode_inbound(&bytes) {
-                    if inbound.send(frame).is_err() {
+                if let Some(frame) = decode_inbound(&bytes)
+                    && inbound.send(frame).is_err() {
                         break;
                     }
-                }
             }
             pcm = outbound.recv() => {
                 let Some(pcm) = pcm else { break };

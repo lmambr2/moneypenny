@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,37 +19,89 @@ use crate::tools::{
 /// Output caps. These are generation limits, not context.
 pub const LLM_DEFAULT_MAX_TOKENS: u32 = 8192;
 pub const LLM_ASK_MAX_TOKENS: u32 = 16_384;
-pub const LLM_INTENT_MAX_TOKENS: u32 = 1024;
-pub const LLM_VOICE_MAX_TOKENS: u32 = 384;
+pub const LLM_INTENT_MAX_TOKENS: u32 = 2_048;
+pub const LLM_VOICE_MAX_TOKENS: u32 = 1_024;
+pub const LLM_DELEGATE_MAX_TOKENS: u32 = 16_384;
 
-/// Penny stays hot. Ollama ignores this on vLLM; vLLM ignores `num_ctx`.
+/// Conversation history policy (65k server window, 4-hour inactivity TTL).
+pub const HISTORY_TTL_SECS: u64 = 4 * 3600;
+pub const HISTORY_MAX_PAIRS: usize = 24;
+pub const HISTORY_MAX_TOKENS: usize = 16_384;
+pub const MAX_CONVERSATIONS: usize = 64;
+
+/// Penny stays hot. Ollama ignores this on vLLM; vLLM/Strata ignore `num_ctx`.
 pub const LLM_PENNY_KEEP_ALIVE: &str = "24h";
 
-/// Voice and typed `!ask` share Radiance `max_model_len`. Never default 256k.
-pub const LLM_NUM_CTX: u32 = 32_768;
-/// While Talker weights are resident, penny chat stays at 8k, including typed `!ask`.
+/// Default Ollama client context window matching the measured 65k server window
+/// alongside Whisper. Override with `LLM_NUM_CTX` (`0` omits `num_ctx`).
+pub const LLM_NUM_CTX: u32 = 65_536;
+/// While Talker weights are resident, spoken turns use 8k; typed `!ask` keeps the full window.
 pub const TALKER_RESIDENT_NUM_CTX: u32 = 8_192;
+
+pub fn configured_num_ctx() -> Option<u32> {
+    match std::env::var("LLM_NUM_CTX")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("0") => None,
+        Some(raw) => raw.parse::<u32>().ok().filter(|n| *n > 0).or(Some(LLM_NUM_CTX)),
+        None => Some(LLM_NUM_CTX),
+    }
+}
 
 pub fn penny_num_ctx(talker_resident: bool) -> u32 {
     if talker_resident {
         TALKER_RESIDENT_NUM_CTX
     } else {
-        LLM_NUM_CTX
+        configured_num_ctx().unwrap_or(LLM_NUM_CTX)
     }
+}
+
+fn effective_num_ctx(spoken: bool, talker_resident: bool) -> Option<u32> {
+    if talker_resident && spoken {
+        Some(TALKER_RESIDENT_NUM_CTX)
+    } else {
+        configured_num_ctx()
+    }
+}
+
+/// Live route health reported by `/api/health`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmRouteHealth {
+    pub route: &'static str,
+    pub degraded: bool,
+    pub last_age_sec: Option<u64>,
+    pub model: String,
+    pub url_host: Option<String>,
 }
 
 /// Settings sometimes paste an OpenAI base (`…/v1`). The client appends
 /// `/v1/chat/completions`, so a trailing `/v1` would 404 as `/v1/v1/…`.
 pub fn normalize_llm_base_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
-    if let Some(tail) = trimmed.get(trimmed.len().saturating_sub(3)..) {
-        if tail.eq_ignore_ascii_case("/v1") {
-            return trimmed[..trimmed.len() - 3]
-                .trim_end_matches('/')
-                .to_string();
-        }
+    if let Some(tail) = trimmed.get(trimmed.len().saturating_sub(3)..)
+        && tail.eq_ignore_ascii_case("/v1")
+    {
+        return trimmed[..trimmed.len() - 3]
+            .trim_end_matches('/')
+            .to_string();
     }
     trimmed.to_string()
+}
+
+pub fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?;
+    match parsed.port() {
+        Some(p) => Some(format!("{host}:{p}")),
+        None => Some(host.to_string()),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -88,14 +140,10 @@ fn ask_tune_ctx(spoken: bool, temperature: f32, talker_resident: bool) -> Comple
         // does not spend the turn inside `answer_room`. Inkling reads `effort`.
         think: Some(false),
         effort: effort_for(spoken),
-        num_ctx: Some(penny_num_ctx(talker_resident)),
+        num_ctx: effective_num_ctx(spoken, talker_resident),
         flash_attention: true,
         stream: false,
     }
-}
-
-fn intent_tune(spoken: bool, temperature: f32) -> CompletionTune {
-    intent_tune_ctx(spoken, temperature, false)
 }
 
 fn intent_tune_ctx(spoken: bool, temperature: f32, talker_resident: bool) -> CompletionTune {
@@ -108,7 +156,7 @@ fn intent_tune_ctx(spoken: bool, temperature: f32, talker_resident: bool) -> Com
         },
         think: Some(false),
         effort: effort_for(spoken),
-        num_ctx: Some(penny_num_ctx(talker_resident)),
+        num_ctx: effective_num_ctx(spoken, talker_resident),
         flash_attention: true,
         stream: false,
     }
@@ -120,7 +168,7 @@ fn push_skill(messages: &mut Vec<ChatMessage>, skill: Option<&str>) {
     };
     messages.push(ChatMessage::text(
         "system",
-        format!("Operator skills (static, capped):\n\n{skill}"),
+        format!("Operator skills:\n\n{skill}"),
     ));
 }
 
@@ -233,11 +281,16 @@ impl LlmSettings {
         if !u.is_empty() {
             return normalize_llm_base_url(u);
         }
-        std::env::var("RKLLAMA_URL")
+        std::env::var("LLM_URL")
             .ok()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("RKLLAMA_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .map(|s| normalize_llm_base_url(&s))
-            .unwrap_or_else(|| "http://localhost:8080".into())
+            .unwrap_or_else(|| "http://localhost:11434".into())
     }
 
     pub fn resolved_model(&self) -> String {
@@ -245,9 +298,14 @@ impl LlmSettings {
         if !m.is_empty() {
             return m.to_string();
         }
-        std::env::var("RKLLAMA_MODEL")
+        std::env::var("LLM_MODEL")
             .ok()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("RKLLAMA_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| DEFAULT_CHAT_MODEL.to_string())
     }
 
@@ -265,6 +323,22 @@ pub struct OpenAiLlm {
     inner: Arc<OpenAiInner>,
 }
 
+#[derive(Clone)]
+struct LastRouteState {
+    route: &'static str,
+    degraded: bool,
+    at: Instant,
+    model: String,
+    url_host: Option<String>,
+}
+
+struct ConversationState {
+    entries: Vec<HistoryEntry>,
+    last_active: Instant,
+}
+
+pub type DeltaHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct OpenAiInner {
     client: reqwest::Client,
     primary_url: String,
@@ -274,11 +348,12 @@ struct OpenAiInner {
     timeout: Duration,
     system_prompt: String,
     temperature: f32,
-    history: Mutex<HashMap<String, Vec<HistoryEntry>>>,
+    history: Mutex<HashMap<String, ConversationState>>,
     /// Scratchpad from the last `ask` on this conversation, consumed by `record`.
     pending_reasoning: Mutex<HashMap<String, String>>,
-    delta_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    delta_hook: Mutex<Option<DeltaHook>>,
     talker_resident: AtomicBool,
+    last_route: Mutex<Option<LastRouteState>>,
 }
 
 #[derive(Clone)]
@@ -486,15 +561,64 @@ impl OpenAiLlm {
                 pending_reasoning: Mutex::new(HashMap::new()),
                 delta_hook: Mutex::new(None),
                 talker_resident: AtomicBool::new(false),
+                last_route: Mutex::new(None),
             }),
         }
     }
 
-    pub fn set_delta_hook(&self, hook: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+    pub fn set_delta_hook(&self, hook: Option<DeltaHook>) {
         *self.inner.delta_hook.lock().expect("delta") = hook;
     }
 
-    /// Duplex health drives this. Unloaded Talker leaves the 32k window.
+    pub fn clear_history(&self, conversation_id: Option<&str>) {
+        let mut map = self.inner.history.lock().expect("history");
+        let mut pending = self.inner.pending_reasoning.lock().expect("reasoning");
+        match conversation_id.filter(|s| !s.is_empty()) {
+            Some(key) => {
+                map.remove(key);
+                pending.remove(key);
+            }
+            None => {
+                map.clear();
+                pending.clear();
+            }
+        }
+    }
+
+    fn record_route(&self, route: &'static str, degraded: bool, model: &str, url: &str) {
+        *self.inner.last_route.lock().expect("last_route") = Some(LastRouteState {
+            route,
+            degraded,
+            at: Instant::now(),
+            model: model.to_string(),
+            url_host: extract_url_host(url),
+        });
+    }
+
+    pub fn route_health(&self) -> LlmRouteHealth {
+        if let Some(last) = self.inner.last_route.lock().expect("last_route").clone() {
+            return LlmRouteHealth {
+                route: last.route,
+                degraded: last.degraded,
+                last_age_sec: Some(last.at.elapsed().as_secs()),
+                model: last.model,
+                url_host: last.url_host,
+            };
+        }
+        LlmRouteHealth {
+            route: if self.inner.primary_url.trim().is_empty() {
+                "none"
+            } else {
+                "primary"
+            },
+            degraded: false,
+            last_age_sec: None,
+            model: self.inner.primary_model.clone(),
+            url_host: extract_url_host(&self.inner.primary_url),
+        }
+    }
+
+    /// Duplex health drives this. Unloaded Talker leaves the full window.
     pub fn set_talker_resident(&self, on: bool) {
         self.inner.talker_resident.store(on, Ordering::SeqCst);
     }
@@ -517,7 +641,7 @@ impl OpenAiLlm {
             .map(|(text, _reasoning)| text)
     }
 
-    pub(crate) async fn stream_content<F>(
+    async fn stream_content<F>(
         &self,
         messages: &[ChatMessage],
         mut tune: CompletionTune,
@@ -538,7 +662,7 @@ impl OpenAiLlm {
             Some("none"),
             tune,
         );
-        let res = self
+        let res = match self
             .inner
             .client
             .post(&url)
@@ -547,8 +671,15 @@ impl OpenAiLlm {
             .timeout(self.inner.timeout)
             .send()
             .await
-            .map_err(|e| format!("LLM stream failed: {e}"))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_route("down", true, &self.inner.primary_model, &self.inner.primary_url);
+                return Err(format!("LLM stream failed: {e}"));
+            }
+        };
         if !res.status().is_success() {
+            self.record_route("down", true, &self.inner.primary_model, &self.inner.primary_url);
             return Err(format!("LLM stream HTTP {}", res.status()));
         }
         let mut carry = String::new();
@@ -584,6 +715,12 @@ impl OpenAiLlm {
                 }
             }
         }
+        self.record_route(
+            "primary",
+            false,
+            &self.inner.primary_model,
+            &self.inner.primary_url,
+        );
         Ok((raw, reasoning))
     }
 
@@ -784,6 +921,7 @@ impl OpenAiLlm {
     }
 
     /// One more completion. Tool results are `role: tool` messages, not user text.
+    #[allow(clippy::too_many_arguments)]
     pub async fn chat_follow_up(
         &self,
         user_message: &str,
@@ -846,7 +984,15 @@ impl OpenAiLlm {
             )
             .await;
         match primary {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                self.record_route(
+                    "primary",
+                    false,
+                    &self.inner.primary_model,
+                    &self.inner.primary_url,
+                );
+                Ok(r)
+            }
             Err(e) if is_retryable(&e) && self.inner.fallback_url.is_some() => {
                 let url = self.inner.fallback_url.as_ref().unwrap();
                 let model = self
@@ -855,10 +1001,29 @@ impl OpenAiLlm {
                     .as_deref()
                     .unwrap_or(&self.inner.primary_model);
                 tracing::warn!(error = %e, "LLM primary failed — trying fallback");
-                self.post_chat(url, model, messages, tools.as_ref(), tool_choice, tune)
+                match self
+                    .post_chat(url, model, messages, tools.as_ref(), tool_choice, tune)
                     .await
+                {
+                    Ok(r) => {
+                        self.record_route("fallback", true, model, url);
+                        Ok(r)
+                    }
+                    Err(fe) => {
+                        self.record_route("down", true, model, url);
+                        Err(fe)
+                    }
+                }
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                self.record_route(
+                    "down",
+                    true,
+                    &self.inner.primary_model,
+                    &self.inner.primary_url,
+                );
+                Err(e)
+            }
         }
     }
 
@@ -896,10 +1061,16 @@ impl OpenAiLlm {
         let Some(key) = conversation_id.filter(|s| !s.is_empty()) else {
             return Vec::new();
         };
-        let map = self.inner.history.lock().expect("history");
-        map.get(key)
-            .map(|list| history_to_messages(list))
-            .unwrap_or_default()
+        let ttl = Duration::from_secs(HISTORY_TTL_SECS);
+        let mut map = self.inner.history.lock().expect("history");
+        if let Some(state) = map.get(key) {
+            if state.last_active.elapsed() > ttl {
+                map.remove(key);
+                return Vec::new();
+            }
+            return history_to_messages(&state.entries);
+        }
+        Vec::new()
     }
 
     fn stash_reasoning(&self, conversation_id: Option<&str>, reasoning: Option<&str>) {
@@ -927,13 +1098,17 @@ impl OpenAiLlm {
 
     fn latest_assistant_reasoning(&self, conversation_id: Option<&str>) -> Option<String> {
         let key = conversation_id.filter(|s| !s.is_empty())?;
+        let ttl = Duration::from_secs(HISTORY_TTL_SECS);
         let map = self.inner.history.lock().expect("history");
-        map.get(key).and_then(|list| {
-            list.iter()
-                .rev()
-                .find(|e| e.role == "assistant")
-                .and_then(|e| e.reasoning.clone())
-        })
+        map.get(key)
+            .filter(|s| s.last_active.elapsed() <= ttl)
+            .and_then(|s| {
+                s.entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.role == "assistant")
+                    .and_then(|e| e.reasoning.clone())
+            })
     }
 
     fn record(&self, conversation_id: Option<&str>, user: &str, assistant: &str) {
@@ -941,21 +1116,46 @@ impl OpenAiLlm {
             return;
         };
         let reasoning = self.take_reasoning(key);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(HISTORY_TTL_SECS);
         let mut map = self.inner.history.lock().expect("history");
-        let list = map.entry(key.to_string()).or_default();
-        list.push(HistoryEntry {
+        map.retain(|_, s| now.duration_since(s.last_active) <= ttl);
+        if !map.contains_key(key) && map.len() >= MAX_CONVERSATIONS
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, s)| s.last_active)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        let state = map
+            .entry(key.to_string())
+            .or_insert_with(|| ConversationState {
+                entries: Vec::new(),
+                last_active: now,
+            });
+        state.last_active = now;
+        state.entries.push(HistoryEntry {
             role: "user",
             content: user.to_string(),
             reasoning: None,
         });
-        list.push(HistoryEntry {
+        state.entries.push(HistoryEntry {
             role: "assistant",
             content: assistant.to_string(),
             reasoning,
         });
-        const MAX_TURNS: usize = 20;
-        while list.len() > MAX_TURNS * 2 {
-            list.remove(0);
+        while state.entries.len() > HISTORY_MAX_PAIRS * 2 {
+            state.entries.remove(0);
+        }
+        let est_tokens = |entries: &[HistoryEntry]| -> usize {
+            entries
+                .iter()
+                .map(|e| e.content.len().div_ceil(4) + 4)
+                .sum()
+        };
+        while state.entries.len() > 2 && est_tokens(&state.entries) > HISTORY_MAX_TOKENS {
+            state.entries.drain(0..2.min(state.entries.len()));
         }
     }
 }
@@ -1096,7 +1296,7 @@ pub async fn delegate_complete(
         "model": model,
         "messages": messages,
         "temperature": 0.3,
-        "max_tokens": 4096,
+        "max_tokens": LLM_DELEGATE_MAX_TOKENS,
         "stream": false,
         "tool_choice": "none",
         // Hermes reads this and turns its own scratchpad off for this call.
@@ -1157,6 +1357,7 @@ fn is_retryable(err: &str) -> bool {
 }
 
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub struct ScriptedLlm {
     pub ask: Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
     pub chat_for_intent: Option<Arc<dyn Fn(&str) -> Result<IntentResult, String> + Send + Sync>>,
@@ -1226,6 +1427,19 @@ impl LlmBackend {
     pub fn set_talker_resident(&self, on: bool) {
         if let Self::OpenAi(c) = self {
             c.set_talker_resident(on);
+        }
+    }
+
+    pub fn route_health(&self) -> Option<LlmRouteHealth> {
+        match self {
+            Self::OpenAi(c) => Some(c.route_health()),
+            Self::Scripted(_) => None,
+        }
+    }
+
+    pub fn clear_history(&self, conversation_id: Option<&str>) {
+        if let Self::OpenAi(c) = self {
+            c.clear_history(conversation_id);
         }
     }
 
@@ -1328,6 +1542,7 @@ impl LlmBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn chat_follow_up(
         &self,
         user_message: &str,
@@ -1386,7 +1601,7 @@ mod tests {
         let play = json!({"function": {"name": "play_music"}});
         assert_eq!(choice_for_tools("play the charter", &[library]), "auto");
         assert_eq!(
-            choice_for_tools("play the charter", &[play.clone()]),
+            choice_for_tools("play the charter", std::slice::from_ref(&play)),
             "required"
         );
         assert_eq!(
@@ -1534,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn ask_and_intent_tunes_match_node_caps() {
+    fn ask_and_intent_tunes_match_server_caps() {
         let voice = ask_tune(true, 0.2);
         assert_eq!(voice.max_tokens, LLM_VOICE_MAX_TOKENS);
         assert_eq!(voice.think, Some(false));
@@ -1546,17 +1761,21 @@ mod tests {
         assert_eq!(typed.think, Some(false));
         assert_eq!(typed.effort, "high");
         assert_eq!(typed.num_ctx, Some(LLM_NUM_CTX));
-        let intent = intent_tune(false, 0.2);
+        let intent = intent_tune_ctx(false, 0.2, false);
         assert_eq!(intent.max_tokens, LLM_INTENT_MAX_TOKENS);
         assert_eq!(intent.think, Some(false));
         assert_eq!(intent.effort, "high");
         assert_eq!(intent.num_ctx, Some(LLM_NUM_CTX));
-        let spoken_intent = intent_tune(true, 0.2);
+        let spoken_intent = intent_tune_ctx(true, 0.2, false);
         assert_eq!(spoken_intent.max_tokens, LLM_VOICE_MAX_TOKENS);
         assert_eq!(spoken_intent.think, Some(false));
         assert_eq!(spoken_intent.effort, "minimal");
-        let resident = ask_tune_ctx(false, 0.2, true);
-        assert_eq!(resident.num_ctx, Some(TALKER_RESIDENT_NUM_CTX));
+        // Typed !ask keeps the full server window even when Talker is resident.
+        let typed_resident = ask_tune_ctx(false, 0.2, true);
+        assert_eq!(typed_resident.num_ctx, Some(LLM_NUM_CTX));
+        // Spoken turns drop to TALKER_RESIDENT_NUM_CTX while Talker is resident.
+        let spoken_resident = ask_tune_ctx(true, 0.2, true);
+        assert_eq!(spoken_resident.num_ctx, Some(TALKER_RESIDENT_NUM_CTX));
         assert_eq!(penny_num_ctx(false), LLM_NUM_CTX);
         let mut skill_msgs = vec![msg()];
         push_skill(&mut skill_msgs, Some("Prefer local."));
@@ -1576,9 +1795,10 @@ mod tests {
 
     #[test]
     fn voice_intent_tune_keeps_num_ctx() {
-        assert_eq!(LLM_NUM_CTX, 32_768);
-        assert_eq!(LLM_INTENT_MAX_TOKENS, 1024);
-        assert_eq!(LLM_VOICE_MAX_TOKENS, 384);
+        assert_eq!(LLM_NUM_CTX, 65_536);
+        assert_eq!(LLM_INTENT_MAX_TOKENS, 2_048);
+        assert_eq!(LLM_VOICE_MAX_TOKENS, 1_024);
+        assert_eq!(LLM_DELEGATE_MAX_TOKENS, 16_384);
         assert_eq!(TALKER_RESIDENT_NUM_CTX, 8_192);
         let voice = intent_tune_ctx(true, 0.2, false);
         assert_eq!(voice.max_tokens, LLM_VOICE_MAX_TOKENS);

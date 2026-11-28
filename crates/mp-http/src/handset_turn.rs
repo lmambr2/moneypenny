@@ -82,6 +82,7 @@ impl HandsetTurnMap {
         evict_device(&mut map, device);
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().len()
     }
@@ -283,6 +284,7 @@ async fn handle(st: AppState, user: HandsetUser, body: axum::body::Bytes) -> Res
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_turn(
     st: AppState,
     guard: OwnedMutexGuard<()>,

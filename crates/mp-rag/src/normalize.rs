@@ -7,7 +7,7 @@ pub fn l2_normalize(vec: &[f32]) -> Vec<f32> {
     }
     let sum: f32 = vec.iter().map(|x| x * x).sum();
     let n = sum.sqrt();
-    if !(n > 1e-12) {
+    if !n.is_finite() || n <= 1e-12 {
         return vec.to_vec();
     }
     vec.iter().map(|x| x / n).collect()

@@ -6,8 +6,8 @@
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Default chat model when config/env omit llmModel (Node `DEFAULT_CHAT_MODEL`).
-pub const DEFAULT_CHAT_MODEL: &str = "hf.co/unsloth/gemma-4-E2B-it-qat-GGUF:UD-Q4_K_XL";
+/// Default chat model when config/env omit llmModel.
+pub const DEFAULT_CHAT_MODEL: &str = "hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL";
 
 /// Built-in persona. A blank `llmSystemPrompt` uses this. The dashboard
 /// "Show built-in default" button returns the same string.

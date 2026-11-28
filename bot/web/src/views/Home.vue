@@ -63,23 +63,6 @@
       </button>
     </section>
 
-    <!-- Local Recent (primary) -->
-    <section class="section" v-if="store.localRecent.length > 0">
-      <h2 class="section-title">Local Library — Recent</h2>
-      <div class="daily-grid">
-        <div
-          v-for="song in store.localRecent.slice(0, 12)"
-          :key="song.id"
-          class="daily-card hover-scale"
-          @click="store.playSong(song)"
-        >
-          <CoverArt :url="song.coverUrl" :size="120" :radius="10" :show-shadow="true" />
-          <div class="daily-name">{{ song.name }}</div>
-          <div class="daily-artist">{{ song.artist }}</div>
-        </div>
-      </div>
-    </section>
-
     <!-- YouTube placeholder -->
     <section class="section" v-if="store.youtubeTrending.length > 0">
       <h2 class="section-title">YouTube</h2>
@@ -104,6 +87,7 @@ import { Icon } from '@iconify/vue';
 import { computed, onMounted, ref, watch } from 'vue';
 import api from '../api/axios.js';
 import CoverArt from '../components/CoverArt.vue';
+import SongCard from '../components/SongCard.vue';
 import SourceTabs from '../components/SourceTabs.vue';
 import { type Song, type Source, usePlayerStore } from '../stores/player.js';
 import { loadTabSource, saveTabSource } from '../stores/sourceTabs.js';

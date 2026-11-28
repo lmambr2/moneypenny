@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::error::{RagError, Result};
 use crate::normalize::l2_normalize_batch;
 
-pub const DEFAULT_EMBEDDING_MODEL: &str = "nomic-embed-text-v2-moe";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "bge-large-en-v1.5";
 
 #[derive(Clone)]
 pub enum Embedder {
@@ -60,12 +60,24 @@ pub struct EmbeddingsClient {
 impl EmbeddingsClient {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>, timeout_ms: u64) -> Self {
         let timeout = Duration::from_millis(timeout_ms.max(1_000));
+        let raw = base_url.into();
+        let trimmed = raw.trim().trim_end_matches('/');
+        let base_url = if trimmed
+            .get(trimmed.len().saturating_sub(3)..)
+            .is_some_and(|t| t.eq_ignore_ascii_case("/v1"))
+        {
+            trimmed[..trimmed.len() - 3]
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            trimmed.to_string()
+        };
         Self {
             client: reqwest::Client::builder()
                 .timeout(timeout)
                 .build()
                 .expect("reqwest"),
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url,
             model: {
                 let m = model.into();
                 if m.is_empty() {

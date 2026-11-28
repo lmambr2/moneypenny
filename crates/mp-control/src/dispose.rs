@@ -256,19 +256,13 @@ impl BrainDisposer {
 }
 
 impl crate::ToolExecutor for BrainDisposer {
-    fn dispose(
-        &self,
-        proposal: ToolProposal,
-        subject: Subject,
-    ) -> impl std::future::Future<Output = crate::DisposeResult> + Send {
-        async move {
-            let rec = self
-                .dispose_tool(&proposal.name, &proposal.arguments, &subject, false, true)
-                .await;
-            crate::DisposeResult {
-                ok: rec.ok,
-                message: rec.result.or(rec.error).unwrap_or_default(),
-            }
+    async fn dispose(&self, proposal: ToolProposal, subject: Subject) -> crate::DisposeResult {
+        let rec = self
+            .dispose_tool(&proposal.name, &proposal.arguments, &subject, false, true)
+            .await;
+        crate::DisposeResult {
+            ok: rec.ok,
+            message: rec.result.or(rec.error).unwrap_or_default(),
         }
     }
 }
@@ -450,8 +444,8 @@ mod tests {
         assert_eq!(st.queue.lock().unwrap().size(), 0);
         let blocked = d
             .dispose_tool_allow(
-                "move_client",
-                &serde_json::json!({ "client": "a", "channel": "b" }),
+                "move_all_clients",
+                &serde_json::json!({ "channel": "b" }),
                 &admin_subject(),
                 false,
                 false,
@@ -469,8 +463,8 @@ mod tests {
         );
         let still_blocked = d
             .dispose_tool(
-                "stop",
-                &serde_json::json!({}),
+                "move_all_clients",
+                &serde_json::json!({ "channel": "b" }),
                 &admin_subject(),
                 false,
                 false,
@@ -616,13 +610,6 @@ mod tests {
         let colonel = who("col", "9");
         let member = who("mem", "100");
 
-        let blocked = d
-            .dispose_tool("edit_library_doc", &edit, &colonel, false, false)
-            .await;
-        assert!(!blocked.ok, "{blocked:?}");
-        assert!(blocked.error.unwrap().contains("allowDangerous"));
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-
         let dry = d
             .dispose_tool("edit_library_doc", &edit, &colonel, true, false)
             .await;
@@ -637,7 +624,7 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let ran = d
-            .dispose_tool("edit_library_doc", &edit, &colonel, false, true)
+            .dispose_tool("edit_library_doc", &edit, &colonel, false, false)
             .await;
         assert!(ran.ok, "{ran:?}");
         assert_eq!(ran.result.as_deref(), Some("ran:edit_library_doc:one"));

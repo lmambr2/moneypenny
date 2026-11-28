@@ -15,13 +15,13 @@ use mp_music::{
     YoutubePolicy, is_streamable_url, stream_track,
 };
 
-const SEED_POOL_CAP: usize = 18;
-const SEED_SEARCH_LIMIT: usize = 30;
-const SEED_YT_SEARCH_LIMIT: usize = 5;
+const SEED_POOL_CAP: usize = 50;
+const SEED_SEARCH_LIMIT: usize = 100;
+const SEED_YT_SEARCH_LIMIT: usize = 15;
 const EXTERNAL_SEED_SUFFIX: &str = "official audio";
-const SEED_MAX_PER_ARTIST: usize = 2;
+const SEED_MAX_PER_ARTIST: usize = 4;
 /// Tag hits fill first and leave room for a substring pass.
-const SEED_TAG_CAP: usize = 30;
+const SEED_TAG_CAP: usize = 100;
 
 /// Local rows the tag index already resolved. `Exclusive` is the profile
 /// `music.select` pool and does not mix YouTube. `Supplement` is phrase-tag
@@ -98,11 +98,10 @@ fn seed_with_plan_parts(
                 avoid,
             );
         }
-        if include_external && want_stream && is_streamable_url(q) {
-            if let Some(t) = stream_track(q) {
+        if include_external && want_stream && is_streamable_url(q)
+            && let Some(t) = stream_track(q) {
                 absorb(station, &mut external, vec![t], avoid);
             }
-        }
         if include_external && want_yt && station.youtube.available() {
             let hits = station.youtube.search(
                 &external_seed_query(q),

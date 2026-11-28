@@ -23,7 +23,8 @@
   "[scss]": {
     "editor.defaultFormatter": "vscode.css-language-features"
   },
-  "biome.lsp.bin": "bot/node_modules/@biomejs/biome/bin/biome",
+  "biome.lsp.bin": "bot/web/node_modules/@biomejs/biome/bin/biome",
   "files.eol": "\n",
-  "typescript.tsdk": "bot/node_modules/typescript/lib"
+  "typescript.tsdk": "bot/web/node_modules/typescript/lib",
+  "rust-analyzer.linkedProjects": ["crates/Cargo.toml"]
 }

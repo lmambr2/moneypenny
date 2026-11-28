@@ -139,7 +139,7 @@ impl BrainRuntime {
         }
     }
 
-    pub async fn set_delta_hook(&self, hook: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>) {
+    pub async fn set_delta_hook(&self, hook: Option<crate::llm::DeltaHook>) {
         let transport = self.inner.read().await.transport.clone();
         if let crate::factory::BrainTransport::InProcess(brain) = transport {
             brain.set_delta_hook(hook);
@@ -212,12 +212,50 @@ impl BrainRuntime {
         )
     }
 
+    pub async fn clear_history(&self, conversation_id: Option<&str>) {
+        let transport = self.inner.read().await.transport.clone();
+        if let crate::factory::BrainTransport::InProcess(brain) = transport {
+            brain.clear_history(conversation_id);
+        }
+    }
+
+    pub async fn llm_health(&self) -> crate::llm::LlmRouteHealth {
+        let g = self.inner.read().await;
+        if !g.settings.enabled {
+            return crate::llm::LlmRouteHealth {
+                route: "none",
+                degraded: false,
+                last_age_sec: None,
+                model: g.settings.resolved_model(),
+                url_host: crate::llm::extract_url_host(&g.settings.resolved_url()),
+            };
+        }
+        if let crate::factory::BrainTransport::InProcess(brain) = &g.transport
+            && let Some(h) = brain.route_health()
+        {
+            return h;
+        }
+        let url = g.settings.resolved_url();
+        crate::llm::LlmRouteHealth {
+            route: if url.trim().is_empty() {
+                "none"
+            } else {
+                "primary"
+            },
+            degraded: false,
+            last_age_sec: None,
+            model: g.settings.resolved_model(),
+            url_host: crate::llm::extract_url_host(&url),
+        }
+    }
+
     /// Saved persona text (empty means the built-in default) and temperature.
     pub async fn llm_form_snapshot(&self) -> (String, f32) {
         let g = self.inner.read().await;
         (g.settings.system_prompt.clone(), g.settings.temperature)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_llm(
         &self,
         enabled: Option<bool>,
@@ -268,6 +306,15 @@ impl BrainRuntime {
     }
 }
 
+fn rebuild_transport(inner: &mut Inner) {
+    let mut transport = transport_from_settings(&inner.settings);
+    if let Some(r) = inner.retrieve.clone()
+        && let BrainTransport::InProcess(b) = transport {
+            transport = BrainTransport::InProcess(b.with_retrieve(r));
+        }
+    inner.transport = transport;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,14 +357,4 @@ mod tests {
         assert_eq!(res.error.as_deref(), Some("BRAIN_REMOTE"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
-}
-
-fn rebuild_transport(inner: &mut Inner) {
-    let mut transport = transport_from_settings(&inner.settings);
-    if let Some(r) = inner.retrieve.clone() {
-        if let BrainTransport::InProcess(b) = transport {
-            transport = BrainTransport::InProcess(b.with_retrieve(r));
-        }
-    }
-    inner.transport = transport;
 }

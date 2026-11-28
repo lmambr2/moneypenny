@@ -38,7 +38,9 @@ pub use handset::{
 pub use hangar::{HangarStore, parse_ship_specs, ship_id_from_name, uid_owner_key};
 pub use harness_turns::{HARNESS_TURN_RETENTION_MS, HarnessTurnRow};
 pub use history::PlayHistoryStore;
-pub use ingest_files::{FileDropStore, IngestedFile, format_ingest_status};
+pub use ingest_files::{
+    FILE_DROP_CHANNEL_NAME, FileDropStore, IngestedFile, format_ingest_status,
+};
 pub use kg::{
     KgDateFlags, KgFact, KgStore, display_fact_line, extract_subject, format_kg_record,
     is_iso_date, parse_kg_flags,

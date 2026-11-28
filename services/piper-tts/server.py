@@ -113,7 +113,7 @@ def _synth_espeak(text: str, voice: str) -> bytes:
     with tempfile.TemporaryDirectory(prefix="espeak-") as td:
         out = Path(td) / "out.wav"
         proc = subprocess.run(
-            [ESPEAK, "-v", v, "-w", str(out), text],
+            [ESPEAK, "-v", v, "-w", str(out), "--", text],
             capture_output=True,
             timeout=60,
             check=False,
@@ -160,7 +160,14 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ("/v1/audio/speech", "/audio/speech"):
             self._json(404, {"error": "not found"})
             return
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self._json(400, {"error": "invalid Content-Length"})
+            return
+        if length < 0:
+            self._json(400, {"error": "invalid Content-Length"})
+            return
         if length > 256 * 1024:
             self._json(413, {"error": "payload too large"})
             return
