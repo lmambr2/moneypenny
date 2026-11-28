@@ -33,6 +33,17 @@ pub struct KgStore<'a> {
     pub(crate) db: &'a Database,
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
 impl KgStore<'_> {
     pub fn add(
         &self,
@@ -43,17 +54,13 @@ impl KgStore<'_> {
         diary: Option<&str>,
         created_by_uid: Option<&str>,
     ) -> Result<KgFact> {
-        let fact = if fact.len() > 500 { &fact[..500] } else { fact };
+        let fact = truncate_utf8(fact, 500);
         let subject = subject
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| extract_subject(fact));
-        let subject = if subject.len() > 120 {
-            subject[..120].to_string()
-        } else {
-            subject
-        };
+        let subject = truncate_utf8(&subject, 120).to_string();
         let diary = diary.filter(|d| *d == "intel" || *d == "logistics");
         let now = now_ms();
         self.db.with_conn(|conn| {
@@ -478,5 +485,25 @@ mod tests {
         assert_eq!(p.text, "Alice is FC");
         assert_eq!(p.from.as_deref(), Some("2026-01-01"));
         assert_eq!(extract_subject("Alice is the fleet commander"), "Alice");
+    }
+
+    #[test]
+    fn utf8_multibyte_truncation_never_panics() {
+        let db = Database::open_in_memory().unwrap();
+        let long_fact = format!("a{}", "é".repeat(300));
+        let long_subj = format!("a{}", "é".repeat(80));
+        let added = db
+            .kg()
+            .add(&long_fact, Some(&long_subj), None, None, None, None)
+            .unwrap();
+        assert!(added.fact.len() <= 500);
+        assert!(added.subject.len() <= 120);
+
+        db.roast().add("u1", "Pilot", "quote").unwrap();
+        let qid = db.roast().ungraded(1).unwrap()[0].id;
+        let long_reason = format!("a{}", "é".repeat(200));
+        db.roast().set_grade(qid, 7, &long_reason).unwrap();
+        let top = db.roast().top(1).unwrap();
+        assert!(top[0].reason.as_deref().unwrap().len() <= 280);
     }
 }

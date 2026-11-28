@@ -886,7 +886,11 @@ pub async fn ingest_snapshot(
     }
 }
 
-pub async fn list_snapshots(State(st): State<AppState>, Query(q): Query<Q>) -> Response {
+pub async fn list_snapshots(
+    State(st): State<AppState>,
+    _user: AuthUser,
+    Query(q): Query<Q>,
+) -> Response {
     let status = match q.status.as_deref() {
         Some("pending" | "accepted" | "rejected") => q.status.as_deref(),
         Some(_) => None,

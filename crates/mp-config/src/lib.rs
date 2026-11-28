@@ -878,15 +878,23 @@ pub fn save_config_merge(path: &Path, patch: &Value) -> Result<()> {
                 source,
             })?;
         }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let pretty = serde_json::to_string_pretty(&root)?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
     let tmp = match path.file_name() {
-        Some(n) => path.with_file_name(format!("{}.tmp", n.to_string_lossy())),
-        None => path.with_extension("tmp"),
+        Some(n) => path.with_file_name(format!("{}.tmp.{pid}.{seq}", n.to_string_lossy())),
+        None => path.with_extension(format!("tmp.{pid}.{seq}")),
     };
     fs::write(&tmp, format!("{pretty}\n")).map_err(|source| ConfigError::Io {
         path: tmp.clone(),
         source,
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     fs::rename(&tmp, path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,

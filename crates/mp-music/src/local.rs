@@ -961,7 +961,18 @@ impl LocalProvider {
             .collect::<Vec<_>>()
             .join(" ");
         if base.len() > 200 {
-            base.truncate(200);
+            let ext_keep = std::path::Path::new(&base)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| format!(".{s}"))
+                .unwrap_or_default();
+            let stem_budget = 200usize.saturating_sub(ext_keep.len());
+            let stem = &base[..base.len().saturating_sub(ext_keep.len())];
+            let mut cut = stem_budget.min(stem.len());
+            while cut > 0 && !stem.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            base = format!("{}{ext_keep}", &stem[..cut]);
         }
         if base.is_empty() {
             base = "upload.mp3".into();
@@ -1233,6 +1244,23 @@ mod tests {
         assert_eq!(day.id3_parse_count(), 1);
         let raw = std::fs::read_to_string(dir.join(".moneypenny-id3.json")).unwrap();
         assert!(raw.contains("Night Title"), "{raw}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upload_long_utf8_filename_preserves_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "mp-upload-utf8-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = LocalProvider::new(&dir);
+        let name = format!("a{}.mp3", "é".repeat(120));
+        let track = lp.upload_song(&name, b"ID3fake").unwrap();
+        assert!(track.url.ends_with(".mp3"), "{}", track.url);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

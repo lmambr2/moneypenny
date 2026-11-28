@@ -108,6 +108,7 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_schema(&conn)?;
         Ok(Self {
@@ -118,6 +119,7 @@ impl Database {
     /// Open existing DB without applying DDL (Phase 0 contract freeze / dual-run read).
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -136,6 +138,11 @@ impl Database {
     pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let guard = self.conn.lock().expect("db mutex poisoned");
         f(&guard)
+    }
+
+    pub fn with_conn_mut<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut guard = self.conn.lock().expect("db mutex poisoned");
+        f(&mut guard)
     }
 
     pub fn table_names(&self) -> Result<Vec<String>> {

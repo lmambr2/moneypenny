@@ -92,7 +92,9 @@ pub fn bearer_only(headers: &axum::http::HeaderMap) -> bool {
 }
 
 fn economy_ingest_bearer(parts: &Parts) -> Option<AuthUser> {
-    if !parts.uri.path().contains("/economy/ingest") {
+    if parts.method != axum::http::Method::POST
+        || parts.uri.path() != "/api/economy/ingest/terminal-snapshot"
+    {
         return None;
     }
     let expected = ingest_token()?;
@@ -109,15 +111,10 @@ fn economy_ingest_bearer(parts: &Parts) -> Option<AuthUser> {
 }
 
 fn ingest_token() -> Option<String> {
-    for key in ["ECONOMY_INGEST_TOKEN", "MCP_TOKEN"] {
-        if let Ok(v) = std::env::var(key) {
-            let t = v.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
-            }
-        }
-    }
-    None
+    std::env::var("ECONOMY_INGEST_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 fn extract_bearer(header: &str) -> Option<&str> {

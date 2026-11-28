@@ -77,6 +77,7 @@ pub fn export_content_type(format: &str) -> &'static str {
 }
 
 pub fn export_markdown(markdown: &str, format: &str) -> Result<Vec<u8>, ExportError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if format != "docx" && format != "pdf" {
         return Err(ExportError::InvalidFormat);
     }
@@ -91,19 +92,51 @@ pub fn export_markdown(markdown: &str, format: &str) -> Result<Vec<u8>, ExportEr
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("moneypenny-export-{n}"));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "moneypenny-export-{}-{n}-{seq}",
+        std::process::id()
+    ));
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let input = dir.join("input.md");
     let ext = if format == "pdf" { "pdf" } else { "docx" };
     let output = dir.join(format!("output.{ext}"));
     let write = (|| {
         std::fs::write(&input, body.as_bytes()).map_err(|_| ExportError::PandocFailed)?;
-        let st = Command::new("pandoc")
+        let mut child = Command::new("pandoc")
+            .arg("--sandbox")
             .arg(&input)
             .arg("-o")
             .arg(&output)
-            .status()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|_| ExportError::PandocFailed)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let st = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ExportError::PandocFailed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ExportError::PandocFailed);
+                }
+            }
+        };
         if !st.success() {
             return Err(ExportError::PandocFailed);
         }
