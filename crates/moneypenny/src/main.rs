@@ -563,8 +563,18 @@ fn start_watchdog() {
 }
 
 fn rss_mb() -> Option<u64> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return Some(kb / 1024);
+            }
+        }
+    }
     let stat = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = stat.split_whitespace().next()?.parse().ok()?;
+    let pages: u64 = stat.split_whitespace().nth(1)?.parse().ok()?;
     let page = 4096u64;
     Some(pages * page / (1024 * 1024))
 }

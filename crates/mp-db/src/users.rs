@@ -199,39 +199,69 @@ impl UserStore<'_> {
     }
 
     pub fn set_role_if_not_last_admin(&self, id: &str, new_role: UserRole) -> Result<&'static str> {
-        let Some(row) = self.find_by_id(id)? else {
-            return Ok("not_found");
-        };
-        if row.role == new_role {
-            return Ok("ok");
-        }
-        if row.role == UserRole::Admin && new_role == UserRole::Member
-            && self.count_admins()? <= 1 {
-                return Ok("would_orphan");
-            }
         let now = now_ms();
-        self.db.with_conn(|conn| {
-            conn.execute(
+        self.db.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let role_str: Option<String> = tx
+                .query_row(
+                    "SELECT role FROM users WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(role_str) = role_str else {
+                return Ok("not_found");
+            };
+            let current_role = UserRole::parse(&role_str);
+            if current_role == new_role {
+                return Ok("ok");
+            }
+            if current_role == UserRole::Admin && new_role == UserRole::Member {
+                let admins: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if admins <= 1 {
+                    return Ok("would_orphan");
+                }
+            }
+            tx.execute(
                 "UPDATE users SET role = ?1, updatedAt = ?2 WHERE id = ?3",
                 rusqlite::params![new_role.as_str(), now, id],
             )?;
-            Ok(())
-        })?;
-        Ok("ok")
+            tx.commit()?;
+            Ok("ok")
+        })
     }
 
     pub fn delete_if_not_last_admin(&self, id: &str) -> Result<&'static str> {
-        let Some(row) = self.find_by_id(id)? else {
-            return Ok("not_found");
-        };
-        if row.role == UserRole::Admin && self.count_admins()? <= 1 {
-            return Ok("would_orphan");
-        }
-        self.db.with_conn(|conn| {
-            conn.execute("DELETE FROM users WHERE id = ?1", rusqlite::params![id])?;
-            Ok(())
-        })?;
-        Ok("ok")
+        self.db.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let role_str: Option<String> = tx
+                .query_row(
+                    "SELECT role FROM users WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(role_str) = role_str else {
+                return Ok("not_found");
+            };
+            if UserRole::parse(&role_str) == UserRole::Admin {
+                let admins: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if admins <= 1 {
+                    return Ok("would_orphan");
+                }
+            }
+            tx.execute("DELETE FROM users WHERE id = ?1", rusqlite::params![id])?;
+            tx.commit()?;
+            Ok("ok")
+        })
     }
 }
 

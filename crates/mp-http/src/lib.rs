@@ -651,7 +651,7 @@ pub async fn serve_until(
     }
 
     info!(addr = %admin, "http listening");
-    let app = router(state);
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let stop = shutdown.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { stop.cancelled().await })
@@ -5375,10 +5375,12 @@ mod tests {
     #[tokio::test]
     async fn datarunner_bearer_ingests_without_cookie_or_origin() {
         let prev = std::env::var("ECONOMY_INGEST_TOKEN").ok();
+        let prev_mcp = std::env::var("MCP_TOKEN").ok();
         unsafe { std::env::set_var("ECONOMY_INGEST_TOKEN", "test-ingest-token-please") };
         let app = test_app();
         let body = r#"{"source":"datarunner","game_version":"4.10.0","environment":"LIVE","id_terminal":18,"type":"commodity","captured_at":1700000000,"prices":[{"name":"Laranite","price_buy":500}]}"#;
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -5391,16 +5393,73 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED, "{:?}", res.status());
+        let v = json_body(res).await;
+        assert_eq!(v["snapshot"]["created_by"], "datarunner");
+        assert_eq!(v["snapshot"]["captured_at"], 1_700_000_000_000_i64);
+
+        // Unauthenticated GET /api/economy/ingest/snapshots must be rejected.
+        let unauth_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/economy/ingest/snapshots")
+                    .header("host", "127.0.0.1:9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_list.status(), StatusCode::UNAUTHORIZED);
+
+        // ECONOMY_INGEST_TOKEN must not authorize /accept or /reject.
+        let accept_with_bearer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/economy/ingest/snapshots/1/accept")
+                    .header("host", "127.0.0.1:9")
+                    .header("authorization", "Bearer test-ingest-token-please")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accept_with_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        // MCP_TOKEN must not fall back to authorize economy ingest.
+        unsafe {
+            std::env::remove_var("ECONOMY_INGEST_TOKEN");
+            std::env::set_var("MCP_TOKEN", "mcp-only-secret-token");
+        }
+        let mcp_denied = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/economy/ingest/terminal-snapshot")
+                    .header("host", "127.0.0.1:9")
+                    .header("authorization", "Bearer mcp-only-secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_denied.status(), StatusCode::UNAUTHORIZED);
+
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("ECONOMY_INGEST_TOKEN", v),
                 None => std::env::remove_var("ECONOMY_INGEST_TOKEN"),
             }
+            match prev_mcp {
+                Some(v) => std::env::set_var("MCP_TOKEN", v),
+                None => std::env::remove_var("MCP_TOKEN"),
+            }
         }
-        assert_eq!(res.status(), StatusCode::CREATED, "{:?}", res.status());
-        let v = json_body(res).await;
-        assert_eq!(v["snapshot"]["created_by"], "datarunner");
-        assert_eq!(v["snapshot"]["captured_at"], 1_700_000_000_000_i64);
     }
 
     fn authed(method: &str, uri: &str, cookie: &str, body: Option<&str>) -> Request<Body> {

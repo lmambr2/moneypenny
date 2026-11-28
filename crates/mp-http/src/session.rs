@@ -60,7 +60,7 @@ pub async fn setup(State(st): State<AppState>, req: Request<Body>) -> Response {
     if let Err(wait) = st.setup_limit.take(&client_ip(&req, &st)) {
         return too_many(wait);
     }
-    let secure = is_secure(&req);
+    let secure = is_secure(&req, &st);
     let body = match read_json::<SetupBody>(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -129,7 +129,7 @@ pub async fn login(State(st): State<AppState>, req: Request<Body>) -> Response {
     if let Err(wait) = st.login_limit.take(&client_ip(&req, &st)) {
         return too_many(wait);
     }
-    let secure = is_secure(&req);
+    let secure = is_secure(&req, &st);
     let body = match read_json::<LoginBody>(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -320,16 +320,25 @@ pub(crate) fn valid_password(s: &str) -> bool {
     (8..=200).contains(&s.len())
 }
 
-fn is_secure(req: &Request<Body>) -> bool {
+fn is_secure(req: &Request<Body>, st: &AppState) -> bool {
+    if !st.read_config().trust_proxy {
+        return false;
+    }
     req.headers()
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
+fn peer_ip(req: &Request<Body>) -> Option<String> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+}
+
 fn client_ip(req: &Request<Body>, st: &AppState) -> String {
     if !st.read_config().trust_proxy {
-        return "direct".into();
+        return peer_ip(req).unwrap_or_else(|| "direct".into());
     }
     if let Some(xff) = req
         .headers()
@@ -350,8 +359,9 @@ fn client_ip(req: &Request<Body>, st: &AppState) -> String {
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_string()
+        .map(str::to_string)
+        .or_else(|| peer_ip(req))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 #[allow(clippy::result_large_err)]

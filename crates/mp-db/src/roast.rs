@@ -56,7 +56,11 @@ impl RoastStore<'_> {
     pub fn set_grade(&self, id: i64, score: i64, reason: &str) -> Result<()> {
         let score = score.clamp(0, 10);
         let reason = if reason.len() > 280 {
-            &reason[..280]
+            let mut cut = 280;
+            while cut > 0 && !reason.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            &reason[..cut]
         } else {
             reason
         };

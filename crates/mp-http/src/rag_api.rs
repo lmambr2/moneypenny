@@ -566,7 +566,11 @@ pub async fn doctrine_export(
         )
             .into_response();
     };
-    match export_markdown(&content, format) {
+    let fmt = format.to_string();
+    let exported = tokio::task::spawn_blocking(move || export_markdown(&content, &fmt))
+        .await
+        .unwrap_or(Err(mp_rag::ExportError::PandocFailed));
+    match exported {
         Ok(bytes) => {
             let filename = export_filename(&source, format);
             let mut res = (

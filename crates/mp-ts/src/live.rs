@@ -391,6 +391,11 @@ fn load_or_create_identity(path: &Path) -> Result<tsclient_rs::Identity> {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, id.to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(id)
 }
 

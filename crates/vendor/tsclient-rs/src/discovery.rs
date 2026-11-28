@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use hickory_resolver::config::{ResolverConfig, ResolverOpts};
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::config::ResolverConfig;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::RData;
+use hickory_resolver::TokioResolver;
 
 use crate::types::*;
 use crate::Error;
@@ -92,14 +94,19 @@ async fn resolve_nickname(nickname: &str, signal: Option<&AbortSignal>) -> Optio
 
 pub struct Resolver {
     cache: Mutex<HashMap<String, CachedResult>>,
-    dns: TokioAsyncResolver,
+    dns: TokioResolver,
 }
 
 impl Resolver {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
-            dns: TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default()),
+            dns: TokioResolver::builder_with_config(
+                ResolverConfig::default(),
+                TokioRuntimeProvider::default(),
+            )
+            .build()
+            .expect("hickory dns resolver"),
         }
     }
 
@@ -138,14 +145,18 @@ impl Resolver {
         let lookup_name = format!("_ts3._udp.{host}");
         let response = self.dns.srv_lookup(lookup_name).await.ok()?;
         let addrs: Vec<ResolvedAddr> = response
+            .answers()
             .iter()
-            .map(|srv| {
-                let target = srv.target().to_string().trim_end_matches('.').to_string();
-                ResolvedAddr {
-                    addr: join_host_port(&target, srv.port()),
-                    source: "SRV".into(),
-                    expiry: Instant::now() + CACHE_TTL,
+            .filter_map(|rec| match &rec.data {
+                RData::SRV(srv) => {
+                    let target = srv.target.to_string().trim_end_matches('.').to_string();
+                    Some(ResolvedAddr {
+                        addr: join_host_port(&target, srv.port),
+                        source: "SRV".into(),
+                        expiry: Instant::now() + CACHE_TTL,
+                    })
                 }
+                _ => None,
             })
             .collect();
         if addrs.is_empty() {
@@ -155,18 +166,23 @@ impl Resolver {
         }
     }
 
-    async fn query_tsdns(tsdns_addr: &str, query_host: &str, signal: Option<&AbortSignal>) -> Option<String> {
+    async fn query_tsdns(&self, tsdns_addr: &str, query_host: &str, signal: Option<&AbortSignal>) -> Option<String> {
         let (host, port) = split_host_port(tsdns_addr);
         // Resolve TSDNS hostname via DNS first (TcpStream may fail on SRV-style names)
         let addr = if is_ip_address(host) {
             join_host_port(host, port)
         } else {
-            let dns = TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default());
             let lookup = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                dns.ipv4_lookup(host),
+                self.dns.ipv4_lookup(host),
             ).await.ok()?.ok()?;
-            let ip = lookup.iter().next()?.to_string();
+            let ip = lookup
+                .answers()
+                .iter()
+                .find_map(|rec| match &rec.data {
+                    RData::A(a) => Some(a.0.to_string()),
+                    _ => None,
+                })?;
             join_host_port(&ip, port)
         };
         let connect = tokio::time::timeout(
@@ -233,10 +249,13 @@ impl Resolver {
                 Some(s) => s,
                 None => continue,
             };
-            for srv in srvs.iter() {
-                let target = srv.target().to_string().trim_end_matches('.').to_string();
-                let tsdns_addr = join_host_port(&target, srv.port());
-                if let Some(result) = Self::query_tsdns(&tsdns_addr, query_host, signal).await {
+            for rec in srvs.answers() {
+                let RData::SRV(srv) = &rec.data else {
+                    continue;
+                };
+                let target = srv.target.to_string().trim_end_matches('.').to_string();
+                let tsdns_addr = join_host_port(&target, srv.port);
+                if let Some(result) = self.query_tsdns(&tsdns_addr, query_host, signal).await {
                     return Some(result);
                 }
             }
@@ -244,10 +263,10 @@ impl Resolver {
         None
     }
 
-    async fn resolve_tsdns_direct(domains: &[String], query_host: &str, signal: Option<&AbortSignal>) -> Option<String> {
+    async fn resolve_tsdns_direct(&self, domains: &[String], query_host: &str, signal: Option<&AbortSignal>) -> Option<String> {
         for domain in domains {
             let tsdns_addr = join_host_port(domain, TS_DNS_DEFAULT_PORT);
-            if let Some(result) = Self::query_tsdns(&tsdns_addr, query_host, signal).await {
+            if let Some(result) = self.query_tsdns(&tsdns_addr, query_host, signal).await {
                 return Some(result);
             }
         }
@@ -303,7 +322,7 @@ impl AddrResolver for Resolver {
             ));
         }
 
-        if let Some(tsdns) = Self::resolve_tsdns_direct(&domain_list, host, signal).await {
+        if let Some(tsdns) = self.resolve_tsdns_direct(&domain_list, host, signal).await {
             return Ok(self.set_cache(
                 addr.to_string(),
                 vec![ResolvedAddr {

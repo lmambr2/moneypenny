@@ -405,7 +405,11 @@ pub fn sanitize_roast_capture_len(raw: &str, max_len: usize) -> String {
         return String::new();
     }
     if t.len() > max_len {
-        t.truncate(max_len);
+        let mut cut = max_len;
+        while cut > 0 && !t.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        t.truncate(cut);
         t = t.trim_end().to_string();
     }
     t
