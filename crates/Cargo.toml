@@ -31,7 +31,7 @@ base64 = "0.22"
 bcrypt = "0.17"
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15.7"
-hex = "0.4"
+hex = "0.4.3"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
