@@ -24,6 +24,8 @@ pub async fn radio_status(State(st): State<AppState>, _admin: AdminUser) -> Json
         "songsUntilBumper": s.songs_until_bumper,
         "cuePending": s.cue_pending,
         "skipNextPending": s.skip_next_pending,
+        "icecast": s.icecast,
+        "relay": s.relay,
     }))
 }
 

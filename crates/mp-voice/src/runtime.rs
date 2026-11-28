@@ -17,25 +17,57 @@ use crate::duplex_watch::{DuplexHealth, DuplexWatch, WatchAction, WatchState};
 use crate::floor::{VoiceFloor, VoiceFloorController};
 use crate::pipeline::{TranscriptOpts, VoicePipeline, VoiceTurnResult};
 use crate::probe::{probe_http_stt, probe_http_tts};
+use crate::silero::{HttpSileroVadClient, VadMode};
 use crate::stt::HttpSttClient;
 use crate::tts::HttpTtsClient;
 use crate::vad::SilenceSegmenter;
-use crate::{DuplexStatus, Utterance, VoiceStatus};
+use crate::watchword::{
+    WatchwordOptions, extract_watchword_command, is_partial_safe_voice_command,
+    normalize_voice_command,
+};
+use crate::{DuplexStatus, StreamSttResult, Utterance, VoiceStatus};
 
 /// TeamSpeak music codec — never feed this to STT.
 const CODEC_OPUS_MUSIC: u8 = 5;
+/// Accumulate ~240 ms of 48 kHz mono s16le PCM before posting to `/asr/stream`.
+const STREAM_CHUNK_BYTES: usize = 48_000 * 2 * 240 / 1000;
+/// Window within which a trailing final matching an already-dispatched partial is deduped.
+const PARTIAL_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
 pub struct IngestResult {
     pub utterances: Vec<Utterance>,
     pub speech: bool,
     pub raw_peak: u32,
+    /// Present when `streaming_stt` is enabled and a ~240 ms chunk is ready for `/asr/stream`.
+    pub stream_chunk: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamTurnEvent {
+    WakeDetected {
+        client_id: i32,
+        keyword: String,
+    },
+    PartialCommand {
+        client_id: i32,
+        text: String,
+    },
+    FinalTurn {
+        client_id: i32,
+        text: String,
+        keyword: Option<String>,
+        command_final: bool,
+    },
 }
 
 struct Capture {
     decoder: Option<mp_audio::NativeOpus>,
     segmenters: HashMap<i32, SilenceSegmenter>,
+    stream_buffers: HashMap<i32, Vec<u8>>,
     seen: HashSet<i32>,
     energy_threshold: f64,
+    use_silero: bool,
+    streaming_stt: bool,
 }
 
 pub struct VoiceRuntime {
@@ -45,6 +77,9 @@ pub struct VoiceRuntime {
     inbound: AtomicU64,
     pipeline: Mutex<VoicePipeline>,
     capture: Mutex<Capture>,
+    vad_mode: RwLock<VadMode>,
+    silero_http: RwLock<Option<Arc<HttpSileroVadClient>>>,
+    stream_fired_partial: Mutex<HashMap<i32, (String, Instant)>>,
     floor: Mutex<VoiceFloorController>,
     watch: Mutex<DuplexWatch>,
     duplex_health: Mutex<Option<DuplexHealth>>,
@@ -61,6 +96,7 @@ impl VoiceRuntime {
         let mut cfg = cfg;
         cfg.listen_window_ms = cfg.listen_window_ms.max(MIN_LISTEN_WINDOW_MS);
         let pipeline = VoicePipeline::from_config(&cfg, aliases.clone());
+        let vad_mode = VadMode::from_config(&cfg.vad_backend, &cfg.vad_url);
         let rt = Arc::new(Self {
             config: RwLock::new(cfg.clone()),
             aliases: RwLock::new(aliases),
@@ -70,9 +106,15 @@ impl VoiceRuntime {
             capture: Mutex::new(Capture {
                 decoder: None,
                 segmenters: HashMap::new(),
+                stream_buffers: HashMap::new(),
                 seen: HashSet::new(),
                 energy_threshold: cfg.energy_threshold,
+                use_silero: vad_mode != VadMode::Energy,
+                streaming_stt: cfg.streaming_stt,
             }),
+            vad_mode: RwLock::new(vad_mode),
+            silero_http: RwLock::new(None),
+            stream_fired_partial: Mutex::new(HashMap::new()),
             floor: Mutex::new(VoiceFloorController::default()),
             watch: Mutex::new(DuplexWatch::default()),
             duplex_health: Mutex::new(None),
@@ -179,10 +221,21 @@ impl VoiceRuntime {
         let aliases = self.aliases.read().expect("aliases").clone();
         let active = cfg.enabled && !cfg.stt_url.trim().is_empty();
         self.active.store(active, Ordering::SeqCst);
+        let vad_mode = VadMode::from_config(&cfg.vad_backend, &cfg.vad_url);
+        *self.vad_mode.write().expect("vad_mode") = vad_mode;
+        *self.silero_http.write().expect("silero_http") = if vad_mode == VadMode::SileroHttp {
+            Some(Arc::new(HttpSileroVadClient::new(&cfg.vad_url)))
+        } else {
+            None
+        };
         *self.pipeline.lock().expect("pipe") = VoicePipeline::from_config(&cfg, aliases);
+        self.stream_fired_partial.lock().expect("partial").clear();
         let mut cap = self.capture.lock().expect("cap");
         cap.segmenters.clear();
+        cap.stream_buffers.clear();
         cap.seen.clear();
+        cap.use_silero = vad_mode != VadMode::Energy;
+        cap.streaming_stt = cfg.streaming_stt;
         cap.energy_threshold = if cfg.energy_threshold > 0.0 {
             cfg.energy_threshold
         } else {
@@ -202,22 +255,22 @@ impl VoiceRuntime {
         if cfg.enabled && cfg.stt_url.trim().is_empty() {
             tracing::warn!("Voice enabled but no sttUrl configured — voice loop inactive");
         } else if active {
-            if cfg.vad_backend.eq_ignore_ascii_case("silero") {
-                tracing::info!(
-                    "Voice: silero VAD requested — using energy end-pointer (ONNX stays in the Node sidecar path; STT keyword is KWS)"
-                );
-            }
             tracing::info!(
                 stt = %cfg.stt_url,
                 tts = %cfg.tts_url,
                 watchword = %cfg.watchword,
                 energy = cfg.energy_threshold,
-                vad = %cfg.vad_backend,
+                vad = vad_mode.as_str(),
+                streaming_stt = cfg.streaming_stt,
                 "Voice pipeline enabled"
             );
         } else {
             tracing::info!("Voice pipeline disabled");
         }
+    }
+
+    pub fn vad_mode(&self) -> VadMode {
+        *self.vad_mode.read().expect("vad_mode")
     }
 
     pub fn any_armed(&self) -> bool {
@@ -227,12 +280,18 @@ impl VoiceRuntime {
     pub fn on_client_leave(&self, client_id: i32) {
         let mut cap = self.capture.lock().expect("cap");
         cap.segmenters.remove(&client_id);
+        cap.stream_buffers.remove(&client_id);
         cap.seen.remove(&client_id);
         drop(cap);
+        self.stream_fired_partial
+            .lock()
+            .expect("partial")
+            .remove(&client_id);
         self.pipeline.lock().expect("pipe").disarm(client_id);
     }
 
-    /// Decode inbound Opus, energy-VAD, maybe complete an utterance.
+    /// Decode inbound Opus, run active VAD (`energy` or `silero`), and emit
+    /// completed utterances and/or streaming STT PCM chunks.
     pub fn ingest_opus(
         &self,
         client_id: i32,
@@ -274,6 +333,8 @@ impl VoiceRuntime {
             .unwrap_or_else(|_| pcm.clone());
 
         let threshold = cap.energy_threshold;
+        let use_silero = cap.use_silero;
+        let streaming_stt = cap.streaming_stt;
         let now = Instant::now();
         let mut utterances = Vec::new();
         // Another speaker's pause has to close even while this packet is in flight.
@@ -290,16 +351,186 @@ impl VoiceRuntime {
         let seg = cap
             .segmenters
             .entry(client_id)
-            .or_insert_with(|| SilenceSegmenter::for_teamspeak(threshold));
+            .or_insert_with(|| SilenceSegmenter::for_teamspeak_with_backend(threshold, use_silero));
         for pcm in seg.push(&pcm_stt) {
             utterances.push(utterance_from(client_id, pcm));
         }
+
+        let stream_chunk = if streaming_stt {
+            let buf = cap.stream_buffers.entry(client_id).or_default();
+            buf.extend_from_slice(&pcm_stt);
+            if buf.len() >= STREAM_CHUNK_BYTES {
+                Some(std::mem::take(buf))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         drop(cap);
         Some(IngestResult {
             utterances,
             speech,
             raw_peak,
+            stream_chunk,
         })
+    }
+
+    /// Optional HTTP Silero VAD probe for a PCM chunk (returns `None` when
+    /// unconfigured or unreachable so callers stay fail-open on local gating).
+    pub async fn score_silero_http(&self, client_id: i32, pcm: &[u8]) -> Option<f32> {
+        let client = self.silero_http.read().expect("silero_http").clone()?;
+        client.score_pcm(client_id, pcm, 48_000, 1).await
+    }
+
+    /// Turn an incremental `/asr/stream` response into zero or more actionable events,
+    /// firing safe partial commands early and deduplicating the matching final.
+    pub fn process_stream_result(
+        &self,
+        client_id: i32,
+        res: &StreamSttResult,
+    ) -> Vec<StreamTurnEvent> {
+        if res.error.is_some() {
+            return Vec::new();
+        }
+        let cfg = self.config();
+        let watchword = if cfg.watchword.trim().is_empty() {
+            "moneypenny".to_string()
+        } else {
+            cfg.watchword.clone()
+        };
+        let ww_lower = watchword.to_ascii_lowercase();
+        let mut events = Vec::new();
+
+        let kws_detected = res.keyword.as_deref().is_some_and(|kw| {
+            let k = kw.to_ascii_lowercase();
+            k == ww_lower || k.contains(&ww_lower)
+        });
+        if kws_detected && let Some(ref kw) = res.keyword {
+            events.push(StreamTurnEvent::WakeDetected {
+                client_id,
+                keyword: kw.clone(),
+            });
+        }
+
+        let armed = self.pipeline.lock().expect("pipe").is_armed(client_id);
+        let aliases = self.aliases.read().expect("aliases").clone();
+
+        // Check partial text for an immediately safe transport command.
+        if !res.partial.trim().is_empty() && res.final_text.is_none() {
+            let candidate =
+                self.extract_stream_command(&res.partial, &watchword, &cfg, armed, kws_detected);
+            if let Some(cmd_raw) = candidate {
+                let norm = normalize_voice_command(&cmd_raw);
+                if !norm.is_empty() && is_partial_safe_voice_command(&norm, &aliases) {
+                    let now = Instant::now();
+                    let mut fired = self.stream_fired_partial.lock().expect("partial");
+                    let already = fired.get(&client_id).is_some_and(|(prev, at)| {
+                        *prev == norm && now.saturating_duration_since(*at) < PARTIAL_DEDUP_WINDOW
+                    });
+                    if !already {
+                        fired.insert(client_id, (norm, now));
+                        events.push(StreamTurnEvent::PartialCommand {
+                            client_id,
+                            text: res.partial.trim().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(ref final_text) = res.final_text {
+            let trimmed = final_text.trim();
+            if !trimmed.is_empty() {
+                let prev = self
+                    .stream_fired_partial
+                    .lock()
+                    .expect("partial")
+                    .remove(&client_id);
+                let deduped = if let Some((prev_norm, at)) = prev
+                    && Instant::now().saturating_duration_since(at) < PARTIAL_DEDUP_WINDOW
+                {
+                    let final_cmd = self
+                        .extract_stream_command(trimmed, &watchword, &cfg, armed, kws_detected)
+                        .map(|c| normalize_voice_command(&c))
+                        .unwrap_or_else(|| normalize_voice_command(trimmed));
+                    final_cmd == prev_norm
+                } else {
+                    false
+                };
+                if !deduped {
+                    events.push(StreamTurnEvent::FinalTurn {
+                        client_id,
+                        text: trimmed.to_string(),
+                        keyword: res.keyword.clone(),
+                        command_final: res.command_final,
+                    });
+                }
+            }
+        }
+
+        events
+    }
+
+    fn extract_stream_command(
+        &self,
+        text: &str,
+        watchword: &str,
+        cfg: &VoiceConfig,
+        armed: bool,
+        kws_detected: bool,
+    ) -> Option<String> {
+        let m = extract_watchword_command(
+            text,
+            watchword,
+            WatchwordOptions {
+                armed: armed || !cfg.require_watchword,
+                kws_detected,
+                text_wake_fallback: cfg.text_wake_fallback,
+            },
+        );
+        if m.matched && !m.command.trim().is_empty() {
+            Some(m.command)
+        } else {
+            None
+        }
+    }
+
+    /// Post a 48 kHz mono PCM chunk to `/asr/stream` and return any resulting events.
+    pub async fn feed_stream_chunk(&self, client_id: i32, pcm: &[u8]) -> Vec<StreamTurnEvent> {
+        let url = self.config().stt_url;
+        if url.trim().is_empty() || pcm.is_empty() {
+            return Vec::new();
+        }
+        let profile = self.stt_profile();
+        let res = HttpSttClient::new(url)
+            .feed_stream(client_id, pcm, 48_000, 1, profile)
+            .await;
+        self.process_stream_result(client_id, &res)
+    }
+
+    pub async fn extend_stream_command(&self, client_id: i32) -> bool {
+        let url = self.config().stt_url;
+        if url.trim().is_empty() {
+            return false;
+        }
+        HttpSttClient::new(url).extend_command_mode(client_id).await
+    }
+
+    pub async fn clear_stream_buffer(&self, client_id: i32) -> bool {
+        let url = self.config().stt_url;
+        if url.trim().is_empty() {
+            return false;
+        }
+        HttpSttClient::new(url).clear_command_buffer(client_id).await
+    }
+
+    pub async fn reset_stream_client(&self, client_id: i32) {
+        let url = self.config().stt_url;
+        if url.trim().is_empty() {
+            return;
+        }
+        HttpSttClient::new(url).reset_stream(client_id).await;
     }
 
     /// Close turns that have been quiet for the hangover. TeamSpeak does not
@@ -623,7 +854,9 @@ impl VoiceRuntime {
 
     pub async fn status(&self) -> VoiceStatus {
         let cfg = self.config();
-        let (stt_available, tts_available) = tokio::join!(
+        let vad_mode = self.vad_mode();
+        let silero_client = self.silero_http.read().expect("silero_http").clone();
+        let (stt_available, tts_available, silero_http_ok) = tokio::join!(
             async {
                 if cfg.stt_url.trim().is_empty() {
                     false
@@ -637,8 +870,20 @@ impl VoiceRuntime {
                 } else {
                     probe_http_tts(&cfg.tts_url, &cfg.tts_voice, Duration::from_secs(15)).await
                 }
+            },
+            async {
+                match silero_client {
+                    Some(c) => c.probe().await,
+                    None => false,
+                }
             }
         );
+        let vad_active = match vad_mode {
+            VadMode::Energy => "energy",
+            VadMode::SileroAdaptive => "silero-adaptive",
+            VadMode::SileroHttp if silero_http_ok => "silero-http",
+            VadMode::SileroHttp => "silero-adaptive",
+        };
         VoiceStatus {
             enabled: cfg.enabled,
             active: self.is_active(),
@@ -654,6 +899,9 @@ impl VoiceRuntime {
             inbound_packets: self.inbound_packets(),
             duck_music_on_speech: cfg.duck_music_on_speech,
             text_wake_fallback: cfg.text_wake_fallback,
+            vad_backend: cfg.vad_backend,
+            vad_active: vad_active.into(),
+            streaming_stt: cfg.streaming_stt,
             mode: if cfg.mode == "duplex" {
                 "duplex".into()
             } else {
@@ -714,7 +962,127 @@ fn needs_pipeline_rebuild(prev: &VoiceConfig, next: &VoiceConfig) -> bool {
         || prev.watchword != next.watchword
         || prev.require_watchword != next.require_watchword
         || prev.vad_backend != next.vad_backend
+        || prev.vad_url != next.vad_url
+        || prev.streaming_stt != next.streaming_stt
         || prev.energy_threshold != next.energy_threshold
         || prev.listen_window_ms != next.listen_window_ms
         || prev.text_wake_fallback != next.text_wake_fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_runtime(vad_backend: &str, vad_url: &str, streaming_stt: bool) -> Arc<VoiceRuntime> {
+        let cfg = VoiceConfig {
+            enabled: true,
+            stt_url: "http://127.0.0.1:9000".into(),
+            watchword: "moneypenny".into(),
+            require_watchword: true,
+            vad_backend: vad_backend.into(),
+            vad_url: vad_url.into(),
+            streaming_stt,
+            ..Default::default()
+        };
+        VoiceRuntime::from_config(cfg, HashMap::new())
+    }
+
+    #[test]
+    fn vad_mode_switches_cleanly_on_apply() {
+        let rt = test_runtime("energy", "", false);
+        assert_eq!(rt.vad_mode(), VadMode::Energy);
+
+        let mut cfg = rt.config();
+        cfg.vad_backend = "silero".into();
+        rt.apply(cfg.clone());
+        assert_eq!(rt.vad_mode(), VadMode::SileroAdaptive);
+
+        cfg.vad_url = "http://127.0.0.1:9123".into();
+        rt.apply(cfg);
+        assert_eq!(rt.vad_mode(), VadMode::SileroHttp);
+    }
+
+    #[test]
+    fn streaming_fires_safe_partial_and_dedupes_matching_final() {
+        let rt = test_runtime("silero", "", true);
+
+        let partial_res = StreamSttResult {
+            partial: "moneypenny pause".into(),
+            final_text: None,
+            speaking: true,
+            keyword: Some("moneypenny".into()),
+            listening: Some("command".into()),
+            command_final: false,
+            error: None,
+        };
+        let events = rt.process_stream_result(7, &partial_res);
+        assert!(events.contains(&StreamTurnEvent::WakeDetected {
+            client_id: 7,
+            keyword: "moneypenny".into(),
+        }));
+        assert!(events.contains(&StreamTurnEvent::PartialCommand {
+            client_id: 7,
+            text: "moneypenny pause".into(),
+        }));
+
+        // Duplicate partial in same utterance is ignored.
+        let repeat_events = rt.process_stream_result(7, &partial_res);
+        assert!(
+            !repeat_events
+                .iter()
+                .any(|e| matches!(e, StreamTurnEvent::PartialCommand { .. }))
+        );
+
+        // Trailing final with same normalized command is deduplicated.
+        let final_res = StreamSttResult {
+            partial: String::new(),
+            final_text: Some("Moneypenny pause.".into()),
+            speaking: false,
+            keyword: None,
+            listening: Some("passive".into()),
+            command_final: true,
+            error: None,
+        };
+        let final_events = rt.process_stream_result(7, &final_res);
+        assert!(
+            final_events.is_empty(),
+            "expected matching final to be deduplicated, got: {final_events:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_holds_unsafe_partial_until_final() {
+        let rt = test_runtime("silero", "", true);
+
+        let partial_res = StreamSttResult {
+            partial: "moneypenny play".into(),
+            final_text: None,
+            speaking: true,
+            keyword: None,
+            listening: Some("command".into()),
+            command_final: false,
+            error: None,
+        };
+        assert!(rt.process_stream_result(9, &partial_res).is_empty());
+
+        let final_res = StreamSttResult {
+            partial: String::new(),
+            final_text: Some("moneypenny play neon waves".into()),
+            speaking: false,
+            keyword: None,
+            listening: Some("passive".into()),
+            command_final: true,
+            error: None,
+        };
+        let events = rt.process_stream_result(9, &final_res);
+        assert_eq!(
+            events,
+            vec![StreamTurnEvent::FinalTurn {
+                client_id: 9,
+                text: "moneypenny play neon waves".into(),
+                keyword: None,
+                command_final: true,
+            }]
+        );
+    }
 }

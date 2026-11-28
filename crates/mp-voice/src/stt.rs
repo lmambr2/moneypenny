@@ -108,6 +108,12 @@ impl HttpSttClient {
         channels: u32,
         profile: Option<&str>,
     ) -> StreamSttResult {
+        if self.url.is_empty() {
+            return StreamSttResult {
+                error: Some("stt url empty".into()),
+                ..Default::default()
+            };
+        }
         let url = format!("{}/asr/stream", self.url);
         let mut req = self
             .http
@@ -165,7 +171,40 @@ impl HttpSttClient {
         }
     }
 
+    /// Tell the STT sidecar to extend the active speaking/command window for `client_id`.
+    pub async fn extend_command_mode(&self, client_id: i32) -> bool {
+        self.post_stream_control(client_id, "extend").await
+    }
+
+    /// Tell the STT sidecar to clear buffered command audio for `client_id`.
+    pub async fn clear_command_buffer(&self, client_id: i32) -> bool {
+        self.post_stream_control(client_id, "clear").await
+    }
+
+    async fn post_stream_control(&self, client_id: i32, mode: &str) -> bool {
+        if self.url.is_empty() {
+            return false;
+        }
+        let url = format!("{}/asr/stream", self.url);
+        self.http
+            .post(&url)
+            .timeout(self.timeout)
+            .header("content-type", "application/octet-stream")
+            .header("X-Client-Id", client_id.to_string())
+            .header("X-Sample-Rate", "16000")
+            .header("X-Channels", "1")
+            .header("X-Command-Mode", mode)
+            .body(Vec::new())
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+    }
+
     pub async fn reset_stream(&self, client_id: i32) {
+        if self.url.is_empty() {
+            return;
+        }
         let url = format!("{}/asr/stream", self.url);
         let _ = self
             .http

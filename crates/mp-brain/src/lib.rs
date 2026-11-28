@@ -23,7 +23,7 @@ pub use factory::{
 };
 pub use http::{FetchFn, HttpBrain, RawHttp};
 pub use idle::{IdleEvent, LLM_IDLE_UNLOAD_SECONDS_DEFAULT, LlmIdleGate};
-pub use in_process::{InProcessBrain, RetrieveCtx, RetrieveFn};
+pub use in_process::{InProcessBrain, PostCheckFn, RetrieveCtx, RetrieveFn};
 pub use llm::{
     ANALYST_DENIED, ANALYST_OFFLINE, DELEGATE_UNCONFIGURED, HISTORY_MAX_PAIRS, HISTORY_MAX_TOKENS,
     HISTORY_TTL_SECS, IntentResult, IntentToolCall, LLM_DELEGATE_MAX_TOKENS, LLM_NUM_CTX,

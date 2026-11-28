@@ -5,6 +5,7 @@
 //! `llmUrl` ≠ `embeddingUrl`. Whisper stays out of process.
 
 mod chunk;
+mod claim_check;
 mod classifications;
 mod doctrine;
 mod embeddings;
@@ -17,12 +18,19 @@ mod kg;
 mod library_tool;
 mod mempalace;
 mod normalize;
+mod playbooks;
 mod reformat;
+mod reranker;
 mod store;
 mod validity;
 mod vector;
+mod watcher;
 
 pub use chunk::{Chunk, chunk_id, chunk_markdown, chunk_markdown_default};
+pub use claim_check::{
+    ClaimCheckReport, ClaimVerdict, DEFAULT_SUPPORT_THRESHOLD, build_revision_prompt,
+    check_claims, claim_support_score, extract_claims,
+};
 pub use classifications::{DOCTRINE_LEVELS, allowed_classifications_for};
 pub use doctrine::{
     DEFAULT_DOCTRINE_TEMPLATE, DoctrineDoc, DoctrineStore, MAX_DOCTRINE_FILE_BYTES,
@@ -34,17 +42,21 @@ pub use eval::{
     default_eval_cases, run_eval_case, run_eval_loop,
 };
 pub use export::{
-    ExportError, export_content_type, export_filename, export_markdown, is_pandoc_available,
+    ExportError, detect_pdf_engine, export_content_type, export_filename, export_markdown,
+    is_pandoc_available, pandoc_supports_typst,
 };
 pub use frontmatter::{DocFrontmatter, parse_frontmatter};
 pub use ingest::{IngestedDoc, ingest_doctrine_doc, reindex_doctrine, reindex_sources};
 pub use kg::{DIARY_USAGE, KG_USAGE, KgService};
 pub use library_tool::{is_library_tool, library_grounding, run_library_tool};
 pub use mempalace::MemPalaceClient;
+pub use playbooks::{PlaybookEntry, PlaybookStore, strip_secrets};
 pub use reformat::{reformat_doctrine_markdown, should_skip_doctrine_reformat};
+pub use reranker::{RerankHit, RerankerClient, parse_rerank_response};
 pub use store::{RetrievalStore, RetrievedChunk};
 pub use validity::is_doctrine_expired;
 pub use vector::{HttpVectorStore, MemoryVectorStore, VectorStore};
+pub use watcher::{DoctrineWatcher, WatcherSyncResult};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,9 +66,12 @@ pub struct RagRuntime {
     pub retrieval: Arc<RetrievalStore>,
     pub doctrine: Arc<DoctrineStore>,
     pub kg: Arc<KgService>,
+    pub playbooks: Arc<PlaybookStore>,
     rag_enabled: AtomicBool,
     memory_enabled: AtomicBool,
     mempalace_enabled: AtomicBool,
+    claim_check_enabled: AtomicBool,
+    playbooks_enabled: AtomicBool,
     top_k: AtomicUsize,
     pub mempalace: Option<MemPalaceClient>,
 }
@@ -72,13 +87,21 @@ impl RagRuntime {
         let mempalace = MemPalaceClient::from_env();
         let kg = KgService::new(doctrine.database());
         kg.set_mempalace(mempalace.clone(), false);
+        let data_parent = doctrine
+            .dir
+            .parent()
+            .unwrap_or(doctrine.dir.as_path());
+        let playbooks = Arc::new(PlaybookStore::open(data_parent));
         Arc::new(Self {
             retrieval,
             doctrine,
             kg,
+            playbooks,
             rag_enabled: AtomicBool::new(rag_enabled),
             memory_enabled: AtomicBool::new(memory_enabled),
             mempalace_enabled: AtomicBool::new(false),
+            claim_check_enabled: AtomicBool::new(false),
+            playbooks_enabled: AtomicBool::new(false),
             top_k: AtomicUsize::new(top_k.max(1)),
             mempalace,
         })
@@ -90,6 +113,12 @@ impl RagRuntime {
     pub fn memory_enabled(&self) -> bool {
         self.memory_enabled.load(Ordering::SeqCst)
     }
+    pub fn claim_check_enabled(&self) -> bool {
+        self.claim_check_enabled.load(Ordering::SeqCst)
+    }
+    pub fn playbooks_enabled(&self) -> bool {
+        self.playbooks_enabled.load(Ordering::SeqCst)
+    }
     pub fn top_k(&self) -> usize {
         self.top_k.load(Ordering::SeqCst)
     }
@@ -98,6 +127,12 @@ impl RagRuntime {
     }
     pub fn set_memory_enabled(&self, v: bool) {
         self.memory_enabled.store(v, Ordering::SeqCst);
+    }
+    pub fn set_claim_check_enabled(&self, v: bool) {
+        self.claim_check_enabled.store(v, Ordering::SeqCst);
+    }
+    pub fn set_playbooks_enabled(&self, v: bool) {
+        self.playbooks_enabled.store(v, Ordering::SeqCst);
     }
     pub fn mempalace_enabled(&self) -> bool {
         self.mempalace_enabled.load(Ordering::SeqCst) && self.mempalace.is_some()

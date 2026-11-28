@@ -30,12 +30,23 @@ pub type RetrieveFn = Arc<
         + Sync,
 >;
 
+pub type PostCheckFn = Arc<
+    dyn Fn(
+            String,
+            String,
+            Vec<TurnSource>,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub type IdFn = Arc<dyn Fn() -> String + Send + Sync>;
 
 #[derive(Clone)]
 pub struct InProcessBrain {
     llm: Option<LlmBackend>,
     retrieve: Option<RetrieveFn>,
+    post_check: Option<PostCheckFn>,
     id_factory: IdFn,
     delegate_url: String,
     delegate_model: String,
@@ -46,6 +57,7 @@ impl InProcessBrain {
         Self {
             llm,
             retrieve: None,
+            post_check: None,
             id_factory: default_id_factory(),
             delegate_url: String::new(),
             delegate_model: String::new(),
@@ -68,6 +80,11 @@ impl InProcessBrain {
 
     pub fn with_retrieve(mut self, retrieve: RetrieveFn) -> Self {
         self.retrieve = Some(retrieve);
+        self
+    }
+
+    pub fn with_post_check(mut self, post_check: PostCheckFn) -> Self {
+        self.post_check = Some(post_check);
         self
     }
 
@@ -216,7 +233,18 @@ impl InProcessBrain {
             )
             .await
         {
-            Ok(reply) => {
+            Ok(mut reply) => {
+                if !sources.is_empty()
+                    && let Some(check) = self.post_check.as_ref()
+                    && let Ok(Some(revised)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        check(text.to_string(), reply.clone(), sources.clone()),
+                    )
+                    .await
+                    && !revised.trim().is_empty()
+                {
+                    reply = revised;
+                }
                 let reply = finish_ask_reply(reply, &used_names);
                 llm.record_exchange(req.conversation_id.as_deref(), text, &reply);
                 TurnResponse {

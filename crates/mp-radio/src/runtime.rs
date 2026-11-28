@@ -13,10 +13,14 @@ use crate::bumpers::{LiveBumperFactory, PrewarmTally, build_from_sources};
 use crate::director::{
     Boundary, BuiltBumper, BumperFactory, CueResult, DirectorHooks, RadioDirector,
 };
+use crate::icecast::{IcecastStatus, IcecastTee};
+use crate::relay::{RelayScheduler, RelayStatus};
+use crate::rotation::{SmartTrackMeta, order_smart_rotation};
 use crate::seed::{LocalSeedPlan, program_station, seed_local_only, seed_with_plan};
 
 type SeedHook = Arc<dyn Fn(&RadioProfile) -> LocalSeedPlan + Send + Sync>;
 type AvoidHook = Arc<dyn Fn(&AutoDjRepeat) -> HashSet<String> + Send + Sync>;
+type MetaHook = Arc<dyn Fn(&str) -> Option<SmartTrackMeta> + Send + Sync>;
 
 /// Ids programmed on recent restocks. Play history covers restarts; this
 /// covers the gap before those rows exist and a restock that fires first.
@@ -48,7 +52,10 @@ pub struct RadioRuntime {
     /// Installed after `bind_station`. Read on every auto-program, not captured once.
     local_seed: Arc<Mutex<Option<SeedHook>>>,
     avoid_hook: Arc<Mutex<Option<AvoidHook>>>,
+    meta_hook: Arc<Mutex<Option<MetaHook>>>,
     recent_seed: Arc<Mutex<VecDeque<String>>>,
+    icecast: Arc<IcecastTee>,
+    relay: Arc<RelayScheduler>,
 }
 
 #[derive(Clone)]
@@ -64,6 +71,8 @@ impl BumperFactory for ArcFactory {
 
 impl RadioRuntime {
     pub fn from_config(cfg: RadioConfig, station_name: String) -> Arc<Self> {
+        let icecast = Arc::new(IcecastTee::new());
+        icecast.configure(&cfg.icecast);
         let config = Arc::new(RwLock::new(cfg));
         let factory = Arc::new(ConfigFactory {
             inner: LiveBumperFactory::new(station_name),
@@ -78,7 +87,10 @@ impl RadioRuntime {
             voice_floor: std::sync::Mutex::new(None),
             local_seed: Arc::new(Mutex::new(None)),
             avoid_hook: Arc::new(Mutex::new(None)),
+            meta_hook: Arc::new(Mutex::new(None)),
             recent_seed: Arc::new(Mutex::new(VecDeque::new())),
+            icecast,
+            relay: Arc::new(RelayScheduler::new()),
         })
     }
 
@@ -91,6 +103,10 @@ impl RadioRuntime {
 
     pub fn bind_station(self: &Arc<Self>, station: Arc<MusicStation>) {
         self.factory.inner.set_station(Arc::clone(&station));
+        let tee = Arc::clone(&self.icecast);
+        station.player.set_pcm_tap(Some(Arc::new(move |pcm| {
+            tee.push_pcm(pcm);
+        })));
         *self.station.write().expect("st") = Some(Arc::clone(&station));
         let cfg_fn = {
             let c = Arc::clone(&self.config);
@@ -106,6 +122,7 @@ impl RadioRuntime {
         let cfg_prog = Arc::clone(&self.config);
         let seed_slot = Arc::clone(&self.local_seed);
         let avoid_slot = Arc::clone(&self.avoid_hook);
+        let meta_slot = Arc::clone(&self.meta_hook);
         let recent = Arc::clone(&self.recent_seed);
         let hooks = DirectorHooks {
             play_next: Arc::new(move || {
@@ -123,7 +140,7 @@ impl RadioRuntime {
                 let cfg = cfg_prog.read().expect("radio cfg").clone();
                 let plan = plan_from_slot(&seed_slot, &cfg);
                 let avoid = avoid_ids(&avoid_slot, &recent, &cfg);
-                auto_program(&prog_st, &cfg, &plan, &avoid, &recent)
+                auto_program(&prog_st, &cfg, &plan, &avoid, &recent, &meta_slot)
             }),
             stop_empty: Arc::new(move || {
                 stop_st.player.stop();
@@ -143,6 +160,7 @@ impl RadioRuntime {
                 rt.note_user_playback(duration_sec);
             }
         }));
+        self.sync_relay();
         self.spawn_dead_air();
     }
 
@@ -186,7 +204,29 @@ impl RadioRuntime {
     }
 
     pub fn apply(&self, cfg: RadioConfig) {
+        self.icecast.configure(&cfg.icecast);
         *self.config.write().expect("radio cfg") = cfg;
+        self.sync_relay();
+    }
+
+    fn sync_relay(&self) {
+        let cfg = self.config();
+        let dir = self.director.read().expect("dir").clone();
+        let spec = self.relay.sync(&cfg, move || {
+            let dir = dir.clone();
+            async move {
+                if let Some(d) = dir {
+                    let _ = d.cue_bumper(None).await;
+                }
+            }
+        });
+        if let Some(spec) = spec
+            && let Some(st) = self.station.read().expect("st").as_ref()
+            && st.player.get_state() == PlayerState::Idle
+            && let Some(track) = mp_music::stream_track(&spec.url)
+        {
+            let _ = program_station(st, vec![track]);
+        }
     }
 
     pub fn set_tts(&self, url: String, voice: String) {
@@ -226,6 +266,11 @@ impl RadioRuntime {
     /// so the 24h play-count cooldown survives a restart.
     pub fn set_avoid_hook(&self, hook: AvoidHook) {
         *self.avoid_hook.lock().expect("avoid") = Some(hook);
+    }
+
+    /// Track metadata resolver (artist, album, key, scale, energy, rating) for smart rotation + harmonic mixing.
+    pub fn set_track_meta_hook(&self, hook: MetaHook) {
+        *self.meta_hook.lock().expect("meta") = Some(hook);
     }
 
     pub fn set_retrieval(&self, retrieval: std::sync::Arc<mp_rag::RetrievalStore>) {
@@ -318,18 +363,22 @@ impl RadioRuntime {
                 .read()
                 .ok()
                 .is_some_and(|s| s.as_ref().is_some_and(|st| st.is_connected())),
+            icecast: self.icecast.status(),
+            relay: self.relay.status(),
         }
     }
 
     pub fn set_enabled(&self, on: bool) {
         self.config.write().expect("cfg").enabled = on;
+        self.sync_relay();
         if on
             && let Some(st) = self.station.read().expect("st").as_ref()
-                && st.player.get_state() == PlayerState::Idle {
-                    let cfg = self.config();
-                    let plan = plan_from_slot(&self.local_seed, &cfg);
-                    let _ = self.program_now(st, &cfg, &plan);
-                }
+            && st.player.get_state() == PlayerState::Idle
+        {
+            let cfg = self.config();
+            let plan = plan_from_slot(&self.local_seed, &cfg);
+            let _ = self.program_now(st, &cfg, &plan);
+        }
     }
 
     pub fn set_profile(&self, name: &str) -> Result<usize, String> {
@@ -345,6 +394,7 @@ impl RadioRuntime {
         cfg.active_profile = name.to_string();
         let cfg_clone = cfg.clone();
         drop(cfg);
+        self.sync_relay();
         let plan = plan_from_slot(&self.local_seed, &cfg_clone);
         Ok(self
             .station
@@ -380,7 +430,7 @@ impl RadioRuntime {
 
     fn program_now(&self, st: &MusicStation, cfg: &RadioConfig, plan: &LocalSeedPlan) -> bool {
         let avoid = avoid_ids(&self.avoid_hook, &self.recent_seed, cfg);
-        auto_program(st, cfg, plan, &avoid, &self.recent_seed)
+        auto_program(st, cfg, plan, &avoid, &self.recent_seed, &self.meta_hook)
     }
 
     pub fn profile_names(&self) -> Vec<String> {
@@ -427,16 +477,66 @@ fn note_programmed(recent: &Mutex<VecDeque<String>>, tracks: &[Track]) {
     }
 }
 
+fn apply_smart_order(
+    tracks: Vec<Track>,
+    cfg: &RadioConfig,
+    profile: &RadioProfile,
+    meta_slot: &Mutex<Option<MetaHook>>,
+) -> Vec<Track> {
+    if tracks.len() <= 1 {
+        return tracks;
+    }
+    let hook = meta_slot.lock().expect("meta").clone();
+    let by_id: std::collections::HashMap<String, Track> =
+        tracks.iter().cloned().map(|t| (t.id.clone(), t)).collect();
+    let keys: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+    let ordered_keys = order_smart_rotation(
+        &keys,
+        |id| {
+            if let Some(ref h) = hook
+                && let Some(m) = h(id)
+            {
+                return Some(m);
+            }
+            by_id.get(id).map(|t| SmartTrackMeta {
+                artist: t.artist.clone(),
+                album: t.album.clone(),
+                ..Default::default()
+            })
+        },
+        cfg,
+        profile,
+    );
+    let mut out = Vec::with_capacity(ordered_keys.len());
+    for k in ordered_keys {
+        if let Some(t) = by_id.get(&k) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
 fn auto_program(
     station: &MusicStation,
     cfg: &RadioConfig,
     plan: &LocalSeedPlan,
     avoid: &HashSet<String>,
     recent: &Mutex<VecDeque<String>>,
+    meta_slot: &Mutex<Option<MetaHook>>,
 ) -> bool {
     let Some(profile) = cfg.profiles.get(&cfg.active_profile) else {
         return false;
     };
+    if let Some(relay_url) = profile
+        .music
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(track) = mp_music::stream_track(relay_url)
+    {
+        return program_station(station, vec![track]) > 0;
+    }
     // YouTube metadata for every seed phrase can take about a minute. Start a
     // local song first when the channel is idle, then fold the external hits
     // into the queue without cutting that song. A request that lands during
@@ -444,7 +544,12 @@ fn auto_program(
     let epoch = station.playback_epoch();
     let mut started_local = false;
     if station.player.get_state() == PlayerState::Idle {
-        let local = seed_local_only(station, profile, plan, avoid);
+        let local = apply_smart_order(
+            seed_local_only(station, profile, plan, avoid),
+            cfg,
+            profile,
+            meta_slot,
+        );
         if station.playback_epoch() != epoch {
             tracing::info!("radio: auto-program dropped — user selected a track");
             return false;
@@ -454,7 +559,12 @@ fn auto_program(
             started_local = true;
         }
     }
-    let tracks = seed_with_plan(station, profile, plan, avoid);
+    let tracks = apply_smart_order(
+        seed_with_plan(station, profile, plan, avoid),
+        cfg,
+        profile,
+        meta_slot,
+    );
     if station.playback_epoch() != epoch {
         tracing::info!("radio: auto-program dropped — user selected a track");
         return started_local;
@@ -484,4 +594,6 @@ pub struct RadioStatusSnapshot {
     pub cue_pending: bool,
     pub skip_next_pending: bool,
     pub connected: bool,
+    pub icecast: IcecastStatus,
+    pub relay: RelayStatus,
 }

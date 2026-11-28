@@ -35,7 +35,10 @@ pub use handset::{
     HANDSET_PAIR_TTL_MS, HANDSET_SQL, HANDSET_TOKEN_PREFIX, HANDSET_TOUCH_INTERVAL_MS,
     HandsetDevice, HandsetStore, MAX_HANDSET_DEVICES, normalize_pair_code,
 };
-pub use hangar::{HangarStore, parse_ship_specs, ship_id_from_name, uid_owner_key};
+pub use hangar::{
+    HangarProfile, HangarStore, OwnerShipMatch, ShipWithProfile, UserShipRow, callsign_owner_key,
+    parse_ship_specs, ship_id_from_name, uid_owner_key,
+};
 pub use harness_turns::{HARNESS_TURN_RETENTION_MS, HarnessTurnRow};
 pub use history::PlayHistoryStore;
 pub use ingest_files::{
@@ -46,7 +49,7 @@ pub use kg::{
     is_iso_date, parse_kg_flags,
 };
 pub use memory::{MemoryFact, MemoryStore};
-pub use profile::{ProfileConfig, ProfileStore};
+pub use profile::{BotInstanceInput, BotInstancePatch, BotInstanceRecord, ProfileConfig, ProfileStore};
 pub use roast::{RoastQuote, RoastStore};
 pub use sessions::{MAX_SESSIONS_PER_USER, SESSION_TTL_MS, SessionStore, SessionValidation};
 pub use snapshots::{

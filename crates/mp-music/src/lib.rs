@@ -6,10 +6,12 @@
 //! playback blacklist + protected artists. YouTube via a chunked yt-dlp pipe
 //! into ffmpeg; direct HTTP/Icecast streams after the SSRF guard.
 
+mod ace_step;
 mod blacklist;
 mod enrich;
 mod ffmpeg;
 mod local;
+mod lyrics;
 mod player;
 mod queue;
 mod speech;
@@ -20,6 +22,10 @@ mod url_guard;
 mod youtube;
 mod ytlibrary;
 
+pub use ace_step::{
+    AceStepClient, AceStepJob, AceStepRuntime, AceStepSettings, AceStepStatus, GeneratedTrack,
+    parse_generate_args, prune_old_files, safe_output_dir, sniff_audio_ext, validate_base_url,
+};
 pub use blacklist::{
     BlacklistEntry, CONTENT_KEY_PREFIX, PlaybackBlacklist, ban_protected_message,
     blacklist_content_key, extract_video_id, is_ban_protected, normalize_blacklist_artist,
@@ -36,7 +42,11 @@ pub use ffmpeg::{
     classify_stall, decide_stall_action,
 };
 pub use local::{DeleteSongError, LocalProvider, Playlist, ResolveHit};
-pub use player::{AudioPlayer, PlayerEvent, PlayerState};
+pub use lyrics::{
+    LyricLine, LyricsProvider, format_lyrics_for_chat, parse_lrc, parse_plain_lyrics,
+    read_local_lrc,
+};
+pub use player::{AudioPlayer, PcmTap, PlayerEvent, PlayerState};
 pub use queue::{
     PlayMode, PlayQueue, RadioRestock, replace_queue_with_song, replace_queue_with_tracks,
 };

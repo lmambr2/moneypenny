@@ -187,6 +187,33 @@ pub struct BotConfig {
     pub roast_cooldown_minutes: u32,
     #[serde(default = "default_roast_min_score")]
     pub roast_min_score: i64,
+    /// ACE-Step music generation sidecar (Section 3).
+    #[serde(default)]
+    pub ace_step_enabled: bool,
+    #[serde(default)]
+    pub ace_step_url: String,
+    #[serde(default)]
+    pub ace_step_auto_fill: bool,
+    #[serde(default = "default_ace_step_timeout_ms")]
+    pub ace_step_timeout_ms: u64,
+    #[serde(default = "default_ace_step_output_dir")]
+    pub ace_step_output_dir: String,
+    #[serde(default = "default_ace_step_max_files")]
+    pub ace_step_max_files: usize,
+    /// Optional cross-encoder reranker HTTP URL (TEI/Cohere-shaped `/rerank`).
+    #[serde(default)]
+    pub reranker_url: String,
+    #[serde(default = "default_reranker_model")]
+    pub reranker_model: String,
+    /// Optional claim-check verification pass on RAG-grounded `!ask` replies.
+    #[serde(default)]
+    pub claim_check_enabled: bool,
+    /// Procedural playbook memory (secret-stripped tool traces).
+    #[serde(default)]
+    pub playbooks_enabled: bool,
+    /// Watch `data/doctrine/` on disk for live add/modify/delete auto-sync.
+    #[serde(default = "default_true")]
+    pub doctrine_watch_enabled: bool,
 }
 
 /// Node `VoiceConfig` (`bot/src/voice/types.ts`). Load-only during dual-run.
@@ -223,6 +250,12 @@ pub struct VoiceConfig {
     /// `energy` or `silero` (HTTP sidecar / energy fallback). Node default silero.
     #[serde(default = "default_vad_backend")]
     pub vad_backend: String,
+    /// Optional HTTP Silero VAD endpoint (`POST /vad`). Empty uses energy/spectral fallback.
+    #[serde(default)]
+    pub vad_url: String,
+    /// Opt-in incremental `/asr/stream` partial command routing.
+    #[serde(default)]
+    pub streaming_stt: bool,
     /// `cascaded` or `duplex`. Production stays cascaded until duplex-rtf.sh exits 0.
     #[serde(default = "default_voice_mode")]
     pub mode: String,
@@ -354,6 +387,18 @@ fn default_roast_cooldown() -> u32 {
 fn default_roast_min_score() -> i64 {
     4
 }
+fn default_ace_step_timeout_ms() -> u64 {
+    300_000
+}
+fn default_ace_step_output_dir() -> String {
+    "generated/ace-step".into()
+}
+fn default_ace_step_max_files() -> usize {
+    40
+}
+fn default_reranker_model() -> String {
+    "bge-reranker-large".into()
+}
 
 impl Default for VoiceConfig {
     fn default() -> Self {
@@ -372,6 +417,8 @@ impl Default for VoiceConfig {
             listen_window_ms: 15_000,
             text_wake_fallback: true,
             vad_backend: default_vad_backend(),
+            vad_url: String::new(),
+            streaming_stt: false,
             mode: default_voice_mode(),
             duplex_url: String::new(),
             duplex_watch: default_duplex_watch(),
@@ -492,6 +539,25 @@ pub struct RadioMusic {
     /// When set and active, auto-DJ plays this pool and does not mix YouTube seeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub select: Option<RadioTagSelect>,
+    /// Optional Icecast/HTTP live stream URL relayed by this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Seconds between timer-driven bumpers while relaying `relay_url` (default 300).
+    #[serde(default = "default_relay_bumper_interval_sec")]
+    pub relay_bumper_interval_sec: u64,
+    /// Optional per-profile Camelot harmonic ordering override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmonic_sequencing: Option<bool>,
+    /// Optional per-profile ACE-Step auto-fill override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ace_step_auto_fill: Option<bool>,
+    /// Optional minimum track rating filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating_min: Option<f64>,
+}
+
+fn default_relay_bumper_interval_sec() -> u64 {
+    300
 }
 
 impl Default for RadioMusic {
@@ -502,6 +568,11 @@ impl Default for RadioMusic {
             seed_sources: default_seed_sources(),
             seed_external_ratio: default_seed_external_ratio(),
             select: None,
+            relay_url: None,
+            relay_bumper_interval_sec: default_relay_bumper_interval_sec(),
+            harmonic_sequencing: None,
+            ace_step_auto_fill: None,
+            rating_min: None,
         }
     }
 }
@@ -571,6 +642,121 @@ fn default_auto_dj_cooldown_hours() -> f64 {
     12.0
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioRatingWeight {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_rating_exponent")]
+    pub exponent: f64,
+    #[serde(default = "default_rating_max_ratio")]
+    pub max_ratio: f64,
+}
+
+impl Default for RadioRatingWeight {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            exponent: 1.0,
+            max_ratio: 3.0,
+        }
+    }
+}
+
+fn default_rating_exponent() -> f64 {
+    1.0
+}
+fn default_rating_max_ratio() -> f64 {
+    3.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioSeparationConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_artist_window")]
+    pub artist_window: usize,
+    #[serde(default = "default_album_window")]
+    pub album_window: usize,
+    #[serde(default = "default_true")]
+    pub relax_on_empty: bool,
+}
+
+impl Default for RadioSeparationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            artist_window: 4,
+            album_window: 6,
+            relax_on_empty: true,
+        }
+    }
+}
+
+fn default_artist_window() -> usize {
+    4
+}
+fn default_album_window() -> usize {
+    6
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioEnergyBiasConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_energy_max_jump")]
+    pub max_jump: f64,
+}
+
+impl Default for RadioEnergyBiasConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_jump: 0.35,
+        }
+    }
+}
+
+fn default_energy_max_jump() -> f64 {
+    0.35
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartRotationConfig {
+    #[serde(default)]
+    pub separation: RadioSeparationConfig,
+    #[serde(default)]
+    pub energy_bias: RadioEnergyBiasConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcecastConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mount_url: String,
+    #[serde(default = "default_icecast_format")]
+    pub format: String,
+}
+
+impl Default for IcecastConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mount_url: String::new(),
+            format: default_icecast_format(),
+        }
+    }
+}
+
+fn default_icecast_format() -> String {
+    "mp3".into()
+}
+
 /// Node `RadioConfig` (`bot/src/radio/types.ts`). Off by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -616,6 +802,18 @@ pub struct RadioConfig {
     /// Node `radio.autoDjRepeat`. Live lobby config is 1 play / 24h.
     #[serde(default)]
     pub auto_dj_repeat: AutoDjRepeat,
+    /// OQ5 Camelot harmonic sequencing across auto-DJ pool.
+    #[serde(default)]
+    pub harmonic_sequencing: bool,
+    /// OQ7 rating-weighted rotation.
+    #[serde(default)]
+    pub rating_weight: RadioRatingWeight,
+    /// Smart rotation (artist/album separation + energy bias).
+    #[serde(default)]
+    pub smart_rotation: SmartRotationConfig,
+    /// Optional Icecast live PCM tee.
+    #[serde(default)]
+    pub icecast: IcecastConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -723,6 +921,10 @@ impl Default for RadioConfig {
             time_check_timezones: Vec::new(),
             analyzer: RadioAnalyzer::default(),
             auto_dj_repeat: AutoDjRepeat::default(),
+            harmonic_sequencing: false,
+            rating_weight: RadioRatingWeight::default(),
+            smart_rotation: SmartRotationConfig::default(),
+            icecast: IcecastConfig::default(),
         }
     }
 }
@@ -783,6 +985,17 @@ impl Default for BotConfig {
             roast_min_present: 3,
             roast_cooldown_minutes: 180,
             roast_min_score: 4,
+            ace_step_enabled: false,
+            ace_step_url: String::new(),
+            ace_step_auto_fill: false,
+            ace_step_timeout_ms: default_ace_step_timeout_ms(),
+            ace_step_output_dir: default_ace_step_output_dir(),
+            ace_step_max_files: default_ace_step_max_files(),
+            reranker_url: String::new(),
+            reranker_model: default_reranker_model(),
+            claim_check_enabled: false,
+            playbooks_enabled: false,
+            doctrine_watch_enabled: true,
         }
     }
 }
@@ -1080,6 +1293,59 @@ fn apply_env(cfg: &mut BotConfig) {
             cfg.roast_enabled = true;
         } else if t == "0" || t.eq_ignore_ascii_case("false") {
             cfg.roast_enabled = false;
+        }
+    }
+    if cfg.ace_step_url.is_empty()
+        && let Ok(v) = std::env::var("ACE_STEP_URL")
+        && !v.trim().is_empty()
+    {
+        cfg.ace_step_url = v.trim().to_string();
+    }
+    if let Ok(v) = std::env::var("ACE_STEP_ENABLED") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            cfg.ace_step_enabled = true;
+        } else if t == "0" || t.eq_ignore_ascii_case("false") {
+            cfg.ace_step_enabled = false;
+        }
+    }
+    if cfg.reranker_url.is_empty()
+        && let Ok(v) = std::env::var("RERANKER_URL")
+        && !v.trim().is_empty()
+    {
+        cfg.reranker_url = v.trim().to_string();
+    }
+    if let Ok(v) = std::env::var("RERANKER_MODEL")
+        && !v.trim().is_empty()
+    {
+        cfg.reranker_model = v.trim().to_string();
+    }
+    if let Ok(v) = std::env::var("CLAIM_CHECK_ENABLED") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            cfg.claim_check_enabled = true;
+        } else if t == "0" || t.eq_ignore_ascii_case("false") {
+            cfg.claim_check_enabled = false;
+        }
+    }
+    if let Ok(v) = std::env::var("PLAYBOOKS_ENABLED") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            cfg.playbooks_enabled = true;
+        } else if t == "0" || t.eq_ignore_ascii_case("false") {
+            cfg.playbooks_enabled = false;
+        }
+    }
+    if cfg.voice.vad_url.is_empty()
+        && let Ok(v) = std::env::var("VAD_URL").or_else(|_| std::env::var("SILERO_VAD_URL"))
+        && !v.trim().is_empty()
+    {
+        cfg.voice.vad_url = v.trim().to_string();
+    }
+    if let Ok(v) = std::env::var("STREAMING_STT") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            cfg.voice.streaming_stt = true;
         }
     }
 }

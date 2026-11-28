@@ -521,9 +521,24 @@ pub async fn doctrine_reformat(
 
 pub async fn doctrine_export_caps(_admin: AdminUser) -> Json<Value> {
     let pandoc = is_pandoc_available();
+    let pdf_engine = if pandoc {
+        mp_rag::detect_pdf_engine()
+    } else {
+        None
+    };
+    let formats: Vec<&str> = if pandoc {
+        if pdf_engine.is_some() {
+            vec!["docx", "pdf"]
+        } else {
+            vec!["docx"]
+        }
+    } else {
+        Vec::new()
+    };
     Json(json!({
         "pandoc": pandoc,
-        "formats": if pandoc { json!(["docx", "pdf"]) } else { json!([]) },
+        "pdfEngine": pdf_engine,
+        "formats": formats,
     }))
 }
 
@@ -595,5 +610,35 @@ pub async fn doctrine_export(
             )
                 .into_response()
         }
+    }
+}
+
+pub async fn playbooks_list(State(st): State<AppState>, _admin: AdminUser) -> Json<Value> {
+    let Some(rag) = st.rag.as_ref() else {
+        return Json(json!({ "enabled": false, "playbooks": [] }));
+    };
+    Json(json!({
+        "enabled": rag.playbooks_enabled(),
+        "playbooks": rag.playbooks.list(),
+    }))
+}
+
+pub async fn playbooks_delete(
+    State(st): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(rag) = st.rag.as_ref() else {
+        return no_rag();
+    };
+    let ok = rag.playbooks.delete(&id);
+    if ok {
+        Json(json!({ "ok": true, "id": id })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"playbook not found","code":"NOT_FOUND"})),
+        )
+            .into_response()
     }
 }

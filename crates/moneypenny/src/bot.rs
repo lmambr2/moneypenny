@@ -449,6 +449,12 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
             }
             TsEvent::ClientLeave { client_id } => {
                 self.voice.on_client_leave(client_id);
+                if self.voice.config().streaming_stt {
+                    let voice = Arc::clone(&self.voice);
+                    tokio::spawn(async move {
+                        voice.reset_stream_client(client_id).await;
+                    });
+                }
                 if !self.voice.any_armed() {
                     self.station.player.restore_from_stt_duck();
                 }
@@ -724,6 +730,12 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
         let Some(ingest) = self.voice.ingest_opus(client_id, &opus, own, codec) else {
             return;
         };
+        if self.voice.config().streaming_stt {
+            if let Some(chunk) = ingest.stream_chunk {
+                self.dispatch_stream_chunk(client_id, chunk);
+            }
+            return;
+        }
         // Node ducks only after the wake word. Ducking every voice packet
         // chops the song whenever anyone talks, and STT is often down.
         for utt in ingest.utterances {
@@ -732,9 +744,47 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
     }
 
     fn poll_voice_idle(&self) {
+        if self.voice.config().streaming_stt {
+            return;
+        }
         for utt in self.voice.poll_idle_utterances() {
             self.dispatch_utterance(utt);
         }
+    }
+
+    fn dispatch_stream_chunk(&self, client_id: i32, pcm: Vec<u8>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let events = this.voice.feed_stream_chunk(client_id, &pcm).await;
+            let cfg = this.voice.config();
+            for ev in events {
+                match ev {
+                    mp_voice::StreamTurnEvent::WakeDetected { .. } => {
+                        this.voice.note_watchword();
+                        if cfg.duck_music_on_speech && !this.speech.is_speaking() {
+                            let _ = this
+                                .station
+                                .player
+                                .duck_for_stt(this.voice.duck_volume() as i32);
+                        }
+                    }
+                    mp_voice::StreamTurnEvent::PartialCommand { client_id, text } => {
+                        let uid = format!("clid:{client_id}");
+                        this.dispatch_transcript(client_id, uid, text, None);
+                        let _ = this.voice.clear_stream_buffer(client_id).await;
+                    }
+                    mp_voice::StreamTurnEvent::FinalTurn {
+                        client_id,
+                        text,
+                        keyword,
+                        ..
+                    } => {
+                        let uid = format!("clid:{client_id}");
+                        this.dispatch_transcript(client_id, uid, text, keyword);
+                    }
+                }
+            }
+        });
     }
 
     fn dispatch_utterance(&self, utt: Utterance) {
@@ -743,6 +793,32 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
             duration_ms = utt.duration_ms.round() as i64,
             "Voice: transcribing"
         );
+        let this = self.clone();
+        let speaker_id = utt.speaker_client_id;
+        let uid = utt
+            .speaker_uid
+            .clone()
+            .unwrap_or_else(|| format!("clid:{speaker_id}"));
+        tokio::spawn(async move {
+            let (transcript, keyword) = this.voice.transcribe_ex(&utt).await;
+            if transcript.trim().is_empty() && keyword.is_none() {
+                tracing::info!(speaker_id, "Voice: STT returned empty transcript");
+                if !this.voice.any_armed() {
+                    this.station.player.restore_from_stt_duck();
+                }
+                return;
+            }
+            this.dispatch_transcript(speaker_id, uid, transcript, keyword);
+        });
+    }
+
+    fn dispatch_transcript(
+        &self,
+        speaker_id: i32,
+        uid: String,
+        transcript: String,
+        keyword: Option<String>,
+    ) {
         let session = Arc::clone(&self.session);
         let voice = Arc::clone(&self.voice);
         let executor = self.executor.clone();
@@ -757,22 +833,9 @@ impl<S: TsSession + TsSessionExt + Send + Sync + 'static> BotLoop<S> {
         let rights_c = self.rights.clone();
         let session_roles = Arc::clone(&self.session_roles);
         let session_id = self.session.client_id();
-        let speaker_id = utt.speaker_client_id;
-        let uid = utt
-            .speaker_uid
-            .clone()
-            .unwrap_or_else(|| format!("clid:{speaker_id}"));
 
         tokio::spawn(async move {
             let groups = session.groups_for(speaker_id, Vec::new()).await;
-            let (transcript, keyword) = voice.transcribe_ex(&utt).await;
-            if transcript.trim().is_empty() && keyword.is_none() {
-                tracing::info!(speaker_id, "Voice: STT returned empty transcript");
-                if !voice.any_armed() {
-                    station.player.restore_from_stt_duck();
-                }
-                return;
-            }
             let cfg = voice.config();
             let ww = cfg.watchword.to_ascii_lowercase();
             let kws_detected = keyword

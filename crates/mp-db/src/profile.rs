@@ -61,9 +61,223 @@ pub struct ProfileStore<'a> {
     db: &'a Database,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotInstanceRecord {
+    pub id: String,
+    pub name: String,
+    pub server_address: String,
+    pub server_port: u16,
+    pub nickname: String,
+    pub default_channel: String,
+    pub channel_password: String,
+    pub server_password: String,
+    pub auto_start: bool,
+    pub server_protocol: String,
+    pub custom_avatar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BotInstanceInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub server_address: String,
+    pub server_port: u16,
+    pub nickname: String,
+    pub default_channel: String,
+    pub channel_password: String,
+    pub server_password: String,
+    pub auto_start: bool,
+    pub server_protocol: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BotInstancePatch {
+    pub name: Option<String>,
+    pub server_address: Option<String>,
+    pub server_port: Option<u16>,
+    pub nickname: Option<String>,
+    pub default_channel: Option<String>,
+    pub channel_password: Option<String>,
+    pub server_password: Option<String>,
+    pub auto_start: Option<bool>,
+}
+
 impl ProfileStore<'_> {
     pub fn new(db: &Database) -> ProfileStore<'_> {
         ProfileStore { db }
+    }
+
+    pub fn list_instances(&self) -> Result<Vec<BotInstanceRecord>> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, serverAddress, serverPort, nickname, defaultChannel,
+                        channelPassword, serverPassword, autoStart, serverProtocol, custom_avatar_path
+                 FROM bot_instances ORDER BY rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map([], row_to_instance)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_instance(&self, id: &str) -> Result<Option<BotInstanceRecord>> {
+        self.db.with_conn(|conn| {
+            let row = conn.query_row(
+                "SELECT id, name, serverAddress, serverPort, nickname, defaultChannel,
+                        channelPassword, serverPassword, autoStart, serverProtocol, custom_avatar_path
+                 FROM bot_instances WHERE id=?1",
+                rusqlite::params![id],
+                row_to_instance,
+            );
+            match row {
+                Ok(rec) => Ok(Some(rec)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    pub fn create_instance(&self, input: &BotInstanceInput) -> Result<BotInstanceRecord> {
+        let id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("bot-{}", uuid::Uuid::new_v4()));
+        let port = if input.server_port == 0 {
+            9987
+        } else {
+            input.server_port
+        };
+        let proto = if input.server_protocol.trim().is_empty() {
+            "ts6"
+        } else {
+            input.server_protocol.trim()
+        };
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_instances (
+                    id, name, serverAddress, serverPort, nickname, defaultChannel,
+                    channelPassword, autoStart, serverProtocol, ts6ApiKey, serverPassword
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10)",
+                rusqlite::params![
+                    id,
+                    input.name.trim(),
+                    input.server_address.trim(),
+                    i64::from(port),
+                    input.nickname.trim(),
+                    input.default_channel.trim(),
+                    input.channel_password,
+                    if input.auto_start { 1 } else { 0 },
+                    proto,
+                    input.server_password,
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.get_instance(&id)?
+            .ok_or_else(|| crate::DbError::Message("created bot instance disappeared".into()))
+    }
+
+    pub fn update_instance(
+        &self,
+        id: &str,
+        patch: &BotInstancePatch,
+    ) -> Result<Option<BotInstanceRecord>> {
+        let Some(mut cur) = self.get_instance(id)? else {
+            return Ok(None);
+        };
+        if let Some(v) = &patch.name {
+            cur.name = v.trim().to_string();
+        }
+        if let Some(v) = &patch.server_address {
+            cur.server_address = v.trim().to_string();
+        }
+        if let Some(v) = patch.server_port {
+            cur.server_port = v;
+        }
+        if let Some(v) = &patch.nickname {
+            cur.nickname = v.trim().to_string();
+        }
+        if let Some(v) = &patch.default_channel {
+            cur.default_channel = v.trim().to_string();
+        }
+        if let Some(v) = &patch.channel_password {
+            cur.channel_password = v.clone();
+        }
+        if let Some(v) = &patch.server_password {
+            cur.server_password = v.clone();
+        }
+        if let Some(v) = patch.auto_start {
+            cur.auto_start = v;
+        }
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_instances SET
+                    name=?1, serverAddress=?2, serverPort=?3, nickname=?4,
+                    defaultChannel=?5, channelPassword=?6, serverPassword=?7, autoStart=?8
+                 WHERE id=?9",
+                rusqlite::params![
+                    cur.name,
+                    cur.server_address,
+                    i64::from(cur.server_port),
+                    cur.nickname,
+                    cur.default_channel,
+                    cur.channel_password,
+                    cur.server_password,
+                    if cur.auto_start { 1 } else { 0 },
+                    id,
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.get_instance(id)
+    }
+
+    pub fn delete_instance(&self, id: &str) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            let n = conn.execute(
+                "DELETE FROM bot_instances WHERE id=?1",
+                rusqlite::params![id],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    pub fn get_custom_avatar_path(&self, id: &str) -> Result<Option<String>> {
+        self.db.with_conn(|conn| {
+            let row = conn.query_row(
+                "SELECT custom_avatar_path FROM bot_instances WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get::<_, Option<String>>(0),
+            );
+            match row {
+                Ok(p) => Ok(p.filter(|s| !s.trim().is_empty())),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    pub fn set_custom_avatar_path(&self, id: &str, path: Option<&str>) -> Result<()> {
+        self.db.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE bot_instances SET custom_avatar_path=?1 WHERE id=?2",
+                rusqlite::params![path, id],
+            )?;
+            if n == 0 && path.is_some() {
+                conn.execute(
+                    "INSERT INTO bot_instances (
+                        id, name, serverAddress, serverPort, nickname, defaultChannel, channelPassword,
+                        custom_avatar_path
+                     ) VALUES (?1, 'Moneypenny', '', 9987, 'Moneypenny', '', '', ?2)",
+                    rusqlite::params![id, path],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// `BOT_ID` when set, otherwise the only `bot_instances` row.
@@ -157,6 +371,22 @@ impl ProfileStore<'_> {
         })?;
         self.get(bot_id)
     }
+}
+
+fn row_to_instance(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotInstanceRecord> {
+    Ok(BotInstanceRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        server_address: r.get(2)?,
+        server_port: r.get::<_, i64>(3)?.clamp(0, 65535) as u16,
+        nickname: r.get(4)?,
+        default_channel: r.get(5)?,
+        channel_password: r.get(6)?,
+        server_password: r.get(7)?,
+        auto_start: r.get::<_, i64>(8)? != 0,
+        server_protocol: r.get(9)?,
+        custom_avatar_path: r.get::<_, Option<String>>(10)?.filter(|s| !s.trim().is_empty()),
+    })
 }
 
 #[cfg(test)]

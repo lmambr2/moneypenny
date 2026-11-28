@@ -28,6 +28,7 @@ pub struct RetrievalStore {
     collection: String,
     top_k: usize,
     ready: AtomicBool,
+    reranker: std::sync::RwLock<Option<crate::reranker::RerankerClient>>,
 }
 
 impl RetrievalStore {
@@ -43,7 +44,21 @@ impl RetrievalStore {
             collection,
             top_k: top_k.max(1),
             ready: AtomicBool::new(false),
+            reranker: std::sync::RwLock::new(crate::reranker::RerankerClient::from_env()),
         }
+    }
+
+    pub fn set_reranker(&self, client: Option<crate::reranker::RerankerClient>) {
+        *self.reranker.write().unwrap_or_else(|e| e.into_inner()) =
+            client.filter(|c| c.enabled());
+    }
+
+    pub fn reranker_enabled(&self) -> bool {
+        self.reranker
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|c| c.enabled())
     }
 
     pub fn collection(&self) -> &str {
@@ -151,7 +166,7 @@ impl RetrievalStore {
             .search(&self.collection, &vec, fetch_k, allowed)
             .await?;
         let now = now_ms();
-        let chunks: Vec<RetrievedChunk> = hits
+        let mut candidates: Vec<RetrievedChunk> = hits
             .into_iter()
             .filter(|h| {
                 let vu = h.payload.get("valid_until").and_then(|v| v.as_str());
@@ -170,9 +185,39 @@ impl RetrievalStore {
                     }
                 },
             })
-            .take(limit)
+            .take(24.max(limit))
             .collect();
-        Ok(chunks)
+
+        let reranker = self
+            .reranker
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(rr) = reranker
+            && candidates.len() > 1
+        {
+            let docs: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
+            if let Some(ranked) = rr.rerank(text, &docs).await {
+                let mut reordered = Vec::with_capacity(candidates.len());
+                let mut used = vec![false; candidates.len()];
+                for hit in ranked {
+                    if hit.index < candidates.len() && !used[hit.index] {
+                        used[hit.index] = true;
+                        let mut c = candidates[hit.index].clone();
+                        c.score = hit.score;
+                        reordered.push(c);
+                    }
+                }
+                for (i, c) in candidates.into_iter().enumerate() {
+                    if !used[i] {
+                        reordered.push(c);
+                    }
+                }
+                candidates = reordered;
+            }
+        }
+        candidates.truncate(limit);
+        Ok(candidates)
     }
 }
 

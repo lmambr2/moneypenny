@@ -225,6 +225,20 @@ pub async fn turn(
             )
                 .into_response();
         }
+        if !dry_run
+            && let Some(rag) = st.rag.as_ref()
+            && rag.playbooks_enabled()
+        {
+            let tool_names: Vec<String> = disposed
+                .iter()
+                .filter(|d| d.ok)
+                .map(|d| d.name.clone())
+                .collect();
+            if !tool_names.is_empty() {
+                rag.playbooks
+                    .record(&turn_req.text, &tool_names, &result.reply_text);
+            }
+        }
         let mut body = serde_json::to_value(&result).unwrap_or(json!({}));
         if let Some(obj) = body.as_object_mut() {
             obj.insert(

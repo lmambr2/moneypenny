@@ -202,9 +202,22 @@ async fn main() {
     );
     rag.set_mempalace_enabled(config.mempalace_enabled);
     rag.set_kg_enabled(config.kg_enabled);
+    rag.set_claim_check_enabled(config.claim_check_enabled);
+    rag.set_playbooks_enabled(config.playbooks_enabled);
+    if !config.reranker_url.trim().is_empty() {
+        rag.retrieval.set_reranker(Some(mp_rag::RerankerClient::new(
+            &config.reranker_url,
+            &config.reranker_model,
+            30_000,
+        )));
+    }
     info!(
         rag = config.rag_enabled,
         memory = config.memory_enabled,
+        reranker = rag.retrieval.reranker_enabled(),
+        claim_check = config.claim_check_enabled,
+        playbooks = config.playbooks_enabled,
+        doctrine_watch = config.doctrine_watch_enabled,
         embed = %if embed_url.is_empty() { "hash-dev" } else { embed_url.as_str() },
         vectors = %if vector_url.is_empty() { "memory" } else { vector_url.as_str() },
         "rag runtime"
@@ -246,6 +259,16 @@ async fn main() {
                         });
                     }
                 }
+                if rag.playbooks_enabled()
+                    && let Some(hints) = rag.playbooks.format_hints(&q, 3)
+                {
+                    sources.push(mp_brain::TurnSource {
+                        source: "playbooks".into(),
+                        text: Some(hints),
+                        classification: Some("unclassified".into()),
+                        score: Some(0.8),
+                    });
+                }
                 if rag.kg_enabled() {
                     for (text, source) in rag.kg.recall_for_question(&q).await {
                         sources.push(mp_brain::TurnSource {
@@ -284,6 +307,48 @@ async fn main() {
             })
         });
         state.brain.set_retrieve(retrieve).await;
+
+        let rag_cc = Arc::clone(&rag);
+        let brain_cc = Arc::clone(&state.brain);
+        let post_check: mp_brain::PostCheckFn = Arc::new(move |question, draft, sources| {
+            let rag = Arc::clone(&rag_cc);
+            let brain = Arc::clone(&brain_cc);
+            Box::pin(async move {
+                if !rag.claim_check_enabled() {
+                    return None;
+                }
+                let src_texts: Vec<&str> = sources
+                    .iter()
+                    .filter_map(|s| s.text.as_deref())
+                    .filter(|t| !t.trim().is_empty())
+                    .collect();
+                if src_texts.is_empty() {
+                    return None;
+                }
+                let report = mp_rag::check_claims(
+                    &draft,
+                    &src_texts,
+                    mp_rag::DEFAULT_SUPPORT_THRESHOLD,
+                );
+                if report.unsupported.is_empty() {
+                    return None;
+                }
+                let context = src_texts.join("\n---\n");
+                let prompt = mp_rag::build_revision_prompt(
+                    &question,
+                    &draft,
+                    &report.unsupported,
+                    &context,
+                );
+                brain
+                    .complete_plain(
+                        "You verify factual grounding against org doctrine. Revise concisely.",
+                        &prompt,
+                    )
+                    .await
+            })
+        });
+        state.brain.set_post_check(post_check).await;
     }
     let brain = Arc::clone(&state.brain);
     let sc_org = Arc::clone(&state.sc_org);
@@ -302,8 +367,22 @@ async fn main() {
     let shutdown = mp_http::CancellationToken::new();
     let http_stop = shutdown.clone();
     let ts_stop = shutdown.clone();
+    let watch_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch_enabled = Arc::new(std::sync::atomic::AtomicBool::new(
+        config.doctrine_watch_enabled,
+    ));
+    if config.doctrine_watch_enabled {
+        mp_rag::DoctrineWatcher::spawn(
+            Arc::clone(&rag),
+            Duration::from_secs(5),
+            Arc::clone(&watch_enabled),
+            Arc::clone(&watch_stop),
+        );
+    }
+    let watch_stop_sig = Arc::clone(&watch_stop);
     tokio::spawn(async move {
         mp_http::wait_for_shutdown_signal().await;
+        watch_stop_sig.store(true, std::sync::atomic::Ordering::SeqCst);
         shutdown.cancel();
         // TeamSpeak disconnect can block a worker past the point where
         // `timeout` can fire, and the user manager's stop budget is 10s.
