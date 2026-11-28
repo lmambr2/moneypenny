@@ -1,6 +1,6 @@
 # Moneypenny Tidal bridge — resolves Tidal refs to playable stream URLs via the
 # unofficial python-tidal library + your account (HiFi). See server.py.
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Pin a known-good python-tidal. NOTE: must be 0.8.x — 0.7.x's default OAuth
 # client_id (zU4XHVVkc2tDPo4t) registers as a plain "Android Automotive" device

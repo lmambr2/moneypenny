@@ -1,6 +1,6 @@
 # Whisper STT sidecar (faster-whisper) — x86 server primary; tiny/base ok on beefy ARM.
 # GPU: use compose deploy reservations + image with CUDA (see docker-compose comments).
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \

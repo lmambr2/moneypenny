@@ -1,6 +1,6 @@
 # Moneypenny TurboVec vector store — Qdrant-compatible REST subset for RAG.
 # Replaces the qdrant service (VECTOR_DB_URL=http://turbovec:6333).
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # turbovec ships manylinux wheels (x86_64 + aarch64). Pull numpy via its deps.
 RUN pip install --no-cache-dir "turbovec>=0.8.0,<0.9" numpy

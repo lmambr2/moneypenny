@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 WORKDIR /app
 COPY server.py .
 ENV PORT=7865 OUTPUT_DIR=/music/generated/ace-step ACE_STEP_MOCK=1
