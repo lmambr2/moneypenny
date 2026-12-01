@@ -120,7 +120,7 @@ def test_v1_migration_is_idempotent_strips_secrets_and_upgrades_bcrypt(tmp_path:
     assert rep1.counts["user_ships"] == 1
     assert rep1.counts["work_orders"] == 1
     assert rep1.settings_migrated is True
-    assert set(rep1.secrets_to_move_to_env) == {"LLM_API_KEY", "TS6_API_KEY", "UEX_API_KEY"}
+    assert set(rep1.required_env_keys) == {"LLM_API_KEY", "TS6_API_KEY", "UEX_API_KEY"}
 
     # Second run must be completely idempotent (zero duplicate rows).
     rep2 = migrate_v1_to_v2(v1_db_path=v1_db, v2_db_path=v2_db, v1_config_path=v1_cfg)

@@ -141,37 +141,54 @@ def calculate_refinery(ore_query: str, scu: float, method_query: str = "dinyx") 
 
 # ── Org Ship_List.md Parser ──────────────────────────────────────────────────
 
-_SHIP_QTY_RE = re.compile(r"^(?:(\d+)\s*[xX]\s+|\s*(.+?)\s*[xX]\s*(\d+))$")
-_TRAILING_NOTE_RE = re.compile(r"(?:\s+`[^`]+`|\s+\*[^*]+\*|\s+\([^)]+\))+$")
+
+def _strip_trailing_delimited(text: str, open_ch: str, close_ch: str) -> tuple[str, str | None]:
+    """Strip a trailing delimited note like `` `tag` ``, `*note*`, or `(LTI)` in O(n) time."""
+    if not text.endswith(close_ch):
+        return text, None
+    open_idx = text.rfind(open_ch, 0, len(text) - 1)
+    if open_idx <= 0 or not text[open_idx - 1].isspace():
+        return text, None
+    inner = text[open_idx + 1 : -1].strip()
+    if not inner:
+        return text, None
+    return text[:open_idx].rstrip(), inner
 
 
 def clean_ship_name(raw: str) -> tuple[str, int, str | None]:
-    """Extract `(ship_name, qty, notes)` with converging strip of tags/italic notes."""
+    """Extract `(ship_name, qty, notes)` in linear time with converging strip of trailing notes."""
     s = raw.strip().lstrip("-*•").strip()
     qty = 1
-    m = re.match(r"^(\d+)\s*[xX]\s+(.+)$", s)
-    if m:
-        qty = max(1, int(m.group(1)))
-        s = m.group(2).strip()
-    else:
-        m2 = re.match(r"^(.+?)\s+[xX](\d+)$", s)
-        if m2:
-            s = m2.group(1).strip()
-            qty = max(1, int(m2.group(2)))
+
+    # Prefix quantity: "2x Drake Corsair" or "2 x Drake Corsair"
+    parts = s.split(None, 2)
+    if len(parts) >= 2:
+        first = parts[0]
+        if len(first) >= 2 and first[-1] in ("x", "X") and first[:-1].isdigit():
+            qty = max(1, int(first[:-1]))
+            s = s[len(first) :].strip()
+        elif first.isdigit() and parts[1] in ("x", "X") and len(parts) == 3:
+            qty = max(1, int(first))
+            s = parts[2].strip()
+        else:
+            # Suffix quantity: "Drake Corsair x2"
+            last = s.rsplit(None, 1)
+            if len(last) == 2 and len(last[1]) >= 2 and last[1][0] in ("x", "X") and last[1][1:].isdigit():
+                s = last[0].strip()
+                qty = max(1, int(last[1][1:]))
 
     notes_parts: list[str] = []
-    # Converging loop handles backticked hashtags + italic notes in any order.
+    # Converging loop handles backticked hashtags, italic notes, and parentheticals in any order.
     while True:
         prev = s
-        for pat in (r"\s+`([^`]+)`\s*$", r"\s+\*([^*]+)\*\s*$", r"\s+\(([^)]+)\)\s*$"):
-            pm = re.search(pat, s)
-            if pm:
-                notes_parts.append(pm.group(1).strip())
-                s = s[: pm.start()].strip()
+        for open_ch, close_ch in (("`", "`"), ("*", "*"), ("(", ")")):
+            s, note = _strip_trailing_delimited(s, open_ch, close_ch)
+            if note is not None:
+                notes_parts.append(note)
         if s == prev:
             break
 
-    s = re.sub(r"\s+", " ", s).strip(" -–—:")
+    s = " ".join(s.split()).strip(" -–—:")
     notes = "; ".join(reversed(notes_parts)) if notes_parts else None
     return s, qty, notes
 
@@ -184,14 +201,15 @@ def parse_ship_list_md(markdown_text: str) -> dict[str, list[tuple[str, int, str
         stripped = line.strip()
         if not stripped:
             continue
-        hm = re.match(r"^#{1,4}\s+(.+)$", stripped)
-        if hm:
-            heading = hm.group(1).strip()
-            if heading.lower() not in ("ship list", "org fleet", "fleet", "hangars"):
-                current_owner = heading
-                roster.setdefault(current_owner, [])
-            continue
-        if current_owner and re.match(r"^[-*•]\s+", stripped):
+        if stripped.startswith("#"):
+            hashes = len(stripped) - len(stripped.lstrip("#"))
+            if 1 <= hashes <= 4 and len(stripped) > hashes and stripped[hashes].isspace():
+                heading = stripped[hashes:].strip()
+                if heading and heading.lower() not in ("ship list", "org fleet", "fleet", "hangars"):
+                    current_owner = heading
+                    roster.setdefault(current_owner, [])
+                continue
+        if current_owner and stripped[0] in ("-", "*", "•") and len(stripped) > 1 and stripped[1].isspace():
             name, qty, notes = clean_ship_name(stripped)
             if name:
                 roster[current_owner].append((name, qty, notes))

@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import html
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -31,13 +33,10 @@ from moneypenny.rag import export_markdown_document
 from moneypenny.rights import Identity, Role, link_web_user_to_ts_groups
 from moneypenny.runtime import AppRuntime
 
+log = logging.getLogger(__name__)
 _WEB_DIR = Path(__file__).parent
 _TEMPLATES = Jinja2Templates(directory=str(_WEB_DIR / "templates"))
 SESSION_COOKIE = "mp_session"
-
-
-def _html_escape(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
 def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI:
@@ -260,7 +259,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         if res is None:
             return HTMLResponse('<div class="flash error">Empty command.</div>', status_code=400)
         cls = "flash" if res.ok else "flash error"
-        return HTMLResponse(f'<div class="{cls}">{_html_escape(res.reply)}</div>')
+        return HTMLResponse(f'<div class="{cls}">{html.escape(res.reply, quote=True)}</div>')
 
     @app.post("/actions/player/{action}", response_class=HTMLResponse)
     async def action_player(
@@ -393,17 +392,22 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
     ) -> HTMLResponse:
         try:
             info = await runtime.doctrine.write_and_ingest(filename, content)
+            src_esc = html.escape(str(info["source"]), quote=True)
+            cls_esc = html.escape(str(info["classification"]), quote=True)
+            chunks_n = int(info["chunks"])
             return HTMLResponse(
-                f'<div class="flash">Saved &amp; indexed {_html_escape(info["source"])} '
-                f"[{_html_escape(info['classification'])}] ({info['chunks']} chunks).</div>"
+                f'<div class="flash">Saved &amp; indexed {src_esc} [{cls_esc}] ({chunks_n} chunks).</div>'
             )
         except ValueError as exc:
-            return HTMLResponse(f'<div class="flash error">{_html_escape(str(exc))}</div>', status_code=400)
+            log.warning("Rejected doctrine save for %r: %s", filename, exc)
+            return HTMLResponse('<div class="flash error">Invalid doctrine filename or path.</div>', status_code=400)
 
     @app.post("/actions/doctrine/reindex", response_class=HTMLResponse)
     async def action_doctrine_reindex(sess: dict[str, Any] = Depends(_require_admin_csrf)) -> HTMLResponse:
         stats = await runtime.doctrine.reindex_all()
-        return HTMLResponse(f'<div class="flash">Reindexed {stats["docs"]} docs ({stats["chunks"]} chunks).</div>')
+        return HTMLResponse(
+            f'<div class="flash">Reindexed {int(stats["docs"])} docs ({int(stats["chunks"])} chunks).</div>'
+        )
 
     @app.post("/actions/doctrine/export", response_class=HTMLResponse)
     async def action_doctrine_export(
@@ -426,9 +430,14 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             out = await export_markdown_document(
                 p.read_text(encoding="utf-8"), stem=p.stem, fmt=fmt, exports_dir=runtime.paths.exports_dir
             )
-            return HTMLResponse(f'<div class="flash">Exported {_html_escape(out.name)} successfully.</div>')
+            out_esc = html.escape(out.name, quote=True)
+            return HTMLResponse(f'<div class="flash">Exported {out_esc} successfully.</div>')
         except Exception as exc:
-            return HTMLResponse(f'<div class="flash error">{_html_escape(str(exc))}</div>', status_code=500)
+            log.warning("Doctrine export failed for %r (%s): %s", source, fmt, exc)
+            return HTMLResponse(
+                '<div class="flash error">Document export failed; check server logs for details.</div>',
+                status_code=500,
+            )
 
     # ── Star Citizen Economy & Hangars ───────────────────────────────────────
 
@@ -457,15 +466,27 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
     ) -> HTMLResponse:
         try:
             r = calculate_refinery(ore, scu, method)
+            ore_esc = html.escape(str(r["ore"]), quote=True)
+            method_esc = html.escape(str(r["method"]), quote=True)
+            input_scu = float(r["input_scu"])
+            refined_scu = float(r["refined_scu"])
+            yield_pct = int(r["yield_pct"])
+            fee = int(r["refinery_fee_auec"])
+            net = int(r["net_profit_auec"])
+            gain = int(r["refining_gain_auec"])
+            dur = float(r["duration_minutes"])
             return HTMLResponse(
-                f'<div class="flash"><strong>{_html_escape(r["ore"])}</strong> ({r["input_scu"]} SCU, '
-                f"{_html_escape(r['method'])}): <strong>{r['refined_scu']} SCU</strong> refined "
-                f"({r['yield_pct']}%) | Fee: {r['refinery_fee_auec']:,} aUEC | "
-                f"Net Profit: <strong>{r['net_profit_auec']:,} aUEC</strong> "
-                f"(+{r['refining_gain_auec']:,} vs raw) | Time: {r['duration_minutes']} min</div>"
+                f'<div class="flash"><strong>{ore_esc}</strong> ({input_scu:g} SCU, '
+                f"{method_esc}): <strong>{refined_scu:g} SCU</strong> refined "
+                f"({yield_pct}%) | Fee: {fee:,} aUEC | "
+                f"Net Profit: <strong>{net:,} aUEC</strong> "
+                f"(+{gain:,} vs raw) | Time: {dur:g} min</div>"
             )
         except ValueError as exc:
-            return HTMLResponse(f'<div class="flash error">{_html_escape(str(exc))}</div>', status_code=400)
+            log.warning("Invalid refinery request: %s", exc)
+            return HTMLResponse(
+                '<div class="flash error">Invalid ore, SCU, or refinery method.</div>', status_code=400
+            )
 
     @app.post("/actions/economy/sync-ships", response_class=HTMLResponse)
     async def action_sync_ships(

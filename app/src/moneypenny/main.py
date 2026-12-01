@@ -43,16 +43,16 @@ def _cmd_migrate_v1(args: argparse.Namespace) -> int:
             {
                 "counts": report.counts,
                 "settings_migrated": report.settings_migrated,
-                "secrets_to_move_to_env": report.secrets_to_move_to_env,
+                "required_env_keys": report.required_env_keys,
                 "warnings": report.warnings,
             },
             indent=2,
         )
     )
-    if report.secrets_to_move_to_env:
+    if report.required_env_keys:
         print(
-            "\nNOTE: Move the listed secret env keys into ~/.config/moneypenny/secrets.env "
-            "(chmod 0600); v2 never stores secrets in SQLite.",
+            "\nNOTE: Configure the listed environment variable names in ~/.config/moneypenny/secrets.env "
+            "(chmod 0600); v2 never stores credentials in SQLite.",
             file=sys.stderr,
         )
     return 0

@@ -253,11 +253,20 @@ class WhisperServerClient:
 
 
 class VoiceEngine(Protocol):
-    async def push_rx_pcm(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None: ...
-    async def speak(self, text: str) -> bool: ...
-    async def interrupt(self) -> None: ...
-    def diagnostics(self) -> dict[str, Any]: ...
-    async def close(self) -> None: ...
+    async def push_rx_pcm(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
+        raise NotImplementedError
+
+    async def speak(self, text: str) -> bool:
+        raise NotImplementedError
+
+    async def interrupt(self) -> None:
+        raise NotImplementedError
+
+    def diagnostics(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        raise NotImplementedError
 
 
 @dataclass

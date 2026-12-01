@@ -34,7 +34,7 @@ _SECRET_CONFIG_KEYS = {
 class MigrationReport:
     counts: dict[str, int] = field(default_factory=dict)
     settings_migrated: bool = False
-    secrets_to_move_to_env: list[str] = field(default_factory=list)
+    required_env_keys: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -342,8 +342,8 @@ def _apply_v1_config(raw: dict[str, Any], settings: AppSettings, report: Migrati
     """Extract non-secret fields from v1 config.json and flag secrets for systemd env."""
     for legacy_key, env_name in _SECRET_CONFIG_KEYS.items():
         val = raw.get(legacy_key)
-        if isinstance(val, str) and val.strip() and env_name not in report.secrets_to_move_to_env:
-            report.secrets_to_move_to_env.append(env_name)
+        if isinstance(val, str) and val.strip() and env_name not in report.required_env_keys:
+            report.required_env_keys.append(env_name)
 
     if isinstance(raw.get("botNickname"), str) and raw["botNickname"].strip():
         settings.bot_nickname = raw["botNickname"].strip()

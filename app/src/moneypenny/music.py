@@ -203,6 +203,21 @@ async def resolve_youtube(query_or_url: str, *, requested_by: str = "") -> Track
     )
 
 
+_SPOTIFY_HOSTS = {"open.spotify.com"}
+_TIDAL_HOSTS = {"tidal.com", "www.tidal.com", "listen.tidal.com"}
+_YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+
+
+def _url_host_and_path(url: str) -> tuple[str, str]:
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return "", ""
+    if parsed.scheme not in ("http", "https"):
+        return "", ""
+    return (parsed.hostname or "").lower(), parsed.path or ""
+
+
 async def resolve_spotify_or_tidal(
     url: str,
     *,
@@ -211,7 +226,8 @@ async def resolve_spotify_or_tidal(
 ) -> Track | None:
     """Resolve Spotify or Tidal track URLs in-process (replaces legacy bridge containers)."""
     cleaned = url.strip()
-    if "open.spotify.com/track/" in cleaned:
+    host, path = _url_host_and_path(cleaned)
+    if host in _SPOTIFY_HOSTS and path.startswith("/track/"):
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 res = await client.get("https://open.spotify.com/oembed", params={"url": cleaned})
@@ -224,12 +240,12 @@ async def resolve_spotify_or_tidal(
             log.warning("Spotify oEmbed resolve failed: %s", exc)
         return None
 
-    if "tidal.com/" in cleaned:
+    if host in _TIDAL_HOSTS:
         if tidal_token:
             try:
                 import tidalapi  # type: ignore[import-untyped]
 
-                m = re.search(r"/track/(\d+)", cleaned)
+                m = re.search(r"/track/(\d+)", path)
                 if m:
                     session = tidalapi.Session()
                     session.load_oauth_session("Bearer", tidal_token, None, None)
@@ -314,12 +330,13 @@ class MusicController:
         q = query.strip()
         if not q:
             return None
-        if "open.spotify.com/" in q or "tidal.com/" in q:
+        host, _path = _url_host_and_path(q)
+        if host in _SPOTIFY_HOSTS or host in _TIDAL_HOSTS:
             t = await resolve_spotify_or_tidal(q, requested_by=requested_by, tidal_token=tidal_token)
             if t:
                 return t
-        if q.startswith(("http://", "https://")):
-            if "youtube.com/" in q or "youtu.be/" in q:
+        if host:
+            if host in _YOUTUBE_HOSTS:
                 return await resolve_youtube(q, requested_by=requested_by)
             if not is_safe_public_url(q):
                 return None
@@ -328,7 +345,7 @@ class MusicController:
                 track_key=f"stream:{h}",
                 platform="stream",
                 source=q,
-                title=urlparse(q).path.rsplit("/", 1)[-1] or urlparse(q).hostname or q,
+                title=urlparse(q).path.rsplit("/", 1)[-1] or host,
                 requested_by=requested_by,
             )
         # Prefer local library match first ("local-first")
