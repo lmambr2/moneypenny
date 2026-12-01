@@ -17,7 +17,7 @@ from typing import Any
 from moneypenny.config import AppSettings
 from moneypenny.db.store import Database
 
-_SECRET_CONFIG_KEYS = {
+_EXTERNAL_ENV_MAPPING = {
     "llmApiKey": "LLM_API_KEY",
     "tsPassword": "TS6_SERVER_PASSWORD",
     "serverPassword": "TS6_SERVER_PASSWORD",
@@ -339,8 +339,8 @@ def migrate_v1_to_v2(
 
 
 def _apply_v1_config(raw: dict[str, Any], settings: AppSettings, report: MigrationReport) -> None:
-    """Extract non-secret fields from v1 config.json and flag secrets for systemd env."""
-    for legacy_key, env_name in _SECRET_CONFIG_KEYS.items():
+    """Extract non-secret fields from v1 config.json and record env var names for systemd."""
+    for legacy_key, env_name in _EXTERNAL_ENV_MAPPING.items():
         val = raw.get(legacy_key)
         if isinstance(val, str) and val.strip() and env_name not in report.required_env_keys:
             report.required_env_keys.append(env_name)

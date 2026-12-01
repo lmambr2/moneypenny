@@ -398,8 +398,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             return HTMLResponse(
                 f'<div class="flash">Saved &amp; indexed {src_esc} [{cls_esc}] ({chunks_n} chunks).</div>'
             )
-        except ValueError as exc:
-            log.warning("Rejected doctrine save for %r: %s", filename, exc)
+        except ValueError:
+            log.warning("Rejected doctrine save: invalid path")
             return HTMLResponse('<div class="flash error">Invalid doctrine filename or path.</div>', status_code=400)
 
     @app.post("/actions/doctrine/reindex", response_class=HTMLResponse)
@@ -433,7 +433,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             out_esc = html.escape(out.name, quote=True)
             return HTMLResponse(f'<div class="flash">Exported {out_esc} successfully.</div>')
         except Exception as exc:
-            log.warning("Doctrine export failed for %r (%s): %s", source, fmt, exc)
+            log.warning("Doctrine export failed (%s)", type(exc).__name__)
             return HTMLResponse(
                 '<div class="flash error">Document export failed; check server logs for details.</div>',
                 status_code=500,
