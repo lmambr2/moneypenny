@@ -119,11 +119,32 @@ class RadioDirector:
         tags_by_key = {row["track_key"]: row for row in self.db.list_all_track_tags()}
         scored: list[tuple[float, Track]] = []
         recent_artists = {a.lower() for a in self._recent_artists if a}
+        want_genres = {g.strip().lower() for g in self.settings.genre_filter if g.strip()}
+        want_moods = {m.strip().lower() for m in self.settings.mood_filter if m.strip()}
+        bpm_min = self.settings.bpm_min
+        bpm_max = self.settings.bpm_max
+        has_filters = bool(want_genres or want_moods or bpm_min is not None or bpm_max is not None)
+
+        def _matches_filters(tags: dict[str, Any]) -> bool:
+            if want_genres:
+                g_hay = f"{tags.get('genre') or ''} {tags.get('subgenre') or ''}".lower()
+                if not any(g in g_hay for g in want_genres):
+                    return False
+            if want_moods:
+                m_hay = str(tags.get("mood") or "").lower()
+                if not any(m in m_hay for m in want_moods):
+                    return False
+            bpm = tags.get("bpm")
+            if bpm_min is not None and (bpm is None or float(bpm) < bpm_min):
+                return False
+            return not (bpm_max is not None and (bpm is None or float(bpm) > bpm_max))
 
         for track in pool:
             tags = tags_by_key.get(track.track_key) or {}
             if tags.get("bumper"):
                 continue  # bumpers are scheduled separately by the format clock
+            if has_filters and not _matches_filters(tags):
+                continue
             score = 1.0
             if track.track_key in self._recent_keys:
                 score -= 0.85

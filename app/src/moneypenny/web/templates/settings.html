@@ -75,6 +75,26 @@
           <label>Radio Station Name</label>
           <input name="radio_station_name" value="{{ cfg.radio.station_name }}">
         </div>
+        <div>
+          <label>Radio Genre Filter (comma-separated, blank to clear)</label>
+          <input name="radio_genre_filter" value="{{ cfg.radio.genre_filter | join(', ') }}">
+        </div>
+        <div>
+          <label>Radio Mood Filter (comma-separated, blank to clear)</label>
+          <input name="radio_mood_filter" value="{{ cfg.radio.mood_filter | join(', ') }}">
+        </div>
+        <div>
+          <label>Radio BPM Min (blank to clear)</label>
+          <input name="radio_bpm_min" type="number" min="30" max="300" value="{{ cfg.radio.bpm_min if cfg.radio.bpm_min is not none else '' }}">
+        </div>
+        <div>
+          <label>Radio BPM Max (blank to clear)</label>
+          <input name="radio_bpm_max" type="number" min="30" max="300" value="{{ cfg.radio.bpm_max if cfg.radio.bpm_max is not none else '' }}">
+        </div>
+        <div>
+          <label>Radio Bumper Topics (comma-separated, blank to clear)</label>
+          <input name="radio_bumper_topics" value="{{ cfg.radio.bumper_topics | join(', ') }}">
+        </div>
       </div>
 
       <div class="row" style="gap:1.25rem;margin-top:0.5rem">

@@ -10,10 +10,10 @@ use tokio::sync::oneshot;
 
 use crate::command::parse_command;
 use crate::commands::{self, CommandTracker};
-use crate::crypto::{Crypt, Identity};
+use crate::crypto::{Crypt, Identity, get_uid_from_public_key};
 use crate::discovery::Resolver;
 use crate::events::{build_command_chain, build_event_chain};
-use crate::helpers::{is_auto_nickname_match, split_command_rows};
+use crate::helpers::{should_adopt_entered_client, split_command_rows};
 use crate::notifications::{handle_notification, NotificationResult};
 use crate::throttle::CommandThrottle;
 use crate::transfer::{self, FileTransferTracker, FtNotification};
@@ -284,7 +284,11 @@ impl ClientInner {
     ) {
         match result {
             NotificationResult::ClientEnter { info } => {
-                if info.id != 0 && is_auto_nickname_match(&self.nickname, &info.nickname) {
+                // Only our identity. A second session named Moneypenny1 used to
+                // pass the nickname check and overwrite client_id, so later
+                // pongs and acks were ignored and the server ping-timed us out.
+                let our_uid = get_uid_from_public_key(self.identity.public_key_base64());
+                if should_adopt_entered_client(self.clid, &our_uid, info.id, &info.uid) {
                     self.clid = info.id;
                     sender.set_client_id(info.id);
                     self.cmd_track.signal_welcome_complete();

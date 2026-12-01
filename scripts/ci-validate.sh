@@ -7,6 +7,7 @@ cd "$ROOT"
 
 echo "==> [1/4] Rust clippy (-D warnings) & tests (media/)"
 cargo clippy --manifest-path media/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path media/Cargo.toml -p tsclient-rs
 cargo test --manifest-path media/Cargo.toml
 cargo build --manifest-path media/Cargo.toml
 

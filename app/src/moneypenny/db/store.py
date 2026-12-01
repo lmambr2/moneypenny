@@ -423,6 +423,37 @@ class Database:
             rows = self._conn.execute("SELECT * FROM track_tags").fetchall()
         return [dict(r) for r in rows]
 
+    def search_track_keys_by_tags(self, query: str, *, limit: int = 80) -> list[str]:
+        """Phrase match on genre, subgenre, or mood requiring EVERY meaningful token to hit.
+
+        Tokens < 3 chars and filler words are dropped (so "lo-fi beats" returns [] and
+        falls through to title/filename search). Bumper rows are always excluded.
+        """
+        filler = {"the", "and", "for", "with", "beats", "music", "song", "songs", "track", "tracks", "mix", "radio"}
+        raw_tokens = [tok.strip(".,!?;:\"'()[]{}").lower() for tok in query.split()]
+        tokens = [t for t in raw_tokens if len(t) >= 3 and t not in filler]
+        if not tokens:
+            return []
+
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_key, genre, subgenre, mood FROM track_tags WHERE bumper = 0"
+            ).fetchall()
+
+        matched: list[str] = []
+        cap = max(1, min(limit, 80))
+        for r in rows:
+            fields = (
+                str(r["genre"] or "").lower(),
+                str(r["subgenre"] or "").lower(),
+                str(r["mood"] or "").lower(),
+            )
+            if all(any(tok in f for f in fields) for tok in tokens):
+                matched.append(str(r["track_key"]))
+                if len(matched) >= cap:
+                    break
+        return matched
+
     def blacklist_add(
         self,
         track_key: str,

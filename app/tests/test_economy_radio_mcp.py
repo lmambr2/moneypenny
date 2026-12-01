@@ -80,6 +80,28 @@ def test_radio_camelot_wheel_and_blacklist(tmp_path: Path) -> None:
     db.close()
 
 
+def test_tag_phrase_search_requires_every_token_and_excludes_bumpers(tmp_path: Path) -> None:
+    db = Database(tmp_path / "tags.db")
+    db.upsert_track_tags("rock1", genre="Rock")
+    db.upsert_track_tags("hard", genre="Hard Rock")
+    db.upsert_track_tags("classical", genre="Classical")
+    db.upsert_track_tags("xmas", genre="Christmas")
+    db.upsert_track_tags("classic-xmas", genre="Christmas", subgenre="Classic")
+    db.upsert_track_tags("jingle", genre="Hard Rock", bumper=1)
+
+    hard_rock = db.search_track_keys_by_tags("hard rock")
+    assert hard_rock == ["hard"]
+
+    classic_xmas = db.search_track_keys_by_tags("classic christmas")
+    assert classic_xmas == ["classic-xmas"]
+    assert "classical" not in classic_xmas
+    assert "xmas" not in classic_xmas
+
+    assert sorted(db.search_track_keys_by_tags("christmas")) == ["classic-xmas", "xmas"]
+    assert db.search_track_keys_by_tags("lo-fi beats") == []
+    db.close()
+
+
 def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
     settings = AppSettings()
     settings.mcp.enabled = True

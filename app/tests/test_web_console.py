@@ -106,6 +106,35 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
         ):
             assert leaked not in resp.text
 
+    # Verify radio filters can be set and then HONESTLY cleared on save (PR #108 regression guard)
+    r_set = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "radio_mood_filter": "calm",
+            "radio_bpm_max": "110",
+            "radio_bumper_topics": "ops",
+        },
+    )
+    assert r_set.status_code == 200
+    assert runtime.settings.radio.mood_filter == ["calm"]
+    assert runtime.settings.radio.bpm_max == 110.0
+    assert runtime.settings.radio.bumper_topics == ["ops"]
+
+    r_clear = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "radio_mood_filter": "",
+            "radio_bpm_max": "",
+            "radio_bumper_topics": "",
+        },
+    )
+    assert r_clear.status_code == 200
+    assert runtime.settings.radio.mood_filter == []
+    assert runtime.settings.radio.bpm_max is None
+    assert runtime.settings.radio.bumper_topics == []
+
     # Create a low-privilege member user and confirm rank gating on web actions
     runtime.db.create_user("pilot", "PilotPassword123!", role="member")
     member_client = TestClient(app)

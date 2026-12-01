@@ -20,7 +20,7 @@ use super::quicklz::Qlz;
 
 const MAX_OUT_PACKET_SIZE: usize = 500;
 const RECEIVE_PACKET_WINDOW_SIZE: u32 = 1024;
-const PING_INTERVAL_MS: u64 = 5000;
+const PING_INTERVAL_MS: u64 = 1000;
 const PACKET_TIMEOUT_MS: u64 = 60000;
 const MAX_RETRY_INTERVAL_MS: u64 = 1000;
 const HEADER_SIZE: usize = 5;
@@ -524,7 +524,9 @@ async fn bg_task(
 
     match init1_result {
         Ok(Some(bytes)) => {
-            if socket.send(&bytes).await.is_err() {
+            // Same libc send as voice and the later control packets. Tokio's
+            // send().await stops waking after another thread writes this fd.
+            if !udp_send(socket.as_raw_fd(), &bytes) {
                 let mut c = core.lock().unwrap();
                 trigger_close(
                     &mut *c,
@@ -549,7 +551,9 @@ async fn bg_task(
     // Voice used to wait until this task was polled. A dedicated thread writes
     // the datagram as soon as it is queued. libc::send skips tokio's readiness
     // cache, which would report WouldBlock forever from a thread that never
-    // polls writable().
+    // polls writable(). Pings, acks, and resends have to use that same send.
+    // socket.send().await on this task wedged once voice started, the server
+    // saw no pings, and it dropped the client (idle / resend / ping timeout).
     let send_fd = socket.as_raw_fd();
     let send_socket = Arc::clone(&socket);
     let stop_send = Arc::new(AtomicBool::new(false));
@@ -591,7 +595,7 @@ async fn bg_task(
                     (p, wc)
                 };
                 for bytes in pending {
-                    let _ = socket.send(&bytes).await;
+                    let _ = udp_send(send_fd, &bytes);
                 }
                 if was_closed {
                     break;
@@ -609,7 +613,7 @@ async fn bg_task(
                             PacketType::Ping, vec![], PacketFlags::Unencrypted, false,
                         )
                     };
-                    let _ = socket.send(&bytes).await;
+                    let _ = udp_send(send_fd, &bytes);
                 }
             }
             _ = resend_interval.tick() => {
@@ -621,7 +625,7 @@ async fn bg_task(
                     c.pending_sends.drain(..).collect()
                 };
                 for bytes in pending {
-                    let _ = socket.send(&bytes).await;
+                    let _ = udp_send(send_fd, &bytes);
                 }
             }
         }
@@ -854,7 +858,26 @@ fn handle_command_window_and_ack(c: &mut HandlerCore, p: &Packet, dummy_used: bo
 fn send_ack(c: &mut HandlerCore, packet_id: u16, ack_type: PacketType, dummy_used: bool) {
     let mut ack_data = vec![0u8; 2];
     ack_data[..2].copy_from_slice(&packet_id.to_be_bytes());
-    let bytes = c.build_and_track_packet(ack_type, ack_data, 0, dummy_used);
+    // The TS6 server accepts the same unencrypted ack the official client
+    // sends (type 0x86, fake MAC, plaintext command id). An encrypted ack
+    // (type 0x06) is ignored, the command is resent, and the client is dropped.
+    let mut bytes = c.build_and_track_packet(
+        ack_type,
+        ack_data,
+        PacketFlags::Unencrypted,
+        dummy_used,
+    );
+    // Handshake acks stay on the encrypted init path. Once the session key
+    // exists, force the on-wire bytes. build_and_track is supposed to do this
+    // from PacketFlags::Unencrypted, but the live session was still emitting
+    // 0x06 and the server was dropping it.
+    if c.crypt.crypto_init_complete && bytes.len() >= 15 && c.crypt.fake_signature.len() >= 8 {
+        bytes[..8].copy_from_slice(&c.crypt.fake_signature[..8]);
+        bytes[12] = (ack_type as u8) | PacketFlags::Unencrypted;
+        let be = packet_id.to_be_bytes();
+        bytes[13] = be[0];
+        bytes[14] = be[1];
+    }
     c.queue_send(bytes);
 }
 

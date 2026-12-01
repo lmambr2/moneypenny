@@ -521,6 +521,24 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         )
         updated.radio.station_name = str(form.get("radio_station_name") or updated.radio.station_name).strip()
         updated.radio.harmonic_mixing = form.get("radio_harmonic_mixing") == "on"
+        if "radio_genre_filter" in form:
+            updated.radio.genre_filter = [
+                g.strip() for g in str(form.get("radio_genre_filter") or "").split(",") if g.strip()
+            ]
+        if "radio_mood_filter" in form:
+            updated.radio.mood_filter = [
+                m.strip() for m in str(form.get("radio_mood_filter") or "").split(",") if m.strip()
+            ]
+        if "radio_bpm_min" in form:
+            raw_min = str(form.get("radio_bpm_min") or "").strip()
+            updated.radio.bpm_min = float(raw_min) if raw_min else None
+        if "radio_bpm_max" in form:
+            raw_max = str(form.get("radio_bpm_max") or "").strip()
+            updated.radio.bpm_max = float(raw_max) if raw_max else None
+        if "radio_bumper_topics" in form:
+            updated.radio.bumper_topics = [
+                t.strip() for t in str(form.get("radio_bumper_topics") or "").split(",") if t.strip()
+            ]
         updated.roast.enabled = form.get("roast_enabled") == "on"
         updated.mcp.enabled = form.get("mcp_enabled") == "on"
         ver = runtime.reload_settings(updated)

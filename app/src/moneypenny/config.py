@@ -142,6 +142,11 @@ class RadioSettings(BaseModel):
     min_artist_repeat_tracks: int = Field(default=4, ge=0, le=50)
     station_name: str = "Moneypenny Ops Radio"
     icecast_url: str = ""
+    genre_filter: list[str] = Field(default_factory=list)
+    mood_filter: list[str] = Field(default_factory=list)
+    bpm_min: float | None = Field(default=None, ge=30.0, le=300.0)
+    bpm_max: float | None = Field(default=None, ge=30.0, le=300.0)
+    bumper_topics: list[str] = Field(default_factory=list)
 
 
 class RightsRule(BaseModel):

@@ -17,6 +17,7 @@ pub fn parse_i10(s: &str) -> i32 {
     s.parse().unwrap_or(0)
 }
 
+#[allow(dead_code)]
 pub fn is_auto_nickname_match(expected: &str, actual: &str) -> bool {
     if actual == expected {
         return true;
@@ -28,6 +29,28 @@ pub fn is_auto_nickname_match(expected: &str, actual: &str) -> bool {
     // falls on a non-char boundary (defensive; starts_with guarantees validity).
     let suffix = actual.get(expected.len()..).unwrap_or("");
     suffix.chars().all(|c| c.is_ascii_digit()) && !suffix.is_empty()
+}
+
+/// `notifycliententerview` is this connection, so its id may be written onto
+/// outgoing packets.
+///
+/// A second login is renamed `Nick1`. Treating that suffix as ourselves copied
+/// the other client's id into pongs and acks, and the server dropped the real
+/// session. Identity wins when the server sent one. With no identity, only the
+/// id from `initserver` is ours.
+pub fn should_adopt_entered_client(
+    our_clid: i32,
+    our_uid: &str,
+    entered_id: i32,
+    entered_uid: &str,
+) -> bool {
+    if entered_id == 0 {
+        return false;
+    }
+    if !entered_uid.is_empty() {
+        return !our_uid.is_empty() && entered_uid == our_uid;
+    }
+    our_clid != 0 && entered_id == our_clid
 }
 
 pub fn split_command_rows(line: &str) -> Vec<String> {
@@ -91,6 +114,19 @@ mod tests {
         assert!(is_auto_nickname_match("user", "user42"));
         assert!(!is_auto_nickname_match("user", "usera"));
         assert!(!is_auto_nickname_match("user", "other"));
+    }
+
+    #[test]
+    fn test_should_adopt_entered_client() {
+        // Another Moneypenny1, different identity. Do not take their id.
+        assert!(!should_adopt_entered_client(41, "uid-us", 42, "uid-other"));
+        // Our own enter view, including a server-renamed row, carries our uid.
+        assert!(should_adopt_entered_client(41, "uid-us", 41, "uid-us"));
+        assert!(should_adopt_entered_client(0, "uid-us", 41, "uid-us"));
+        // No uid in the packet: keep the id initserver already assigned.
+        assert!(should_adopt_entered_client(41, "uid-us", 41, ""));
+        assert!(!should_adopt_entered_client(41, "uid-us", 42, ""));
+        assert!(!should_adopt_entered_client(41, "uid-us", 0, "uid-us"));
     }
 
     #[test]

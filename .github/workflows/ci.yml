@@ -33,8 +33,10 @@ jobs:
           key: ${{ runner.os }}-media-cargo-${{ hashFiles('media/Cargo.toml', 'media/Cargo.lock') }}
       - name: Clippy (-D warnings)
         run: cargo clippy --manifest-path media/Cargo.toml --all-targets -- -D warnings
-      - name: Rust unit tests
-        run: cargo test --manifest-path media/Cargo.toml
+      - name: Rust unit tests (tsclient-rs + moneypenny-media)
+        run: |
+          cargo test --manifest-path media/Cargo.toml -p tsclient-rs
+          cargo test --manifest-path media/Cargo.toml
 
   python-app:
     name: python app (ruff + pytest + live Rust IPC)
