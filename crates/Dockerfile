@@ -2,7 +2,7 @@
 # Build from repo root: docker build -f crates/Dockerfile .
 # Sidecars (Ollama, Whisper, Piper, TurboVec, MemPalace, stream bridges) stay out of process.
 
-FROM node:22.23.5-bookworm-slim AS web-builder
+FROM node:26.14.0-bookworm-slim AS web-builder
 WORKDIR /web
 COPY bot/web/package.json bot/web/package-lock.json ./
 RUN npm ci
