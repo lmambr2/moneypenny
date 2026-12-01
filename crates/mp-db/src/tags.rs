@@ -370,9 +370,10 @@ impl TagStore<'_> {
         Ok(keys)
     }
 
-    /// Phrase match on genre, subgenre, or mood. Tokens shorter than 3 characters
-    /// and filler words are dropped, so "lo-fi beats" matches nothing and the
-    /// caller falls through to a filename search. Bumper rows are excluded.
+    /// Phrase match on genre, subgenre, or mood. Every token has to hit one of
+    /// those fields. Tokens shorter than 3 characters and filler words are
+    /// dropped, so "lo-fi beats" matches nothing and the caller falls through
+    /// to a filename search. Bumper rows are excluded.
     pub fn keys_for_phrase(&self, query: &str, limit: usize) -> Result<Vec<String>> {
         self.phrase_keys(query, limit.min(80), false)
     }
@@ -406,9 +407,12 @@ impl TagStore<'_> {
             }
             params.push(rusqlite::types::Value::Integer(cap as i64));
             let order = if random { " ORDER BY RANDOM()" } else { "" };
+            // Every token must hit. OR-ing them made "classic christmas" match
+            // every Classical row, and "soundtrack" inside a longer phrase match
+            // every soundtrack.
             let sql = format!(
                 "SELECT track_key FROM track_tags WHERE bumper = 0 AND ({}){order} LIMIT ?",
-                clauses.join(" OR ")
+                clauses.join(" AND ")
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
@@ -682,12 +686,56 @@ mod tests {
             )
             .unwrap();
 
+        db.tags()
+            .upsert("hard", &tags("Hard Rock"), TagSource::Embedded)
+            .unwrap();
+        db.tags()
+            .upsert("classical", &tags("Classical"), TagSource::Embedded)
+            .unwrap();
+        db.tags()
+            .upsert("xmas", &tags("Christmas"), TagSource::Embedded)
+            .unwrap();
+        db.tags()
+            .upsert(
+                "classic-xmas",
+                &TrackTags {
+                    genre: Some("Christmas".into()),
+                    subgenre: Some("Classic".into()),
+                    ..Default::default()
+                },
+                TagSource::Embedded,
+            )
+            .unwrap();
+
         let rock = db.tags().keys_for_phrase("hard rock", 30).unwrap();
-        assert!(rock.contains(&"rock1".to_string()), "{rock:?}");
+        assert!(rock.contains(&"hard".to_string()), "{rock:?}");
+        assert!(
+            !rock.contains(&"rock1".to_string()),
+            "a second token must not pull every Rock row: {rock:?}"
+        );
         assert!(!rock.contains(&"jingle".to_string()), "{rock:?}");
         assert_eq!(
             db.tags().keys_for_phrase("soundtrack", 30).unwrap(),
             vec!["snd".to_string()]
+        );
+        let classic_xmas = db.tags().keys_for_phrase("classic christmas", 30).unwrap();
+        assert!(
+            classic_xmas.contains(&"classic-xmas".to_string()),
+            "{classic_xmas:?}"
+        );
+        assert!(
+            !classic_xmas.contains(&"classical".to_string()),
+            "classical must not match classic christmas: {classic_xmas:?}"
+        );
+        assert!(
+            !classic_xmas.contains(&"xmas".to_string()),
+            "christmas alone must not match classic christmas: {classic_xmas:?}"
+        );
+        let mut christmas = db.tags().keys_for_phrase("christmas", 30).unwrap();
+        christmas.sort();
+        assert_eq!(
+            christmas,
+            vec!["classic-xmas".to_string(), "xmas".to_string()]
         );
         assert!(
             db.tags()

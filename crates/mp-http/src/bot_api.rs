@@ -237,9 +237,10 @@ pub async fn settings_post(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     if let Some(kbps) = body.get("musicOpusBitrateKbps").and_then(|v| v.as_i64())
-        && let Some(station) = st.station.as_ref() {
-            station.player.set_bitrate_kbps(kbps as i32);
-        }
+        && let Some(station) = st.station.as_ref()
+    {
+        station.player.set_bitrate_kbps(kbps as i32);
+    }
     if let Some(on) = body.get("autoFollowEnabled").and_then(|v| v.as_bool()) {
         st.follow.set_enabled(on);
     }
@@ -258,21 +259,25 @@ pub async fn settings_post(
         st.sc_org.set_name(s.trim().to_string());
     }
     if let Some(on) = body.get("youtubeSaveEnabled").and_then(|v| v.as_bool())
-        && let Some(station) = st.station.as_ref() {
-            station.set_youtube_save_enabled(on);
-        }
+        && let Some(station) = st.station.as_ref()
+    {
+        station.set_youtube_save_enabled(on);
+    }
     if let Some(rag) = st.rag.as_ref()
-        && let Some(v) = body.get("mempalaceEnabled").and_then(|v| v.as_bool()) {
-            rag.set_mempalace_enabled(v);
-        }
+        && let Some(v) = body.get("mempalaceEnabled").and_then(|v| v.as_bool())
+    {
+        rag.set_mempalace_enabled(v);
+    }
     if let Some(v) = body.get("rights")
-        && !v.is_null() && mp_rights::parse_rights_config(v).is_none() {
-            return Json(json!({
-                "ok": false,
-                "error": "rights JSON is invalid",
-                "code": "VALIDATION_ERROR"
-            }));
-        }
+        && !v.is_null()
+        && mp_rights::parse_rights_config(v).is_none()
+    {
+        return Json(json!({
+            "ok": false,
+            "error": "rights JSON is invalid",
+            "code": "VALIDATION_ERROR"
+        }));
+    }
     if body.get("llmEnabled").is_some()
         || body.get("llmUrl").is_some()
         || body.get("llmModel").is_some()
@@ -339,14 +344,12 @@ pub async fn settings_post(
             }
         }
     }
+    let mut restock_radio = false;
     if let Some(v) = body.get("radio") {
         match patch_radio(&st.radio.config(), v) {
             Ok(next) => {
-                let on = next.enabled;
+                restock_radio = next.enabled;
                 st.radio.apply(next);
-                if on {
-                    let _ = st.radio.program_active();
-                }
             }
             Err(msg) => {
                 return Json(json!({ "ok": false, "error": msg, "code": "VALIDATION_ERROR" }));
@@ -428,6 +431,15 @@ pub async fn settings_post(
             "error": format!("failed to write config.json: {e}"),
             "code": "CONFIG_WRITE"
         }));
+    }
+    // YouTube metadata for every seed can take a minute. The settings response
+    // used to wait on that search, so the dashboard sat on Saving and got
+    // clicked again. Restock after the write, off this request.
+    if restock_radio {
+        let radio = std::sync::Arc::clone(&st.radio);
+        tokio::task::spawn_blocking(move || {
+            let _ = radio.program_active();
+        });
     }
     Json(json!({ "ok": true }))
 }
@@ -519,6 +531,9 @@ fn patch_radio(prev: &mp_config::RadioConfig, v: &Value) -> Result<mp_config::Ra
     }
     let mut base = serde_json::to_value(prev).map_err(|e| e.to_string())?;
     mp_config::merge_json_objects(&mut base, v);
+    // A posted profile is the whole editor state. Deep-merge kept a cleared
+    // mood or BPM filter, so the dashboard save looked like it did not stick.
+    replace_posted_profile_blocks(&mut base, v);
     let mut next: mp_config::RadioConfig =
         serde_json::from_value(base).map_err(|e| format!("radio: {e}"))?;
     if next.active_profile.trim().is_empty() {
@@ -528,6 +543,42 @@ fn patch_radio(prev: &mp_config::RadioConfig, v: &Value) -> Result<mp_config::Ra
         return Err("radio.speechVolumePct must be 0–100".into());
     }
     Ok(next)
+}
+
+/// `select` and `bumper` replace. Missing keys are removed. Other profile
+/// fields still deep-merge, and profiles the body does not mention stay.
+fn replace_posted_profile_blocks(base: &mut Value, patch: &Value) {
+    let Some(posted) = patch.get("profiles").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let Some(dst) = base.get_mut("profiles").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    for (name, profile) in posted {
+        let Some(slot) = dst.get_mut(name).and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        if let Some(music) = profile.get("music").and_then(|v| v.as_object()) {
+            if let Some(slot_music) = slot.get_mut("music").and_then(|v| v.as_object_mut()) {
+                match music.get("select").filter(|s| !s.is_null()) {
+                    Some(sel) => {
+                        slot_music.insert("select".to_string(), sel.clone());
+                    }
+                    None => {
+                        slot_music.remove("select");
+                    }
+                }
+            }
+        }
+        match profile.get("bumper").filter(|b| !b.is_null()) {
+            Some(bumper) => {
+                slot.insert("bumper".to_string(), bumper.clone());
+            }
+            None => {
+                slot.remove("bumper");
+            }
+        }
+    }
 }
 
 /// Copy the fields Settings posted onto the live config snapshot.
@@ -916,5 +967,62 @@ mod tests {
         assert_eq!(select.bpm_max, Some(110.0));
         assert_eq!(select.mood, vec!["calm".to_string()]);
         assert!(patch_radio(&prev, &json!({ "speechVolumePct": 140 })).is_err());
+    }
+
+    #[test]
+    fn radio_patch_drops_a_select_the_editor_cleared() {
+        let seeded = patch_radio(
+            &RadioConfig::default(),
+            &json!({
+                "profiles": {
+                    "focus": {
+                        "name": "focus",
+                        "music": {
+                            "seedQueries": ["ambient"],
+                            "select": { "bpmMax": 110, "mood": ["calm"] }
+                        },
+                        "bumper": { "topics": ["ops"], "tone": "dry" }
+                    }
+                }
+            }),
+        )
+        .expect("seed");
+        let cleared = patch_radio(
+            &seeded,
+            &json!({
+                "profiles": {
+                    "focus": {
+                        "name": "focus",
+                        "music": { "seedQueries": ["christmas"] }
+                    }
+                }
+            }),
+        )
+        .expect("clear");
+        assert!(cleared.profiles.contains_key("lobby"));
+        let music = &cleared.profiles["focus"].music;
+        assert!(music.select.is_none(), "{music:?}");
+        assert_eq!(music.seed_queries, vec!["christmas".to_string()]);
+        assert!(cleared.profiles["focus"].bumper.topics.is_empty());
+
+        let bpm_only = patch_radio(
+            &seeded,
+            &json!({
+                "profiles": {
+                    "focus": {
+                        "music": { "select": { "bpmMax": 90 } },
+                        "bumper": { "topics": ["carols"], "tone": "dry" }
+                    }
+                }
+            }),
+        )
+        .expect("bpm");
+        let select = bpm_only.profiles["focus"].music.select.as_ref().unwrap();
+        assert!(select.mood.is_empty(), "{select:?}");
+        assert_eq!(select.bpm_max, Some(90.0));
+        assert_eq!(
+            bpm_only.profiles["focus"].bumper.topics,
+            vec!["carols".to_string()]
+        );
     }
 }
