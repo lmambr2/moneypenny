@@ -121,11 +121,9 @@ pub struct EAX {
 
 impl EAX {
     pub fn new(key: &[u8]) -> Result<Self, Error> {
-        if key.len() != BLOCK_SIZE {
-            return Err(Error::Teamspeak("EAX requires a 16-byte key".into()));
-        }
-        let mut k = [0u8; BLOCK_SIZE];
-        k.copy_from_slice(key);
+        let k: [u8; BLOCK_SIZE] = key
+            .try_into()
+            .map_err(|_| Error::Teamspeak("EAX requires a 16-byte key".into()))?;
         Ok(Self { key: k })
     }
 

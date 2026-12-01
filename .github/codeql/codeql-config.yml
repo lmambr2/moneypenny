@@ -1,0 +1,4 @@
+name: "Moneypenny v2 CodeQL config"
+paths-ignore:
+  - media/vendor
+  - media/vendor/**
