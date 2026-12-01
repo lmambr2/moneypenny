@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Console — Moneypenny v2{% endblock %}
+{% block content %}
+<div hx-ext="sse" sse-connect="/events">
+  <div class="grid">
+    <div sse-swap="none" hx-get="/partials/player" hx-trigger="sse:player" hx-target="#player-card" hx-swap="outerHTML">
+      {% include "partials/player_card.html" %}
+    </div>
+
+    <div class="card">
+      <h2>Command Terminal</h2>
+      <p class="muted">Executes through the exact same rank-gated deterministic router as TeamSpeak chat.</p>
+      <form hx-post="/actions/command" hx-target="#cmd-out" hx-swap="innerHTML" class="row" style="margin-bottom:0.75rem">
+        <input name="command" placeholder="!status, !ask ..., !refine quantanium 32 dinyx, !ships..." style="flex:1">
+        <button type="submit" class="primary">Run</button>
+      </form>
+      <div id="cmd-out"></div>
+
+      <h3 style="margin-top:1rem">Recent Activity</h3>
+      <ul class="log-list">
+        {% for item in activity %}
+        <li><span class="badge">{{ item.kind }}</span> {{ item.msg }}</li>
+        {% else %}
+        <li class="muted">No events logged yet.</li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Recent Play History</h2>
+    <table>
+      <thead><tr><th>Track</th><th>Artist</th><th>Platform</th><th>Played</th></tr></thead>
+      <tbody>
+        {% for row in history %}
+        <tr>
+          <td>{{ row.song_name }}</td>
+          <td class="muted">{{ row.artist }}</td>
+          <td><span class="badge">{{ row.platform }}</span></td>
+          <td class="mono muted">{{ row.played_at }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">No playback history yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

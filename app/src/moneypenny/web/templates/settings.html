@@ -1,0 +1,207 @@
+{% extends "base.html" %}
+{% block title %}Settings — Moneypenny v2{% endblock %}
+{% block content %}
+<div x-data="{ tab: 'runtime' }">
+  <div class="row" style="margin-bottom:1rem">
+    <button @click="tab = 'runtime'" :class="tab === 'runtime' ? 'primary' : ''">Runtime &amp; AI</button>
+    <button @click="tab = 'secrets'" :class="tab === 'secrets' ? 'primary' : ''">Secrets (systemd)</button>
+    {% if is_admin %}<button @click="tab = 'users'" :class="tab === 'users' ? 'primary' : ''">Console Users</button>{% endif %}
+  </div>
+
+  <div id="settings-flash"></div>
+
+  <div x-show="tab === 'runtime'" class="card">
+    <h2>Typed Runtime Settings (SQLite · Hot-Reload)</h2>
+    {% if not is_admin %}<p class="muted">Read-only view (admin role required to modify settings).</p>{% endif %}
+    <form hx-post="/actions/settings/save" hx-target="#settings-flash" class="stack">
+      <div class="grid">
+        <div>
+          <label>Bot Nickname</label>
+          <input name="bot_nickname" value="{{ cfg.bot_nickname }}">
+        </div>
+        <div>
+          <label>Default Volume (0–100)</label>
+          <input name="default_volume" type="number" min="0" max="100" value="{{ cfg.default_volume | int }}">
+        </div>
+        <div>
+          <label>LLM Backend</label>
+          <select name="llm_backend">
+            {% for opt in ['auto', 'ollama', 'llama_server'] %}
+            <option value="{{ opt }}" {{ 'selected' if cfg.llm.backend == opt else '' }}>{{ opt }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label>Primary LLM URL (/v1)</label>
+          <input name="llm_primary_url" value="{{ cfg.llm.primary_url }}">
+        </div>
+        <div>
+          <label>Primary LLM Model</label>
+          <input name="llm_primary_model" value="{{ cfg.llm.primary_model }}">
+        </div>
+        <div>
+          <label>Analyst 31B Model</label>
+          <input name="llm_analyst_model" value="{{ cfg.llm.analyst_model }}">
+        </div>
+        <div>
+          <label>Embeddings URL (/v1)</label>
+          <input name="llm_embedding_url" value="{{ cfg.llm.embedding_url }}">
+        </div>
+        <div>
+          <label>Embedding Model</label>
+          <input name="llm_embedding_model" value="{{ cfg.llm.embedding_model }}">
+        </div>
+        <div>
+          <label>Optional Rerank URL (llama-server /rerank)</label>
+          <input name="llm_rerank_url" value="{{ cfg.llm.rerank_url }}">
+        </div>
+        <div>
+          <label>Voice Pipeline Mode</label>
+          <select name="voice_mode">
+            {% for opt in ['off', 'cascaded', 'duplex'] %}
+            <option value="{{ opt }}" {{ 'selected' if cfg.voice.mode == opt else '' }}>{{ opt }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label>Whisper Server URL (Quadlet)</label>
+          <input name="voice_whisper_url" value="{{ cfg.voice.whisper_url }}">
+        </div>
+        <div>
+          <label>Voice Duck Volume (%)</label>
+          <input name="voice_duck_volume" type="number" min="0" max="100" value="{{ cfg.voice.duck_volume | int }}">
+        </div>
+        <div>
+          <label>Radio Station Name</label>
+          <input name="radio_station_name" value="{{ cfg.radio.station_name }}">
+        </div>
+        <div>
+          <label>Radio Genre Filter (comma-separated, blank to clear)</label>
+          <input name="radio_genre_filter" value="{{ cfg.radio.genre_filter | join(', ') }}">
+        </div>
+        <div>
+          <label>Radio Mood Filter (comma-separated, blank to clear)</label>
+          <input name="radio_mood_filter" value="{{ cfg.radio.mood_filter | join(', ') }}">
+        </div>
+        <div>
+          <label>Radio BPM Min (blank to clear)</label>
+          <input name="radio_bpm_min" type="number" min="30" max="300" value="{{ cfg.radio.bpm_min if cfg.radio.bpm_min is not none else '' }}">
+        </div>
+        <div>
+          <label>Radio BPM Max (blank to clear)</label>
+          <input name="radio_bpm_max" type="number" min="30" max="300" value="{{ cfg.radio.bpm_max if cfg.radio.bpm_max is not none else '' }}">
+        </div>
+        <div>
+          <label>Radio Bumper Topics (comma-separated, blank to clear)</label>
+          <input name="radio_bumper_topics" value="{{ cfg.radio.bumper_topics | join(', ') }}">
+        </div>
+        <div>
+          <label>Rights Admin UIDs (comma-separated)</label>
+          <input name="rights_admin_uids" value="{{ cfg.rights.admin_uids | join(', ') }}">
+        </div>
+        <div>
+          <label>Rights Admin Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_admin_server_groups" value="{{ cfg.rights.admin_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>Rights Analyst Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_analyst_server_groups" value="{{ cfg.rights.analyst_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>Rights DJ Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_dj_server_groups" value="{{ cfg.rights.dj_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>Rights Member Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_member_server_groups" value="{{ cfg.rights.member_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>Doctrine Org Group IDs (sgid, comma-separated)</label>
+          <input name="rights_class_org_groups" value="{{ cfg.rights.classification_groups.get('org', []) | join(', ') }}">
+        </div>
+        <div>
+          <label>Doctrine Restricted Group IDs (sgid, comma-separated)</label>
+          <input name="rights_class_restricted_groups" value="{{ cfg.rights.classification_groups.get('restricted', []) | join(', ') }}">
+        </div>
+        <div>
+          <label>Doctrine Classified Group IDs (sgid, comma-separated)</label>
+          <input name="rights_class_classified_groups" value="{{ cfg.rights.classification_groups.get('classified', []) | join(', ') }}">
+        </div>
+      </div>
+
+      <input type="hidden" name="radio_enabled_present" value="1">
+      <div class="row" style="gap:1.25rem;margin-top:0.5rem">
+        <label class="row"><input type="checkbox" name="llm_enabled" {{ 'checked' if cfg.llm.enabled else '' }} style="width:auto"> LLM Enabled</label>
+        <label class="row"><input type="checkbox" name="llm_analyst_enabled" {{ 'checked' if cfg.llm.analyst_enabled else '' }} style="width:auto"> 31B Analyst</label>
+        <label class="row"><input type="checkbox" name="llm_cache_prompt" {{ 'checked' if cfg.llm.cache_prompt else '' }} style="width:auto"> KV Prefix Cache</label>
+        <label class="row"><input type="checkbox" name="radio_enabled" {{ 'checked' if cfg.radio.enabled else '' }} style="width:auto"> Radio Enabled</label>
+        <label class="row"><input type="checkbox" name="radio_harmonic_mixing" {{ 'checked' if cfg.radio.harmonic_mixing else '' }} style="width:auto"> Harmonic Radio</label>
+        <label class="row"><input type="checkbox" name="roast_enabled" {{ 'checked' if cfg.roast.enabled else '' }} style="width:auto"> Roast</label>
+        <label class="row"><input type="checkbox" name="mcp_enabled" {{ 'checked' if cfg.mcp.enabled else '' }} style="width:auto"> MCP (/mcp)</label>
+      </div>
+
+      {% if is_admin %}
+      <button type="submit" class="primary" style="width:fit-content">Save &amp; Hot-Reload</button>
+      {% endif %}
+    </form>
+  </div>
+
+  <div x-show="tab === 'secrets'" class="card">
+    <h2>Secrets Status (Read-Only)</h2>
+    <p class="muted">Secrets live exclusively in <code>~/.config/moneypenny/secrets.env</code> or systemd <code>LoadCredential</code> — never stored in SQLite or editable over HTTP.</p>
+    <table>
+      <thead><tr><th>Credential</th><th>Status</th></tr></thead>
+      <tbody>
+        {% for k, configured in secrets_status.items() %}
+        <tr>
+          <td class="mono">{{ k }}</td>
+          <td><span class="badge {{ 'ok' if configured else 'warn' }}">{{ 'Configured via systemd' if configured else 'Not set' }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if is_admin %}
+  <div x-show="tab === 'users'" class="card">
+    <h2>Operator Console Accounts</h2>
+    <p class="muted">Admin-created only (no public registration). TeamSpeak nickname linking uses strict exact match.</p>
+    <form method="post" action="/actions/users/create" class="grid" style="margin-bottom:1rem">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input name="username" placeholder="Username" required minlength="2">
+      <input name="password" type="password" placeholder="Password (min 8 chars)" required minlength="8">
+      <select name="role">
+        <option value="member">member</option>
+        <option value="dj">dj</option>
+        <option value="analyst">analyst</option>
+        <option value="admin">admin</option>
+      </select>
+      <input name="ts_nickname" placeholder="Exact TS nickname (optional)">
+      <button type="submit" class="primary">Create User</button>
+    </form>
+    <table>
+      <thead><tr><th>Username</th><th>Role</th><th>Linked TS Nickname</th><th>Action</th></tr></thead>
+      <tbody>
+        {% for u in users %}
+        <tr>
+          <td>{{ u.username }}</td>
+          <td><span class="badge">{{ u.role }}</span></td>
+          <td class="mono">{{ u.ts_nickname or '—' }}</td>
+          <td>
+            {% if u.id != user.user_id %}
+            <form method="post" action="/actions/users/{{ u.id }}/delete" style="margin:0">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="danger">Delete</button>
+            </form>
+            {% else %}
+            <span class="muted">current</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

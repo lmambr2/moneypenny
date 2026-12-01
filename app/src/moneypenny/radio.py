@@ -1,0 +1,193 @@
+"""Autonomous Radio Director: Camelot harmonic rotation, format clock, and live bumpers."""
+
+from __future__ import annotations
+
+import random
+from collections import deque
+from typing import Any
+
+from moneypenny.config import RadioSettings
+from moneypenny.db.store import Database
+from moneypenny.music import LocalLibrary, MusicController, Track
+
+# Camelot wheel mapping for harmonic transitions (key_name -> (number 1..12, letter 'A'|'B'))
+_CAMELOT: dict[str, tuple[int, str]] = {
+    "ab minor": (1, "A"),
+    "g# minor": (1, "A"),
+    "b major": (1, "B"),
+    "eb minor": (2, "A"),
+    "d# minor": (2, "A"),
+    "f# major": (2, "B"),
+    "gb major": (2, "B"),
+    "bb minor": (3, "A"),
+    "a# minor": (3, "A"),
+    "db major": (3, "B"),
+    "c# major": (3, "B"),
+    "f minor": (4, "A"),
+    "ab major": (4, "B"),
+    "g# major": (4, "B"),
+    "c minor": (5, "A"),
+    "eb major": (5, "B"),
+    "d# major": (5, "B"),
+    "g minor": (6, "A"),
+    "bb major": (6, "B"),
+    "a# major": (6, "B"),
+    "d minor": (7, "A"),
+    "f major": (7, "B"),
+    "a minor": (8, "A"),
+    "c major": (8, "B"),
+    "e minor": (9, "A"),
+    "g major": (9, "B"),
+    "b minor": (10, "A"),
+    "d major": (10, "B"),
+    "f# minor": (11, "A"),
+    "gb minor": (11, "A"),
+    "a major": (11, "B"),
+    "c# minor": (12, "A"),
+    "db minor": (12, "A"),
+    "e major": (12, "B"),
+}
+
+
+def to_camelot(musical_key: str | None, scale: str | None = None) -> tuple[int, str] | None:
+    if not musical_key:
+        return None
+    k = musical_key.strip().lower()
+    if len(k) >= 2 and k[-1] in ("a", "b") and k[:-1].isdigit():
+        num = int(k[:-1])
+        if 1 <= num <= 12:
+            return num, k[-1].upper()
+    combined = f"{k} {(scale or 'major').strip().lower()}".strip()
+    return _CAMELOT.get(combined) or _CAMELOT.get(k)
+
+
+def harmonic_compatibility(cur_key: tuple[int, str] | None, cand_key: tuple[int, str] | None) -> float:
+    """Return 1.0 for exact/adjacent Camelot wheel match, 0.4 for energy boost, 0.0 otherwise."""
+    if not cur_key or not cand_key:
+        return 0.0
+    n1, m1 = cur_key
+    n2, m2 = cand_key
+    if n1 == n2 and m1 == m2:
+        return 1.0
+    if n1 == n2 and m1 != m2:
+        return 0.9  # relative major/minor
+    dist = min((n2 - n1) % 12, (n1 - n2) % 12)
+    if m1 == m2 and dist == 1:
+        return 1.0  # +/- 1 step on Camelot wheel
+    if m1 == m2 and dist == 2:
+        return 0.4  # energy boost
+    return 0.0
+
+
+class RadioDirector:
+    """Format clock + smart/harmonic rotation + Bus B bumper announcer."""
+
+    def __init__(
+        self,
+        db: Database,
+        library: LocalLibrary,
+        music: MusicController,
+        settings: RadioSettings,
+        speak_callback: Any | None = None,
+    ) -> None:
+        self.db = db
+        self.library = library
+        self.music = music
+        self.settings = settings
+        self.speak_callback = speak_callback
+        self.enabled: bool = settings.enabled
+        self.tracks_since_bumper: int = 0
+        self._recent_keys: deque[str] = deque(maxlen=25)
+        self._recent_artists: deque[str] = deque(maxlen=max(1, settings.min_artist_repeat_tracks))
+        self._last_camelot: tuple[int, str] | None = None
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "station_name": self.settings.station_name,
+            "harmonic_mixing": self.settings.harmonic_mixing,
+            "bumper_every_n_tracks": self.settings.bumper_every_n_tracks,
+            "tracks_since_bumper": self.tracks_since_bumper,
+            "library_count": len(self.library.tracks),
+        }
+
+    def pick_next_track(self) -> Track | None:
+        pool = [t for t in self.library.tracks if not self.db.is_blacklisted(t.track_key)]
+        if not pool:
+            return None
+
+        tags_by_key = {row["track_key"]: row for row in self.db.list_all_track_tags()}
+        scored: list[tuple[float, Track]] = []
+        recent_artists = {a.lower() for a in self._recent_artists if a}
+        want_genres = {g.strip().lower() for g in self.settings.genre_filter if g.strip()}
+        want_moods = {m.strip().lower() for m in self.settings.mood_filter if m.strip()}
+        bpm_min = self.settings.bpm_min
+        bpm_max = self.settings.bpm_max
+        has_filters = bool(want_genres or want_moods or bpm_min is not None or bpm_max is not None)
+
+        def _matches_filters(tags: dict[str, Any]) -> bool:
+            if want_genres:
+                g_hay = f"{tags.get('genre') or ''} {tags.get('subgenre') or ''}".lower()
+                if not any(g in g_hay for g in want_genres):
+                    return False
+            if want_moods:
+                m_hay = str(tags.get("mood") or "").lower()
+                if not any(m in m_hay for m in want_moods):
+                    return False
+            bpm = tags.get("bpm")
+            if bpm_min is not None and (bpm is None or float(bpm) < bpm_min):
+                return False
+            return not (bpm_max is not None and (bpm is None or float(bpm) > bpm_max))
+
+        for track in pool:
+            tags = tags_by_key.get(track.track_key) or {}
+            if tags.get("bumper"):
+                continue  # bumpers are scheduled separately by the format clock
+            if has_filters and not _matches_filters(tags):
+                continue
+            score = 1.0
+            if track.track_key in self._recent_keys:
+                score -= 0.85
+            if track.artist and track.artist.lower() in recent_artists:
+                score -= 0.65
+            rating_avg = tags.get("rating_avg")
+            if isinstance(rating_avg, (int, float)):
+                score += (float(rating_avg) - 3.0) * 0.25
+            if self.settings.harmonic_mixing and self._last_camelot:
+                cand_cam = to_camelot(tags.get("musical_key"), tags.get("key_scale"))
+                score += harmonic_compatibility(self._last_camelot, cand_cam) * 0.6
+            score += random.uniform(0.0, 0.35)
+            scored.append((score, track))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda pair: -pair[0])
+        chosen = scored[0][1]
+        self._recent_keys.append(chosen.track_key)
+        if chosen.artist:
+            self._recent_artists.append(chosen.artist)
+        tags = tags_by_key.get(chosen.track_key) or {}
+        self._last_camelot = to_camelot(tags.get("musical_key"), tags.get("key_scale"))
+        return chosen
+
+    async def on_player_idle(self) -> Track | None:
+        if not self.enabled or not self.settings.dead_air_fill:
+            return None
+        nxt = self.pick_next_track()
+        if nxt is None:
+            return None
+
+        self.tracks_since_bumper += 1
+        if self.tracks_since_bumper >= self.settings.bumper_every_n_tracks and self.speak_callback is not None:
+            self.tracks_since_bumper = 0
+            bumper = self._compose_bumper(nxt)
+            await self.speak_callback(bumper)
+
+        await self.music.enqueue(nxt, play_now=True)
+        return nxt
+
+    def _compose_bumper(self, upcoming: Track) -> str:
+        station = self.settings.station_name or "Moneypenny Ops Radio"
+        if upcoming.artist:
+            return f"You're tuned to {station}. Up next: {upcoming.title} by {upcoming.artist}."
+        return f"You're tuned to {station}. Coming up next: {upcoming.title}."

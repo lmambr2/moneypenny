@@ -1,0 +1,22 @@
+[Unit]
+Description=Moneypenny v2 Rust Media & TeamSpeak 6 Appliance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/media/storage/moneypenny
+EnvironmentFile=%h/.config/moneypenny/secrets.env
+Environment=RUST_LOG=moneypenny_media=info
+Environment=MEDIA_SOCKET_PATH=%t/moneypenny/media.sock
+RuntimeDirectory=moneypenny
+RuntimeDirectoryMode=0700
+ExecStart=/media/storage/moneypenny/media/target/release/moneypenny-media
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

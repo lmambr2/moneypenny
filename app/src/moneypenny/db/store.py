@@ -1,0 +1,1047 @@
+"""Thread-safe SQLite database store for Moneypenny v2.
+
+All queries are strictly parameterized. Passwords use Argon2id, with transparent
+verification & automatic rehash upgrade for bcrypt hashes migrated from v1.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import bcrypt
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+from moneypenny.config import AppSettings
+from moneypenny.db.hybrid import (
+    HybridHit,
+    cosine_top_k,
+    pack_vector,
+    rrf_merge,
+    sanitize_fts_query,
+)
+
+SCHEMA_VERSION = 2
+_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
+_ARGON2 = PasswordHasher()
+
+
+def _now_ts() -> int:
+    return int(time.time())
+
+
+def hash_password(password: str) -> str:
+    return _ARGON2.hash(password)
+
+
+def verify_password(password: str, stored_hash: str) -> tuple[bool, bool]:
+    """Verify password; returns `(ok, needs_rehash_to_argon2id)`."""
+    if stored_hash.startswith("$argon2"):
+        try:
+            _ARGON2.verify(stored_hash, password)
+            return True, _ARGON2.check_needs_rehash(stored_hash)
+        except VerifyMismatchError:
+            return False, False
+    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        ok = bcrypt.checkpw(password.encode("utf-8"), stored_hash.encode("utf-8"))
+        return ok, ok
+    return False, False
+
+
+class Database:
+    def __init__(self, path: Path | str, *, session_secret: str = "") -> None:
+        self.path = Path(path)
+        self._session_secret = session_secret
+        self._is_memory = str(path) == ":memory:"
+        if not self._is_memory:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name == "posix":
+                if self.path.parent.resolve() != Path(tempfile.gettempdir()).resolve():
+                    os.chmod(self.path.parent, 0o700)
+                if not self.path.exists():
+                    fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+                    os.close(fd)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+        self._chmod_db_files()
+
+    def _chmod_db_files(self) -> None:
+        if self._is_memory or os.name != "posix":
+            return
+        for candidate in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
+
+    def _hash_session_token(self, token: str) -> str:
+        if self._session_secret:
+            return hmac.new(
+                self._session_secret.encode("utf-8"),
+                token.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def _init_schema(self) -> None:
+        sql = _SCHEMA_PATH.read_text(encoding="utf-8")
+        with self._lock:
+            self._conn.executescript(sql)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (?, ?)",
+                (SCHEMA_VERSION, _now_ts()),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ── Settings (versioned typed JSON in SQLite; zero secrets) ──────────────
+
+    def get_settings(self) -> AppSettings:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data_json FROM settings WHERE key = ?",
+                ("app_settings",),
+            ).fetchone()
+        if row is None:
+            return AppSettings()
+        return AppSettings.model_validate_json(row["data_json"])
+
+    def save_settings(self, settings: AppSettings) -> int:
+        payload = settings.model_dump_json()
+        now = _now_ts()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT version FROM settings WHERE key = ?",
+                ("app_settings",),
+            ).fetchone()
+            next_ver = (int(row["version"]) + 1) if row else 1
+            self._conn.execute(
+                """
+                INSERT INTO settings(key, version, data_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    version = excluded.version,
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at
+                """,
+                ("app_settings", next_ver, payload, now),
+            )
+            self._conn.commit()
+            return next_ver
+
+    # ── Users, Auth, Sessions & Audit ────────────────────────────────────────
+
+    def count_users(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+            return int(row["n"])
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        role: str = "member",
+        ts_nickname: str | None = None,
+        actor_id: str | None = None,
+        actor_username: str | None = None,
+    ) -> dict[str, Any]:
+        uid = str(uuid.uuid4())
+        now = _now_ts()
+        pw_hash = hash_password(password)
+        ts_nick = ts_nickname.strip() if ts_nickname and ts_nickname.strip() else None
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO users(id, username, password_hash, role, ts_nickname, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (uid, username.strip(), pw_hash, role, ts_nick, now, now),
+            )
+            self._audit_unlocked(actor_id, actor_username, uid, username.strip(), f"create_user:{role}")
+            self._conn.commit()
+        return {
+            "id": uid,
+            "username": username.strip(),
+            "role": role,
+            "ts_nickname": ts_nick,
+            "created_at": now,
+        }
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, username, role, ts_nickname, created_at, updated_at FROM users ORDER BY username"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_user(self, user_id: str, *, actor_id: str | None = None, actor_username: str | None = None) -> bool:
+        with self._lock:
+            target = self._conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not target:
+                return False
+            self._conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self._audit_unlocked(actor_id, actor_username, user_id, target["username"], "delete_user")
+            self._conn.commit()
+            return True
+
+    def authenticate_user(self, username: str, password: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, username, password_hash, role, ts_nickname FROM users WHERE username = ?",
+                (username.strip(),),
+            ).fetchone()
+            if row is None:
+                return None
+            ok, needs_rehash = verify_password(password, row["password_hash"])
+            if not ok:
+                return None
+            if needs_rehash:
+                new_hash = hash_password(password)
+                self._conn.execute(
+                    "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                    (new_hash, _now_ts(), row["id"]),
+                )
+                self._conn.commit()
+            return {
+                "id": row["id"],
+                "username": row["username"],
+                "role": row["role"],
+                "ts_nickname": row["ts_nickname"],
+            }
+
+    def create_session(self, user_id: str, ttl_seconds: int = 86400 * 7) -> dict[str, Any]:
+        raw_token = secrets.token_urlsafe(32)
+        stored_id = self._hash_session_token(raw_token)
+        csrf = secrets.token_urlsafe(32)
+        now = _now_ts()
+        exp = now + ttl_seconds
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO sessions(id, user_id, csrf_token, created_at, expires_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (stored_id, user_id, csrf, now, exp, now),
+            )
+            self._conn.commit()
+        return {"id": raw_token, "user_id": user_id, "csrf_token": csrf, "expires_at": exp}
+
+    def get_session(self, session_token: str) -> dict[str, Any] | None:
+        stored_id = self._hash_session_token(session_token)
+        now = _now_ts()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT s.id AS session_id, s.csrf_token, s.expires_at,
+                       u.id AS user_id, u.username, u.role, u.ts_nickname
+                FROM sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.id = ?
+                """,
+                (stored_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if int(row["expires_at"]) <= now:
+                self._conn.execute("DELETE FROM sessions WHERE id = ?", (stored_id,))
+                self._conn.commit()
+                return None
+            self._conn.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now, stored_id))
+            self._conn.commit()
+            return dict(row)
+
+    def delete_session(self, session_id_or_token: str) -> None:
+        hashed = self._hash_session_token(session_id_or_token)
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM sessions WHERE id = ? OR id = ?",
+                (session_id_or_token, hashed),
+            )
+            self._conn.commit()
+
+    def _audit_unlocked(
+        self,
+        actor_id: str | None,
+        actor_username: str | None,
+        target_id: str | None,
+        target_username: str | None,
+        action: str,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO user_audit(timestamp, actor_id, actor_username, target_user_id, target_username, action)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (_now_ts(), actor_id, actor_username, target_id, target_username, action),
+        )
+
+    # ── Music, Playlists, Ratings, History, Blacklist ────────────────────────
+
+    def record_play(self, song_id: str, song_name: str, artist: str, album: str, platform: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO play_history(song_id, song_name, artist, album, platform)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (song_id, song_name, artist, album, platform),
+            )
+            self._conn.commit()
+
+    def recent_plays(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, song_id, song_name, artist, album, platform, played_at "
+                "FROM play_history ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def create_playlist(self, name: str, description: str = "", created_by: str | None = None) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO playlists(name, description, created_by, created_at) VALUES (?, ?, ?, ?)",
+                (name.strip(), description.strip(), created_by, _now_ts()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_playlists(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT p.id, p.name, p.description, p.created_by, p.created_at,
+                       COUNT(pt.track_key) AS track_count
+                FROM playlists p
+                LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                GROUP BY p.id
+                ORDER BY p.name
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_playlist_track(
+        self,
+        playlist_id: int,
+        track_key: str,
+        title: str,
+        artist: str,
+        platform: str,
+        source: str,
+    ) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM playlist_tracks WHERE playlist_id = ?",
+                (playlist_id,),
+            ).fetchone()
+            pos = int(row["next_pos"])
+            self._conn.execute(
+                """
+                INSERT INTO playlist_tracks(playlist_id, position, track_key, title, artist, platform, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (playlist_id, pos, track_key, title, artist, platform, source),
+            )
+            self._conn.commit()
+            return pos
+
+    def get_playlist_tracks(self, playlist_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT position, track_key, title, artist, platform, source
+                FROM playlist_tracks
+                WHERE playlist_id = ?
+                ORDER BY position ASC
+                """,
+                (playlist_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def rate_track(self, track_key: str, rater: str, stars: int) -> tuple[float, int]:
+        stars = max(1, min(5, int(stars)))
+        now = _now_ts()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO track_ratings(track_key, rater, stars, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(track_key, rater) DO UPDATE SET stars = excluded.stars, updated_at = excluded.updated_at
+                """,
+                (track_key, rater, stars, now),
+            )
+            agg = self._conn.execute(
+                "SELECT AVG(stars) AS avg_stars, COUNT(*) AS cnt FROM track_ratings WHERE track_key = ?",
+                (track_key,),
+            ).fetchone()
+            avg = float(agg["avg_stars"] or 0.0)
+            cnt = int(agg["cnt"] or 0)
+            self._conn.execute(
+                """
+                INSERT INTO track_tags(track_key, rating_avg, rating_count, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(track_key) DO UPDATE SET
+                    rating_avg = excluded.rating_avg,
+                    rating_count = excluded.rating_count,
+                    updated_at = excluded.updated_at
+                """,
+                (track_key, avg, cnt, now),
+            )
+            self._conn.commit()
+            return avg, cnt
+
+    def upsert_track_tags(self, track_key: str, **fields: Any) -> None:
+        now = _now_ts()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO track_tags(
+                    track_key, genre, subgenre, mood, musical_key, key_scale, bpm,
+                    energy, danceability, bumper, bumper_kind, ops_scope, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(track_key) DO UPDATE SET
+                    genre = COALESCE(excluded.genre, track_tags.genre),
+                    subgenre = COALESCE(excluded.subgenre, track_tags.subgenre),
+                    mood = COALESCE(excluded.mood, track_tags.mood),
+                    musical_key = COALESCE(excluded.musical_key, track_tags.musical_key),
+                    key_scale = COALESCE(excluded.key_scale, track_tags.key_scale),
+                    bpm = COALESCE(excluded.bpm, track_tags.bpm),
+                    energy = COALESCE(excluded.energy, track_tags.energy),
+                    danceability = COALESCE(excluded.danceability, track_tags.danceability),
+                    bumper = COALESCE(excluded.bumper, track_tags.bumper),
+                    bumper_kind = COALESCE(excluded.bumper_kind, track_tags.bumper_kind),
+                    ops_scope = COALESCE(excluded.ops_scope, track_tags.ops_scope),
+                    source = COALESCE(excluded.source, track_tags.source),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    track_key,
+                    fields.get("genre"),
+                    fields.get("subgenre"),
+                    fields.get("mood"),
+                    fields.get("musical_key"),
+                    fields.get("key_scale"),
+                    fields.get("bpm"),
+                    fields.get("energy"),
+                    fields.get("danceability"),
+                    int(fields.get("bumper", 0)),
+                    fields.get("bumper_kind"),
+                    fields.get("ops_scope"),
+                    fields.get("source"),
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def get_track_tags(self, track_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM track_tags WHERE track_key = ?", (track_key,)).fetchone()
+        return dict(row) if row else None
+
+    def list_all_track_tags(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM track_tags").fetchall()
+        return [dict(r) for r in rows]
+
+    def search_track_keys_by_tags(self, query: str, *, limit: int = 80) -> list[str]:
+        """Phrase match on genre, subgenre, or mood requiring EVERY meaningful token to hit.
+
+        Tokens < 3 chars and filler words are dropped (so "lo-fi beats" returns [] and
+        falls through to title/filename search). Bumper rows are always excluded.
+        """
+        filler = {"the", "and", "for", "with", "beats", "music", "song", "songs", "track", "tracks", "mix", "radio"}
+        raw_tokens = [tok.strip(".,!?;:\"'()[]{}").lower() for tok in query.split()]
+        tokens = [t for t in raw_tokens if len(t) >= 3 and t not in filler]
+        if not tokens:
+            return []
+
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_key, genre, subgenre, mood FROM track_tags WHERE bumper = 0"
+            ).fetchall()
+
+        matched: list[str] = []
+        cap = max(1, min(limit, 80))
+        for r in rows:
+            fields = (
+                str(r["genre"] or "").lower(),
+                str(r["subgenre"] or "").lower(),
+                str(r["mood"] or "").lower(),
+            )
+            if all(any(tok in f for f in fields) for tok in tokens):
+                matched.append(str(r["track_key"]))
+                if len(matched) >= cap:
+                    break
+        return matched
+
+    def blacklist_add(
+        self,
+        track_key: str,
+        *,
+        platform: str = "",
+        name: str = "",
+        artist: str = "",
+        reason: str = "",
+        created_by: str = "",
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO playback_blacklist(track_key, platform, name, artist, reason, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(track_key) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at
+                """,
+                (track_key, platform, name, artist, reason, created_by, _now_ts()),
+            )
+            self._conn.commit()
+
+    def blacklist_remove(self, track_key: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM playback_blacklist WHERE track_key = ?", (track_key,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def is_blacklisted(self, track_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM playback_blacklist WHERE track_key = ?", (track_key,)).fetchone()
+        return row is not None
+
+    def list_blacklist(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM playback_blacklist ORDER BY created_at DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Doctrine RAG (FTS5 + Vector Hybrid, Rank-Filtered Before Scoring) ────
+
+    def replace_doctrine_doc(
+        self,
+        *,
+        source: str,
+        title: str,
+        classification: str,
+        tags: str,
+        valid_until: str | None,
+        content_sha256: str,
+        total_bytes: int,
+        chunks: list[dict[str, Any]],
+    ) -> int:
+        now = _now_ts()
+        with self._lock:
+            self._conn.execute("DELETE FROM doctrine_chunks WHERE source = ?", (source,))
+            self._conn.execute(
+                """
+                INSERT INTO doctrine_docs(
+                    source, title, classification, tags, valid_until, content_sha256, chunks, bytes, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET
+                    title = excluded.title,
+                    classification = excluded.classification,
+                    tags = excluded.tags,
+                    valid_until = excluded.valid_until,
+                    content_sha256 = excluded.content_sha256,
+                    chunks = excluded.chunks,
+                    bytes = excluded.bytes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    source,
+                    title,
+                    classification.lower(),
+                    tags,
+                    valid_until,
+                    content_sha256,
+                    len(chunks),
+                    total_bytes,
+                    now,
+                ),
+            )
+            for idx, ch in enumerate(chunks):
+                blob, dim = pack_vector(ch.get("embedding"))
+                self._conn.execute(
+                    """
+                    INSERT INTO doctrine_chunks(
+                        source, chunk_index, heading, classification, tags, valid_until, content, embedding, embed_dim
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        source,
+                        idx,
+                        ch.get("heading", ""),
+                        classification.lower(),
+                        tags,
+                        valid_until,
+                        ch["content"],
+                        blob,
+                        dim,
+                    ),
+                )
+            self._conn.commit()
+            return len(chunks)
+
+    def delete_doctrine_doc(self, source: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM doctrine_docs WHERE source = ?", (source,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_doctrine_docs(self, allowed_classifications: set[str] | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if allowed_classifications is None:
+                rows = self._conn.execute("SELECT * FROM doctrine_docs ORDER BY source").fetchall()
+            else:
+                if not allowed_classifications:
+                    return []
+                allowed_json = json.dumps(sorted(c.lower() for c in allowed_classifications))
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM doctrine_docs
+                    WHERE classification IN (SELECT value FROM json_each(?))
+                    ORDER BY source
+                    """,
+                    (allowed_json,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_doctrine_hybrid(
+        self,
+        query: str,
+        *,
+        allowed_classifications: set[str],
+        query_embedding: list[float] | None = None,
+        top_k: int = 6,
+        rrf_k: int = 60,
+    ) -> list[HybridHit]:
+        """Rank-gated hybrid FTS5 BM25 + dense cosine search with RRF merge.
+
+        Security invariant: chunks outside `allowed_classifications` are filtered
+        in SQL BEFORE BM25 or cosine scoring, so restricted text can never leak.
+        """
+        if not allowed_classifications:
+            return []
+        allowed_json = json.dumps(sorted(c.lower() for c in allowed_classifications))
+
+        fts_q = sanitize_fts_query(query)
+        bm25_ids: list[int] = []
+        payloads: dict[int, dict[str, Any]] = {}
+
+        with self._lock:
+            if fts_q:
+                rows = self._conn.execute(
+                    """
+                    SELECT c.id, c.source, c.chunk_index, c.heading, c.classification,
+                           c.tags, c.valid_until, c.content, bm25(doctrine_chunks_fts) AS rank
+                    FROM doctrine_chunks_fts
+                    JOIN doctrine_chunks c ON c.id = doctrine_chunks_fts.rowid
+                    WHERE doctrine_chunks_fts MATCH ?
+                      AND c.classification IN (SELECT value FROM json_each(?))
+                    ORDER BY rank
+                    LIMIT ?
+                    """,
+                    (fts_q, allowed_json, top_k * 4),
+                ).fetchall()
+                for r in rows:
+                    rid = int(r["id"])
+                    bm25_ids.append(rid)
+                    payloads[rid] = dict(r)
+
+            vec_ids: list[int] = []
+            if query_embedding is not None:
+                vec_rows = self._conn.execute(
+                    """
+                    SELECT id, embedding, embed_dim
+                    FROM doctrine_chunks
+                    WHERE classification IN (SELECT value FROM json_each(?))
+                      AND embed_dim > 0
+                    """,
+                    (allowed_json,),
+                ).fetchall()
+                ranked = cosine_top_k(
+                    query_embedding,
+                    [(int(r["id"]), r["embedding"], int(r["embed_dim"])) for r in vec_rows],
+                    top_k * 4,
+                )
+                vec_ids = [rid for rid, _ in ranked]
+                missing = [rid for rid in vec_ids if rid not in payloads]
+                if missing:
+                    mrows = self._conn.execute(
+                        """
+                        SELECT id, source, chunk_index, heading, classification, tags, valid_until, content
+                        FROM doctrine_chunks
+                        WHERE id IN (SELECT value FROM json_each(?))
+                        """,
+                        (json.dumps(missing),),
+                    ).fetchall()
+                    for r in mrows:
+                        payloads[int(r["id"])] = dict(r)
+
+        return rrf_merge(bm25_ids, vec_ids, payloads, rrf_k=rrf_k, limit=top_k)
+
+    # ── User Memory & Temporal KG (FTS5 + Vector Hybrid) ─────────────────────
+
+    def add_user_memory(self, user_uid: str, fact: str, embedding: list[float] | None = None) -> int:
+        blob, dim = pack_vector(embedding)
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO user_memory(user_uid, fact, embedding, embed_dim, created_at) VALUES (?, ?, ?, ?, ?)",
+                (user_uid, fact.strip(), blob, dim, _now_ts()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def search_user_memory(
+        self,
+        user_uid: str,
+        query: str = "",
+        *,
+        query_embedding: list[float] | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        fts_q = sanitize_fts_query(query)
+        with self._lock:
+            if not fts_q and query_embedding is None:
+                rows = self._conn.execute(
+                    "SELECT id, user_uid, fact, created_at FROM user_memory WHERE user_uid = ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (user_uid, limit),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+            bm25_ids: list[int] = []
+            payloads: dict[int, dict[str, Any]] = {}
+            if fts_q:
+                rows = self._conn.execute(
+                    """
+                    SELECT m.id, m.user_uid, m.fact, m.created_at
+                    FROM user_memory_fts
+                    JOIN user_memory m ON m.id = user_memory_fts.rowid
+                    WHERE user_memory_fts MATCH ? AND m.user_uid = ?
+                    ORDER BY bm25(user_memory_fts)
+                    LIMIT ?
+                    """,
+                    (fts_q, user_uid, limit * 3),
+                ).fetchall()
+                for r in rows:
+                    bm25_ids.append(int(r["id"]))
+                    payloads[int(r["id"])] = dict(r)
+
+            vec_ids: list[int] = []
+            if query_embedding is not None:
+                vrows = self._conn.execute(
+                    "SELECT id, embedding, embed_dim FROM user_memory WHERE user_uid = ? AND embed_dim > 0",
+                    (user_uid,),
+                ).fetchall()
+                ranked = cosine_top_k(
+                    query_embedding,
+                    [(int(r["id"]), r["embedding"], int(r["embed_dim"])) for r in vrows],
+                    limit * 3,
+                )
+                vec_ids = [rid for rid, _ in ranked]
+                missing = [rid for rid in vec_ids if rid not in payloads]
+                if missing:
+                    for r in self._conn.execute(
+                        "SELECT id, user_uid, fact, created_at FROM user_memory "
+                        "WHERE id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(missing),),
+                    ).fetchall():
+                        payloads[int(r["id"])] = dict(r)
+
+        hits = rrf_merge(bm25_ids, vec_ids, payloads, limit=limit)
+        return [h.payload for h in hits]
+
+    def add_kg_fact(
+        self,
+        subject: str,
+        fact: str,
+        *,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
+        diary: str | None = None,
+        created_by_uid: str | None = None,
+        embedding: list[float] | None = None,
+    ) -> int:
+        blob, dim = pack_vector(embedding)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO kg_facts(
+                    subject, fact, valid_from, valid_until, diary, created_by_uid, embedding, embed_dim, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    subject.strip(),
+                    fact.strip(),
+                    valid_from,
+                    valid_until,
+                    diary,
+                    created_by_uid,
+                    blob,
+                    dim,
+                    _now_ts(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def search_kg_facts(
+        self,
+        query: str = "",
+        *,
+        query_embedding: list[float] | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        fts_q = sanitize_fts_query(query)
+        with self._lock:
+            if not fts_q and query_embedding is None:
+                rows = self._conn.execute(
+                    "SELECT id, subject, fact, valid_from, valid_until, diary, created_by_uid, created_at "
+                    "FROM kg_facts ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+            bm25_ids: list[int] = []
+            payloads: dict[int, dict[str, Any]] = {}
+            if fts_q:
+                rows = self._conn.execute(
+                    """
+                    SELECT k.id, k.subject, k.fact, k.valid_from, k.valid_until, k.diary, k.created_by_uid, k.created_at
+                    FROM kg_facts_fts
+                    JOIN kg_facts k ON k.id = kg_facts_fts.rowid
+                    WHERE kg_facts_fts MATCH ?
+                    ORDER BY bm25(kg_facts_fts)
+                    LIMIT ?
+                    """,
+                    (fts_q, limit * 3),
+                ).fetchall()
+                for r in rows:
+                    bm25_ids.append(int(r["id"]))
+                    payloads[int(r["id"])] = dict(r)
+
+            vec_ids: list[int] = []
+            if query_embedding is not None:
+                vrows = self._conn.execute(
+                    "SELECT id, embedding, embed_dim FROM kg_facts WHERE embed_dim > 0"
+                ).fetchall()
+                ranked = cosine_top_k(
+                    query_embedding,
+                    [(int(r["id"]), r["embedding"], int(r["embed_dim"])) for r in vrows],
+                    limit * 3,
+                )
+                vec_ids = [rid for rid, _ in ranked]
+                missing = [rid for rid in vec_ids if rid not in payloads]
+                if missing:
+                    for r in self._conn.execute(
+                        "SELECT id, subject, fact, valid_from, valid_until, diary, created_by_uid, created_at "
+                        "FROM kg_facts WHERE id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(missing),),
+                    ).fetchall():
+                        payloads[int(r["id"])] = dict(r)
+
+        hits = rrf_merge(bm25_ids, vec_ids, payloads, limit=limit)
+        return [h.payload for h in hits]
+
+    # ── Hangars, Work Orders, Economy Cache, Roast, Ingested Files ───────────
+
+    def upsert_hangar_profile(
+        self,
+        owner_key: str,
+        *,
+        uid: str | None = None,
+        callsign: str | None = None,
+        display_name: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO hangar_profiles(owner_key, uid, callsign, display_name, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(owner_key) DO UPDATE SET
+                    uid = COALESCE(excluded.uid, hangar_profiles.uid),
+                    callsign = COALESCE(excluded.callsign, hangar_profiles.callsign),
+                    display_name = COALESCE(excluded.display_name, hangar_profiles.display_name),
+                    updated_at = excluded.updated_at
+                """,
+                (owner_key, uid, callsign, display_name, _now_ts()),
+            )
+            self._conn.commit()
+
+    def upsert_user_ship(
+        self,
+        owner_key: str,
+        ship_id: str,
+        ship_name: str,
+        *,
+        qty: int = 1,
+        notes: str | None = None,
+        catalog_matched: bool = False,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_ships(owner_key, ship_id, ship_name, qty, notes, catalog_matched, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_key, ship_id) DO UPDATE SET
+                    ship_name = excluded.ship_name,
+                    qty = excluded.qty,
+                    notes = excluded.notes,
+                    catalog_matched = excluded.catalog_matched,
+                    updated_at = excluded.updated_at
+                """,
+                (owner_key, ship_id, ship_name, qty, notes, int(catalog_matched), _now_ts()),
+            )
+            self._conn.commit()
+
+    def list_fleet(self, owner_query: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if owner_query:
+                like = f"%{owner_query.strip()}%"
+                rows = self._conn.execute(
+                    """
+                    SELECT s.owner_key, COALESCE(p.display_name, p.callsign, s.owner_key) AS owner_name,
+                           s.ship_id, s.ship_name, s.qty, s.notes, s.catalog_matched
+                    FROM user_ships s
+                    LEFT JOIN hangar_profiles p ON p.owner_key = s.owner_key
+                    WHERE s.owner_key LIKE ? OR p.callsign LIKE ? OR p.display_name LIKE ? OR s.ship_name LIKE ?
+                    ORDER BY owner_name, s.ship_name
+                    """,
+                    (like, like, like, like),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT s.owner_key, COALESCE(p.display_name, p.callsign, s.owner_key) AS owner_name,
+                           s.ship_id, s.ship_name, s.qty, s.notes, s.catalog_matched
+                    FROM user_ships s
+                    LEFT JOIN hangar_profiles p ON p.owner_key = s.owner_key
+                    ORDER BY owner_name, s.ship_name
+                    """
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def create_work_order(
+        self, item_name: str, qty: int, lines: list[dict[str, Any]], created_by: str | None = None
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO work_orders(item_name, qty, lines_json, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+                (item_name, qty, json.dumps(lines), created_by, _now_ts()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_work_orders(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, item_name, qty, lines_json, created_by, created_at "
+                "FROM work_orders ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["lines"] = json.loads(d.pop("lines_json"))
+            out.append(d)
+        return out
+
+    def cache_get(self, source: str, key: str) -> Any | None:
+        now = _now_ts()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data, expires_at FROM economy_cache WHERE source = ? AND key = ?",
+                (source, key),
+            ).fetchone()
+        if not row or int(row["expires_at"]) <= now:
+            return None
+        return json.loads(row["data"])
+
+    def cache_set(self, source: str, key: str, value: Any, ttl_seconds: int = 3600) -> None:
+        raw = json.dumps(value)
+        now = _now_ts()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO economy_cache(source, key, fetched_at, expires_at, bytes, data)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, key) DO UPDATE SET
+                    fetched_at = excluded.fetched_at,
+                    expires_at = excluded.expires_at,
+                    bytes = excluded.bytes,
+                    data = excluded.data
+                """,
+                (source, key, now, now + ttl_seconds, len(raw.encode("utf-8")), raw),
+            )
+            self._conn.commit()
+
+    def add_roast_quote(
+        self, user_uid: str, user_name: str, text: str, score: int | None = None, reason: str | None = None
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO roast_quotes(user_uid, user_name, text, created_at, score, reason) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_uid, user_name, text, _now_ts(), score, reason),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_roast_quotes(self, user_query: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            if user_query:
+                like = f"%{user_query.strip()}%"
+                rows = self._conn.execute(
+                    "SELECT * FROM roast_quotes WHERE user_uid = ? OR user_name LIKE ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (user_query.strip(), like, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM roast_quotes ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_roast_optout(self, user_uid: str, opted_out: bool) -> None:
+        with self._lock:
+            if opted_out:
+                self._conn.execute("INSERT OR IGNORE INTO roast_optout(user_uid) VALUES (?)", (user_uid,))
+            else:
+                self._conn.execute("DELETE FROM roast_optout WHERE user_uid = ?", (user_uid,))
+            self._conn.commit()
+
+    def is_roast_opted_out(self, user_uid: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM roast_optout WHERE user_uid = ?", (user_uid,)).fetchone()
+        return row is not None
+
+    def mark_ingested_file(self, key: str, name: str, kind: str, result: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ingested_files(key, name, kind, result, ingested_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET result = excluded.result, ingested_at = excluded.ingested_at
+                """,
+                (key, name, kind, result, _now_ts()),
+            )
+            self._conn.commit()
+
+    def is_file_ingested(self, key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM ingested_files WHERE key = ?", (key,)).fetchone()
+        return row is not None

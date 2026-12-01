@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}First-Run Setup — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="auth-wrap card">
+  <h2>Moneypenny v2 — Initial Operator Setup</h2>
+  <p class="muted">Create the primary administrator account for this console. Secrets remain strictly in systemd env.</p>
+  {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+  <form method="post" action="/setup" class="stack">
+    <div>
+      <label for="username">Admin Username</label>
+      <input id="username" name="username" required minlength="2" autofocus>
+    </div>
+    <div>
+      <label for="password">Password (min 8 chars)</label>
+      <input id="password" name="password" type="password" required minlength="8">
+    </div>
+    <div>
+      <label for="ts_nickname">Exact TeamSpeak Nickname (optional)</label>
+      <input id="ts_nickname" name="ts_nickname" placeholder="Exact TS display name">
+    </div>
+    <button type="submit" class="primary">Initialize Console</button>
+  </form>
+</div>
+{% endblock %}

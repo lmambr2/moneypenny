@@ -1,0 +1,55 @@
+<div id="player-card" class="card">
+  <div class="row between">
+    <h2>Now Playing</h2>
+    <span class="badge {{ 'ok' if player.playing and not player.paused else 'warn' }}">
+      {% if player.playing %}{{ 'PAUSED' if player.paused else 'PLAYING' }}{% else %}IDLE{% endif %}
+    </span>
+  </div>
+  {% if flash %}
+  <div class="flash {{ 'error' if flash_err else '' }}">{{ flash }}</div>
+  {% endif %}
+  {% if player.current %}
+    <div style="margin-bottom:0.75rem">
+      <strong>{{ player.current.title }}</strong>
+      {% if player.current.artist %}<span class="muted"> — {{ player.current.artist }}</span>{% endif %}
+      <span class="badge">{{ player.current.platform }}</span>
+    </div>
+  {% else %}
+    <p class="muted">Deck idle. Queue a track below or issue <code>!play</code> in TeamSpeak.</p>
+  {% endif %}
+
+  <div class="row" style="margin-bottom:0.75rem">
+    <button hx-post="/actions/player/resume" hx-target="#player-card" hx-swap="outerHTML">Resume</button>
+    <button hx-post="/actions/player/pause" hx-target="#player-card" hx-swap="outerHTML">Pause</button>
+    <button hx-post="/actions/player/skip" hx-target="#player-card" hx-swap="outerHTML">Skip</button>
+    <button class="danger" hx-post="/actions/player/stop" hx-target="#player-card" hx-swap="outerHTML">Stop</button>
+  </div>
+
+  <form hx-post="/actions/player/vol" hx-target="#player-card" hx-swap="outerHTML" class="row" style="margin-bottom:0.75rem">
+    <label style="margin:0;white-space:nowrap">Volume: <strong>{{ player.volume | int }}%</strong></label>
+    <input type="range" name="value" min="0" max="100" value="{{ player.volume | int }}" style="max-width:200px">
+    <button type="submit">Set</button>
+  </form>
+
+  <form hx-post="/actions/player/play" hx-target="#player-card" hx-swap="outerHTML" class="row">
+    <input name="value" placeholder="Play local track, YouTube query, or public stream URL..." style="flex:1">
+    <button type="submit" class="primary">Play</button>
+  </form>
+
+  {% if player.queue %}
+  <h3 style="margin-top:1rem">Queue ({{ player.queue_len }})</h3>
+  <table>
+    <thead><tr><th>#</th><th>Title</th><th>Artist</th><th>Platform</th></tr></thead>
+    <tbody>
+      {% for t in player.queue[:15] %}
+      <tr>
+        <td>{{ loop.index }}</td>
+        <td>{{ t.title }}</td>
+        <td class="muted">{{ t.artist }}</td>
+        <td><span class="badge">{{ t.platform }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>

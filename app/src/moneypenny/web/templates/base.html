@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Moneypenny v2{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/vendor/htmx-ext-sse.js" defer></script>
+  <script src="/static/vendor/alpine.min.js" defer></script>
+</head>
+<body hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
+  {% if user %}
+  <header class="topbar">
+    <div class="brand">
+      <span>MONEYPENNY</span>
+      <span class="badge">v{{ version }}</span>
+      <span class="badge {{ 'ok' if ipc_connected else 'warn' }}">IPC {{ 'OK' if ipc_connected else 'OFF' }}</span>
+      <span class="badge {{ 'ok' if ts_connected else 'warn' }}">TS {{ 'LIVE' if ts_connected else 'DOWN' }}</span>
+    </div>
+    <nav class="nav">
+      <a href="/" class="{{ 'active' if active_nav == 'console' else '' }}">Console</a>
+      <a href="/library" class="{{ 'active' if active_nav == 'library' else '' }}">Library</a>
+      <a href="/radio" class="{{ 'active' if active_nav == 'radio' else '' }}">Radio</a>
+      <a href="/doctrine" class="{{ 'active' if active_nav == 'doctrine' else '' }}">Doctrine</a>
+      <a href="/economy" class="{{ 'active' if active_nav == 'economy' else '' }}">Economy</a>
+      <a href="/settings" class="{{ 'active' if active_nav == 'settings' else '' }}">Settings</a>
+      <a href="/diagnostics" class="{{ 'active' if active_nav == 'diagnostics' else '' }}">Diagnostics</a>
+    </nav>
+    <div class="row">
+      <span class="muted">{{ user.username }} ({{ user.role }})</span>
+      <form method="post" action="/logout" style="margin:0">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">Sign out</button>
+      </form>
+    </div>
+  </header>
+  {% endif %}
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

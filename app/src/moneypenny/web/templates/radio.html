@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Radio — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="row between">
+    <h2>Autonomous Radio Director — {{ radio.station_name }}</h2>
+    <span class="badge {{ 'ok' if radio.enabled else 'warn' }}">{{ 'ON AIR' if radio.enabled else 'OFF AIR' }}</span>
+  </div>
+  <p class="muted">
+    Camelot harmonic mixing: <strong>{{ 'Enabled' if radio.harmonic_mixing else 'Disabled' }}</strong> ·
+    Bumper cadence: every <strong>{{ radio.bumper_every_n_tracks }}</strong> tracks (spoken live on Mixer Bus B via in-process PiperVoice) ·
+    Local pool: <strong>{{ radio.library_count }}</strong> tracks.
+  </p>
+  <form method="post" action="/actions/radio/toggle" class="row">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" name="state" value="on" class="primary">Start Radio</button>
+    <button type="submit" name="state" value="off" class="danger">Stop Radio</button>
+  </form>
+</div>
+{% endblock %}

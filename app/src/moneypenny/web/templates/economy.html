@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Economy &amp; Hangars — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="grid">
+  <div class="card">
+    <h2>Refinery Yield Calculator (38 Ores · 6 Methods)</h2>
+    <form hx-post="/actions/economy/refine" hx-target="#refine-out" class="stack">
+      <div>
+        <label>Ore</label>
+        <select name="ore">
+          {% for o in ores %}
+          <option value="{{ o.name }}">{{ o.name }} ({{ o.code }} · Tier {{ o.tier }} · {{ "{:,}".format(o.base_value_auec_per_scu) }} aUEC/SCU)</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label>Raw SCU</label>
+        <input name="scu" type="number" step="0.5" min="1" value="32" required>
+      </div>
+      <div>
+        <label>Refinery Method</label>
+        <select name="method">
+          {% for key, m in methods.items() %}
+          <option value="{{ key }}">{{ m.name }} ({{ (m.yield_mult * 100)|int }}% yield · {{ m.minutes_per_scu }}m/SCU)</option>
+          {% endfor %}
+        </select>
+      </div>
+      <button type="submit" class="primary">Calculate</button>
+    </form>
+    <div id="refine-out" style="margin-top:0.75rem"></div>
+  </div>
+
+  <div class="card">
+    <h2>Active Work Orders</h2>
+    <table>
+      <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>Requested By</th></tr></thead>
+      <tbody>
+        {% for wo in work_orders %}
+        <tr>
+          <td>#{{ wo.id }}</td>
+          <td>{{ wo.item_name }}</td>
+          <td>{{ wo.qty }}</td>
+          <td class="muted">{{ wo.created_by or 'org' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">No work orders logged. Use <code>!workorder &lt;item&gt; &lt;qty&gt;</code>.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Org Fleet Roster ({{ fleet | length }} entries)</h2>
+  <table>
+    <thead><tr><th>Member</th><th>Ship</th><th>Qty</th><th>Notes</th></tr></thead>
+    <tbody>
+      {% for s in fleet %}
+      <tr>
+        <td><strong>{{ s.owner_name }}</strong></td>
+        <td>{{ s.ship_name }}</td>
+        <td>{{ s.qty }}</td>
+        <td class="muted">{{ s.notes or '' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">No ships synced yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if user.role == 'admin' %}
+  <h3 style="margin-top:1rem">Sync Ship_List.md</h3>
+  <div id="ship-sync-out"></div>
+  <form hx-post="/actions/economy/sync-ships" hx-target="#ship-sync-out" class="stack">
+    <textarea name="markdown_text" placeholder="## Callsign&#10;- 1x Drake Corsair *Flagship*&#10;- 2x Prospector"></textarea>
+    <button type="submit" class="primary" style="width:fit-content">Import Fleet Roster</button>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

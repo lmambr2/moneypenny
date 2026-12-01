@@ -1,55 +1,28 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
-
-  // Renovate is the version-update bot for this repo (Rust workspace, Vue SPA,
-  // Python sidecars, and GitHub Actions). Dependabot SECURITY updates stay on
-  // as a backstop.
-  "baseBranchPatterns": ["dev", "master"],
-  "timezone": "America/Denver",
-  "schedule": ["before 6am on monday"],
-  "prConcurrentLimit": 5,
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "baseBranchPatterns": ["master"],
   "labels": ["dependencies"],
+  "dependencyDashboard": true,
+  "prCreation": "immediate",
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 5,
+  "schedule": ["before 6am on monday"],
   "rangeStrategy": "bump",
-  "postUpdateOptions": ["npmDedupe"],
-  "lockFileMaintenance": {
-    "enabled": true,
-    "schedule": ["before 6am on monday"]
-  },
-  "vulnerabilityAlerts": {
-    "labels": ["security"],
-    "schedule": ["at any time"]
-  },
-
   "packageRules": [
     {
-      "matchUpdateTypes": ["minor", "patch"],
-      "matchDepTypes": ["devDependencies"],
-      "groupName": "dev dependencies"
-    },
-    {
-      "matchUpdateTypes": ["minor", "patch"],
-      "matchDepTypes": ["dependencies"],
-      "groupName": "production minor and patch"
-    },
-
-    // Protocol layer is locally patched under crates/vendor/tsclient-rs.
-    // Review source before any bump — never automated.
-    {
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["tsclient-rs"],
-      "enabled": false
+      "matchFileNames": ["media/Cargo.toml"],
+      "groupName": "rust media dependencies"
     },
-
-    // vue-tsc 3.x cannot load TypeScript 7 — keep bot/web on TypeScript 6.x.
     {
-      "matchFileNames": ["bot/web/package.json"],
-      "matchPackageNames": ["typescript"],
-      "matchUpdateTypes": ["major"],
-      "enabled": false
+      "matchManagers": ["pep621"],
+      "matchFileNames": ["app/pyproject.toml"],
+      "groupName": "python app dependencies"
     },
-
-    // Keep SHA-pinned actions fresh.
     {
       "matchManagers": ["github-actions"],
       "groupName": "github actions"
