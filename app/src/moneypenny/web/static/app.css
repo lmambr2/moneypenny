@@ -1,0 +1,191 @@
+:root {
+  --bg: #0c1017;
+  --surface: #141a24;
+  --surface-alt: #1b2433;
+  --border: #263247;
+  --text: #e6edf7;
+  --muted: #8fa1ba;
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --radius: 8px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1.25rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.nav a {
+  padding: 0.35rem 0.7rem;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.nav a.active, .nav a:hover {
+  background: var(--surface-alt);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 1.25rem;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 1rem;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.15rem;
+  margin-bottom: 1rem;
+}
+
+.card h2, .card h3 {
+  margin: 0 0 0.75rem 0;
+  font-size: 1.05rem;
+  color: var(--text);
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.badge.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.4); }
+.badge.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); }
+.badge.danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.4); }
+
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.between { justify-content: space-between; }
+.stack { display: flex; flex-direction: column; gap: 0.65rem; }
+
+input, select, textarea {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.92rem;
+  width: 100%;
+}
+
+textarea { font-family: var(--mono); min-height: 110px; resize: vertical; }
+
+button, .btn {
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.85rem;
+  cursor: pointer;
+  font-size: 0.9rem;
+  font-weight: 500;
+}
+
+button:hover, .btn:hover { border-color: var(--accent); color: var(--accent); }
+button.primary { background: var(--accent-strong); border-color: var(--accent-strong); color: #04121d; font-weight: 600; }
+button.primary:hover { filter: brightness(1.1); color: #04121d; }
+button.danger { border-color: rgba(239, 68, 68, 0.5); color: var(--danger); }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+th, td {
+  text-align: left;
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+th { color: var(--muted); font-weight: 600; }
+
+.mono { font-family: var(--mono); font-size: 0.85rem; }
+.muted { color: var(--muted); font-size: 0.88rem; }
+
+.flash {
+  padding: 0.6rem 0.85rem;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border-left: 3px solid var(--accent);
+  margin-bottom: 0.75rem;
+  white-space: pre-wrap;
+}
+
+.flash.error { border-left-color: var(--danger); }
+
+.auth-wrap {
+  max-width: 400px;
+  margin: 4rem auto;
+}
+
+label { display: block; font-size: 0.84rem; color: var(--muted); margin-bottom: 0.25rem; }
+
+.log-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+}
+
+.log-list li {
+  padding: 0.3rem 0;
+  border-bottom: 1px dashed var(--border);
+}

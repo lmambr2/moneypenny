@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Diagnostics — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="grid">
+  <div class="card">
+    <h2>Rust Media Appliance (IPC)</h2>
+    {% if media_status %}
+    <pre class="mono">{{ media_status | tojson(indent=2) }}</pre>
+    {% else %}
+    <p class="muted">Not connected to <code>moneypenny-media</code> UDS socket.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>Voice Engine</h2>
+    <pre class="mono">{{ voice_diag | tojson(indent=2) }}</pre>
+  </div>
+
+  <div class="card">
+    <h2>LLM Inference Backend</h2>
+    <pre class="mono">{{ llm_health | tojson(indent=2) }}</pre>
+  </div>
+</div>
+{% endblock %}

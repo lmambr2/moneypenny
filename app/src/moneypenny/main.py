@@ -1,0 +1,126 @@
+"""CLI entrypoint for Moneypenny v2 (`moneypenny serve | migrate-v1 | create-admin | reindex`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import json
+import logging
+import sys
+from pathlib import Path
+
+import uvicorn
+
+from moneypenny.config import RuntimePaths, Secrets
+from moneypenny.db.migrate_v1 import migrate_v1_to_v2
+from moneypenny.db.store import Database
+from moneypenny.runtime import AppRuntime
+from moneypenny.web.app import create_app
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    paths = RuntimePaths.from_env()
+    secrets = Secrets.from_env(paths.data_dir)
+    runtime = AppRuntime(paths, secrets)
+    app = create_app(runtime, manage_lifecycle=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    return 0
+
+
+def _cmd_migrate_v1(args: argparse.Namespace) -> int:
+    report = migrate_v1_to_v2(
+        v1_db_path=Path(args.from_db),
+        v2_db_path=Path(args.to_db),
+        v1_config_path=Path(args.from_config) if args.from_config else None,
+    )
+    print(
+        json.dumps(
+            {
+                "counts": report.counts,
+                "settings_migrated": report.settings_migrated,
+                "secrets_to_move_to_env": report.secrets_to_move_to_env,
+                "warnings": report.warnings,
+            },
+            indent=2,
+        )
+    )
+    if report.secrets_to_move_to_env:
+        print(
+            "\nNOTE: Move the listed secret env keys into ~/.config/moneypenny/secrets.env "
+            "(chmod 0600); v2 never stores secrets in SQLite.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _cmd_create_admin(args: argparse.Namespace) -> int:
+    paths = RuntimePaths.from_env()
+    db = Database(paths.db_path)
+    try:
+        pw = args.password or getpass.getpass("Admin password: ")
+        if len(pw) < 8:
+            print("Error: password must be at least 8 characters.", file=sys.stderr)
+            return 1
+        user = db.create_user(args.username, pw, role="admin", ts_nickname=args.ts_nickname or None)
+        print(f"Created admin user `{user['username']}` (id={user['id']}).")
+        return 0
+    finally:
+        db.close()
+
+
+def _cmd_reindex(_args: argparse.Namespace) -> int:
+    paths = RuntimePaths.from_env()
+    secrets = Secrets.from_env(paths.data_dir)
+    runtime = AppRuntime(paths, secrets)
+
+    async def _run() -> None:
+        try:
+            stats = await runtime.doctrine.reindex_all()
+            tracks = runtime.library.scan()
+            print(
+                f"Indexed {stats['docs']} doctrine docs ({stats['chunks']} chunks) "
+                f"and {len(tracks)} local audio tracks."
+            )
+        finally:
+            await runtime.stop()
+
+    asyncio.run(_run())
+    return 0
+
+
+def cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="moneypenny", description="Moneypenny v2 CLI")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_serve = sub.add_parser("serve", help="Run the Moneypenny v2 server and Operator Console")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=3000, help="Bind port (default 3000)")
+    p_serve.add_argument("--log-level", default="info")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_mig = sub.add_parser("migrate-v1", help="Non-destructively migrate v1 moneypenny.db + config.json")
+    p_mig.add_argument("--from-db", required=True, help="Path to v1 moneypenny.db")
+    p_mig.add_argument("--to-db", required=True, help="Destination path for v2 moneypenny.db")
+    p_mig.add_argument("--from-config", default="", help="Optional path to v1 config.json")
+    p_mig.set_defaults(func=_cmd_migrate_v1)
+
+    p_admin = sub.add_parser("create-admin", help="Create an Operator Console admin account")
+    p_admin.add_argument("--username", required=True)
+    p_admin.add_argument("--password", default="")
+    p_admin.add_argument("--ts-nickname", default="")
+    p_admin.set_defaults(func=_cmd_create_admin)
+
+    p_re = sub.add_parser("reindex", help="Reindex doctrine/ corpus and scan local music/")
+    p_re.set_defaults(func=_cmd_reindex)
+
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

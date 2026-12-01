@@ -1,0 +1,361 @@
+// Copyright (c) 2026 Lane Ambrose
+// SPDX-License-Identifier: MIT
+
+//! Binary + JSON Unix Domain Socket IPC framing between `moneypenny-media` (Rust)
+//! and `moneypenny-app` (Python).
+//!
+//! Wire format: `[u32 BE length][u8 frame_type][payload]`
+//! - `0x01`: UTF-8 JSON control message (`IpcCommand` / `IpcEvent`)
+//! - `0x02`: RX voice PCM (Rust -> Python): `[i32 BE speaker_clid][u8 flags][s16le 16kHz mono PCM]`
+//! - `0x03`: TX voice PCM (Python -> Rust): `[u32 BE utterance_id][u8 channels][u32 BE sample_rate][s16le PCM]`
+//! - `0x04`: TX voice utterance end (Python -> Rust): `[u32 BE utterance_id]`
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const FRAME_CONTROL_JSON: u8 = 0x01;
+pub const FRAME_RX_VOICE_PCM: u8 = 0x02;
+pub const FRAME_TX_VOICE_PCM: u8 = 0x03;
+pub const FRAME_TX_VOICE_END: u8 = 0x04;
+
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB hard cap
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcFrame {
+    ControlJson(String),
+    RxVoicePcm {
+        speaker_id: i32,
+        dtx: bool,
+        pcm_16k: Vec<u8>,
+    },
+    TxVoicePcm {
+        utterance_id: u32,
+        channels: u8,
+        sample_rate: u32,
+        pcm: Vec<u8>,
+    },
+    TxVoiceEnd {
+        utterance_id: u32,
+    },
+}
+
+/// Control commands sent from `moneypenny-app` (Python) to `moneypenny-media` (Rust).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcCommand {
+    Ping {
+        id: Option<String>,
+    },
+    Status {
+        id: Option<String>,
+    },
+    SendChat {
+        target: String, // "channel" | "client" | "poke"
+        target_id: Option<i32>,
+        body: String,
+    },
+    JoinChannel {
+        channel_id: Option<u64>,
+        channel_name: Option<String>,
+    },
+    MoveClient {
+        client_id: i32,
+        channel_id: u64,
+    },
+    KickClient {
+        client_id: i32,
+        message: String,
+    },
+    ListClients {
+        id: Option<String>,
+    },
+    ListChannels {
+        id: Option<String>,
+    },
+    SetAway {
+        playing: bool,
+    },
+    Play {
+        track_id: String,
+        source: String,
+        #[serde(default)]
+        seek_seconds: f64,
+        audio_filter: Option<String>,
+        max_seconds: Option<f64>,
+    },
+    Stop,
+    Pause,
+    Resume,
+    Seek {
+        seconds: f64,
+    },
+    SetVolume {
+        volume: f64,
+    },
+    SetDuck {
+        active: bool,
+        duck_volume: Option<f64>,
+    },
+    FlushVoice,
+}
+
+/// Control events sent from `moneypenny-media` (Rust) to `moneypenny-app` (Python).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum IpcEvent {
+    Pong {
+        id: Option<String>,
+    },
+    Hello {
+        version: String,
+        native_opus: bool,
+        ts_connected: bool,
+        ts_client_id: i32,
+        ts_channel_id: u64,
+    },
+    Status {
+        id: Option<String>,
+        ts_connected: bool,
+        ts_client_id: i32,
+        ts_channel_id: u64,
+        native_opus: bool,
+        playback: serde_json::Value,
+    },
+    Clients {
+        id: Option<String>,
+        clients: Vec<ClientInfo>,
+    },
+    Channels {
+        id: Option<String>,
+        channels: Vec<ChannelInfo>,
+    },
+    TsConnected,
+    TsDisconnected {
+        reason: String,
+    },
+    TsChat {
+        invoker_id: i32,
+        invoker_uid: String,
+        invoker_name: String,
+        invoker_groups: Vec<String>,
+        body: String,
+    },
+    TsPoke {
+        invoker_id: i32,
+        invoker_uid: String,
+        invoker_name: String,
+        invoker_groups: Vec<String>,
+        body: String,
+    },
+    TsClientEnter {
+        client_id: i32,
+        nickname: String,
+    },
+    TsClientLeave {
+        client_id: i32,
+    },
+    PlayerTrackStarted {
+        track_id: String,
+        source: String,
+    },
+    PlayerTrackEnded {
+        track_id: String,
+        reason: String,
+    },
+    PlayerTrackError {
+        track_id: String,
+        error: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub id: i32,
+    pub uid: String,
+    pub nickname: String,
+    pub channel_id: u64,
+    pub client_type: u8,
+    pub server_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub id: u64,
+    pub name: String,
+    pub parent_id: u64,
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &IpcFrame,
+) -> std::io::Result<()> {
+    let (kind, payload): (u8, Vec<u8>) = match frame {
+        IpcFrame::ControlJson(s) => (FRAME_CONTROL_JSON, s.as_bytes().to_vec()),
+        IpcFrame::RxVoicePcm {
+            speaker_id,
+            dtx,
+            pcm_16k,
+        } => {
+            let mut p = Vec::with_capacity(5 + pcm_16k.len());
+            p.extend_from_slice(&speaker_id.to_be_bytes());
+            p.push(u8::from(*dtx));
+            p.extend_from_slice(pcm_16k);
+            (FRAME_RX_VOICE_PCM, p)
+        }
+        IpcFrame::TxVoicePcm {
+            utterance_id,
+            channels,
+            sample_rate,
+            pcm,
+        } => {
+            let mut p = Vec::with_capacity(9 + pcm.len());
+            p.extend_from_slice(&utterance_id.to_be_bytes());
+            p.push(*channels);
+            p.extend_from_slice(&sample_rate.to_be_bytes());
+            p.extend_from_slice(pcm);
+            (FRAME_TX_VOICE_PCM, p)
+        }
+        IpcFrame::TxVoiceEnd { utterance_id } => {
+            (FRAME_TX_VOICE_END, utterance_id.to_be_bytes().to_vec())
+        }
+    };
+
+    if payload.len() + 1 > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "IPC frame exceeds MAX_FRAME_BYTES",
+        ));
+    }
+    let len = (payload.len() + 1) as u32;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&[kind]).await?;
+    writer.write_all(&payload).await?;
+    Ok(())
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<IpcFrame>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid IPC frame length: {len}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).await?;
+    let kind = body[0];
+    let payload = &body[1..];
+
+    match kind {
+        FRAME_CONTROL_JSON => {
+            let s = String::from_utf8(payload.to_vec()).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("utf8: {e}"))
+            })?;
+            Ok(Some(IpcFrame::ControlJson(s)))
+        }
+        FRAME_RX_VOICE_PCM => {
+            if payload.len() < 5 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "short RX voice frame",
+                ));
+            }
+            let speaker_id = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let dtx = payload[4] != 0;
+            Ok(Some(IpcFrame::RxVoicePcm {
+                speaker_id,
+                dtx,
+                pcm_16k: payload[5..].to_vec(),
+            }))
+        }
+        FRAME_TX_VOICE_PCM => {
+            if payload.len() < 9 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "short TX voice frame",
+                ));
+            }
+            let utterance_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let channels = payload[4];
+            let sample_rate = u32::from_be_bytes([payload[5], payload[6], payload[7], payload[8]]);
+            Ok(Some(IpcFrame::TxVoicePcm {
+                utterance_id,
+                channels,
+                sample_rate,
+                pcm: payload[9..].to_vec(),
+            }))
+        }
+        FRAME_TX_VOICE_END => {
+            if payload.len() != 4 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid TX voice end frame",
+                ));
+            }
+            let utterance_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            Ok(Some(IpcFrame::TxVoiceEnd { utterance_id }))
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown IPC frame kind: {other}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn uds_frame_roundtrip_all_types() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+
+        let frames = vec![
+            IpcFrame::ControlJson(serde_json::to_string(&IpcCommand::Pause).unwrap()),
+            IpcFrame::RxVoicePcm {
+                speaker_id: 42,
+                dtx: false,
+                pcm_16k: vec![1, 2, 3, 4],
+            },
+            IpcFrame::TxVoicePcm {
+                utterance_id: 99,
+                channels: 1,
+                sample_rate: 22_050,
+                pcm: vec![10, 20, 30, 40],
+            },
+            IpcFrame::TxVoiceEnd { utterance_id: 99 },
+        ];
+
+        for f in &frames {
+            write_frame(&mut tx, f).await.unwrap();
+        }
+        tx.shutdown().await.unwrap();
+
+        let mut received = Vec::new();
+        while let Some(f) = read_frame(&mut rx).await.unwrap() {
+            received.push(f);
+        }
+        assert_eq!(received, frames);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_frame_header() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let huge = (MAX_FRAME_BYTES as u32) + 100;
+        tx.write_all(&huge.to_be_bytes()).await.unwrap();
+        let err = read_frame(&mut rx).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+}

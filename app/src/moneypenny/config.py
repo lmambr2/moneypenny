@@ -1,0 +1,237 @@
+"""Configuration contract for Moneypenny v2.
+
+Strict security split:
+- `Secrets` are read ONLY from process environment or systemd `CREDENTIALS_DIRECTORY`
+  (`LoadCredential`). They are NEVER persisted in SQLite and NEVER serialized by HTTP APIs.
+- `AppSettings` are typed, validated Pydantic v2 runtime settings stored atomically in the
+  SQLite `settings` table with live hot-reload.
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+def _read_secret(env_name: str, cred_name: str | None = None) -> str:
+    """Read secret from systemd CREDENTIALS_DIRECTORY first, then environment."""
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir:
+        fname = cred_name or env_name.lower()
+        p = Path(cred_dir) / fname
+        if p.is_file():
+            return p.read_text(encoding="utf-8").strip()
+    return os.environ.get(env_name, "").strip()
+
+
+@dataclass(frozen=True, slots=True)
+class Secrets:
+    """Runtime secrets loaded solely from systemd LoadCredential / EnvironmentFile."""
+
+    ts_server_password: str
+    ts_webquery_api_key: str
+    ts_identity: str
+    llm_api_key: str
+    uex_api_key: str
+    tidal_token: str
+    spotify_client_id: str
+    spotify_client_secret: str
+    mcp_token: str
+    session_secret: str
+
+    @classmethod
+    def from_env(cls, data_dir: Path | None = None) -> Secrets:
+        session_secret = _read_secret("SESSION_SECRET", "session_secret")
+        if not session_secret and data_dir is not None:
+            keyfile = data_dir / ".session-secret"
+            if keyfile.is_file():
+                session_secret = keyfile.read_text(encoding="utf-8").strip()
+            else:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                session_secret = secrets.token_hex(32)
+                keyfile.write_text(session_secret, encoding="utf-8")
+                os.chmod(keyfile, 0o600)
+        if not session_secret:
+            session_secret = secrets.token_hex(32)
+
+        return cls(
+            ts_server_password=_read_secret("TS6_SERVER_PASSWORD"),
+            ts_webquery_api_key=_read_secret("TS6_API_KEY"),
+            ts_identity=_read_secret("TS_IDENTITY"),
+            llm_api_key=_read_secret("LLM_API_KEY"),
+            uex_api_key=_read_secret("UEX_API_KEY"),
+            tidal_token=_read_secret("TIDAL_TOKEN"),
+            spotify_client_id=_read_secret("SPOTIFY_CLIENT_ID"),
+            spotify_client_secret=_read_secret("SPOTIFY_CLIENT_SECRET"),
+            mcp_token=_read_secret("MCP_TOKEN"),
+            session_secret=session_secret,
+        )
+
+    def status_summary(self) -> dict[str, bool]:
+        """Safe boolean presence flags for diagnostics UI — never exposes values."""
+        return {
+            "ts_server_password": bool(self.ts_server_password),
+            "ts_webquery_api_key": bool(self.ts_webquery_api_key),
+            "ts_identity": bool(self.ts_identity),
+            "llm_api_key": bool(self.llm_api_key),
+            "uex_api_key": bool(self.uex_api_key),
+            "tidal_token": bool(self.tidal_token),
+            "spotify_credentials": bool(self.spotify_client_id and self.spotify_client_secret),
+            "mcp_token": bool(self.mcp_token),
+            "session_secret": bool(self.session_secret),
+        }
+
+
+class LlmSettings(BaseModel):
+    enabled: bool = True
+    backend: Literal["auto", "ollama", "llama_server"] = "auto"
+    primary_url: str = "http://127.0.0.1:11434/v1"
+    primary_model: str = "hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL"
+    fallback_url: str = ""
+    fallback_model: str = ""
+    analyst_enabled: bool = False
+    analyst_url: str = "http://127.0.0.1:11434/v1"
+    analyst_model: str = "gemma-4-31b-it"
+    embedding_url: str = "http://127.0.0.1:11434/v1"
+    embedding_model: str = "nomic-embed-text"
+    rerank_url: str = ""
+    rerank_model: str = ""
+    cache_prompt: bool = True
+    temperature: float = Field(default=0.4, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=768, ge=64, le=8192)
+    history_ttl_hours: float = Field(default=4.0, ge=0.25, le=72.0)
+    persona_prompt: str = (
+        "You are Colonel Moneypenny, a sharp, composed, disciplined British military "
+        "operations officer and radio DJ serving an org on TeamSpeak. Be concise, direct, "
+        "and accurate. Cite doctrine sources when answering from the knowledge base."
+    )
+
+
+class RagSettings(BaseModel):
+    enabled: bool = True
+    top_k: int = Field(default=6, ge=1, le=25)
+    chunk_max_chars: int = Field(default=1200, ge=200, le=4000)
+    rrf_k: int = Field(default=60, ge=1, le=200)
+    auto_watch_file_drop: bool = True
+    default_classification: str = "unclassified"
+
+
+class VoiceSettings(BaseModel):
+    mode: Literal["off", "cascaded", "duplex"] = "cascaded"
+    wake_words: list[str] = Field(default_factory=lambda: ["moneypenny", "penny", "colonel"])
+    whisper_url: str = "http://127.0.0.1:9000"
+    piper_model_path: str = "/opt/moneypenny/models/piper/en_GB-cori-medium.onnx"
+    silero_vad_path: str = "/opt/moneypenny/models/silero/silero_vad.onnx"
+    duplex_ws_url: str = "ws://127.0.0.1:8999/v1/duplex"
+    vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    silence_ms: int = Field(default=650, ge=200, le=3000)
+    duck_volume: float = Field(default=15.0, ge=0.0, le=100.0)
+    reply_in_voice: bool = True
+
+
+class RadioSettings(BaseModel):
+    enabled: bool = False
+    dead_air_fill: bool = True
+    bumper_every_n_tracks: int = Field(default=3, ge=1, le=20)
+    harmonic_mixing: bool = True
+    min_artist_repeat_tracks: int = Field(default=4, ge=0, le=50)
+    station_name: str = "Moneypenny Ops Radio"
+    icecast_url: str = ""
+
+
+class RightsRule(BaseModel):
+    min_role: Literal["guest", "member", "dj", "analyst", "admin"] = "member"
+    allowed_uids: list[str] = Field(default_factory=list)
+    allowed_server_groups: list[str] = Field(default_factory=list)
+
+
+class RightsSettings(BaseModel):
+    default_deny: bool = True
+    admin_uids: list[str] = Field(default_factory=list)
+    admin_server_groups: list[str] = Field(default_factory=lambda: ["Server Admin", "Command"])
+    analyst_server_groups: list[str] = Field(default_factory=lambda: ["Analyst", "Intel", "Officer"])
+    dj_server_groups: list[str] = Field(default_factory=lambda: ["DJ", "Member"])
+    member_server_groups: list[str] = Field(default_factory=lambda: ["Member", "Normal"])
+    classification_groups: dict[str, list[str]] = Field(
+        default_factory=lambda: {
+            "unclassified": [],
+            "org": ["Member", "DJ", "Analyst", "Intel", "Officer", "Command", "Server Admin"],
+            "restricted": ["Analyst", "Intel", "Officer", "Command", "Server Admin"],
+            "classified": ["Command", "Server Admin"],
+        }
+    )
+    command_overrides: dict[str, RightsRule] = Field(default_factory=dict)
+
+
+class EconomySettings(BaseModel):
+    enabled: bool = True
+    uex_base_url: str = "https://api.uexcorp.space/2.0"
+    sc_trade_base_url: str = "https://sc-trade.tools/api"
+    sc_wiki_base_url: str = "https://api.star-citizen.wiki/api/v2"
+    cache_ttl_minutes: int = Field(default=60, ge=5, le=1440)
+    ship_list_filename: str = "Ship_List.md"
+
+
+class RoastSettings(BaseModel):
+    enabled: bool = True
+    capture_quotes: bool = True
+    max_quotes_per_user: int = Field(default=100, ge=10, le=1000)
+
+
+class McpSettings(BaseModel):
+    enabled: bool = False
+    require_confirmation_for_high_impact: bool = True
+
+
+class AppSettings(BaseModel):
+    bot_nickname: str = "Moneypenny"
+    default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
+    auto_follow: bool = False
+    idle_channel: str = ""
+    llm: LlmSettings = Field(default_factory=LlmSettings)
+    rag: RagSettings = Field(default_factory=RagSettings)
+    voice: VoiceSettings = Field(default_factory=VoiceSettings)
+    radio: RadioSettings = Field(default_factory=RadioSettings)
+    rights: RightsSettings = Field(default_factory=RightsSettings)
+    economy: EconomySettings = Field(default_factory=EconomySettings)
+    roast: RoastSettings = Field(default_factory=RoastSettings)
+    mcp: McpSettings = Field(default_factory=McpSettings)
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimePaths:
+    data_dir: Path
+    db_path: Path
+    music_dir: Path
+    doctrine_dir: Path
+    exports_dir: Path
+    ts_files_dir: Path | None
+    media_socket: Path
+
+    @classmethod
+    def from_env(cls) -> RuntimePaths:
+        data_dir = Path(os.environ.get("DATA_DIR", "./data")).resolve()
+        music_dir = Path(os.environ.get("MUSIC_DIR", "./music")).resolve()
+        doctrine_dir = Path(os.environ.get("DOCTRINE_DIR", str(data_dir / "doctrine"))).resolve()
+        exports_dir = Path(os.environ.get("EXPORTS_DIR", str(data_dir / "exports"))).resolve()
+        ts_files_raw = os.environ.get("TS6_FILES_DIR", "").strip()
+        ts_files_dir = Path(ts_files_raw).resolve() if ts_files_raw else None
+        import tempfile
+
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())
+        default_sock = str(Path(runtime_dir) / "moneypenny" / "media.sock")
+        media_socket = Path(os.environ.get("MEDIA_SOCKET_PATH", default_sock))
+        return cls(
+            data_dir=data_dir,
+            db_path=data_dir / "moneypenny.db",
+            music_dir=music_dir,
+            doctrine_dir=doctrine_dir,
+            exports_dir=exports_dir,
+            ts_files_dir=ts_files_dir,
+            media_socket=media_socket,
+        )

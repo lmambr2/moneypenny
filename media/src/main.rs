@@ -1,0 +1,634 @@
+// Copyright (c) 2026 Lane Ambrose
+// SPDX-License-Identifier: MIT
+
+//! `moneypenny-media` binary entrypoint.
+//!
+//! Owns TeamSpeak 6 connectivity (UDP voice + chat + HTTP WebQuery), per-speaker
+//! Opus decoding, real 2-bus 48 kHz stereo PCM mixing, ffmpeg playback, and the
+//! local Unix Domain Socket IPC bridge to `moneypenny-app`.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+
+use moneypenny_media::audio::mixer::MixerConfig;
+#[cfg(feature = "opus")]
+use moneypenny_media::audio::{codec::NativeOpus, rx_pool::SpeakerDecoderPool};
+use moneypenny_media::audio::{CHANNELS, FRAME_DURATION_MS, SAMPLE_RATE, native_opus_available};
+use moneypenny_media::fallback::try_handle_fallback;
+use moneypenny_media::ipc::{
+    ChannelInfo, ClientInfo, IpcCommand, IpcEvent, IpcFrame, read_frame, write_frame,
+};
+use moneypenny_media::player::ffmpeg::clamp_music_opus_bitrate_kbps;
+use moneypenny_media::player::{MediaEngine, PlayerEvent};
+use moneypenny_media::ts::{
+    CODEC_OPUS_MUSIC, LiveSession, OpusPacket, Target, TsConnectConfig, TsEvent, TsSession,
+    TsSessionExt, reconnect_delay_ms,
+};
+
+#[derive(Parser, Debug)]
+#[command(name = "moneypenny-media", version)]
+struct Args {
+    /// Unix Domain Socket path for moneypenny-app IPC.
+    #[arg(long, env = "MEDIA_SOCKET_PATH", default_value = "/tmp/moneypenny-media.sock")]
+    socket: PathBuf,
+
+    /// Data directory (stores generated ts-identity.txt if TS_IDENTITY env is unset).
+    #[arg(long, env = "DATA_DIR", default_value = "./data")]
+    data_dir: PathBuf,
+
+    /// Music directory root allowed for local file playback.
+    #[arg(long, env = "MUSIC_DIR", default_value = "./music")]
+    music_dir: PathBuf,
+
+    /// Target Opus music bitrate in kbps (0 = libopus Auto, 24..=160).
+    #[arg(long, env = "MUSIC_OPUS_BITRATE_KBPS", default_value_t = 64)]
+    bitrate_kbps: i32,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "moneypenny_media=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    tracing::info!(
+        socket = %args.socket.display(),
+        music_dir = %args.music_dir.display(),
+        native_opus = native_opus_available(),
+        "starting moneypenny-media"
+    );
+
+    let allowed_roots = vec![args.music_dir.clone(), args.data_dir.clone()];
+    let (engine, mut player_events) = MediaEngine::new(allowed_roots, MixerConfig::default());
+
+    let session: Option<Arc<LiveSession>> =
+        TsConnectConfig::from_env(&args.data_dir).map(|cfg| Arc::new(LiveSession::new(cfg)));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let app_connected = Arc::new(AtomicBool::new(false));
+    let (ipc_out_tx, ipc_out_rx) = mpsc::unbounded_channel::<IpcFrame>();
+    let ipc_out_rx = Arc::new(tokio::sync::Mutex::new(ipc_out_rx));
+
+    // Spawn 20 ms paced master mixer -> Opus encoder -> TS6 UDP voice thread.
+    let mixer_engine = Arc::clone(&engine);
+    let mixer_session = session.clone();
+    let mixer_shutdown = Arc::clone(&shutdown);
+    let bitrate_kbps = clamp_music_opus_bitrate_kbps(args.bitrate_kbps);
+    std::thread::Builder::new()
+        .name("audio-clock".into())
+        .spawn(move || {
+            run_audio_clock(mixer_engine, mixer_session, mixer_shutdown, bitrate_kbps);
+        })
+        .expect("spawn audio-clock");
+
+    // Forward PlayerEvents -> IPC outbound queue.
+    let player_ipc_tx = ipc_out_tx.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = player_events.recv().await {
+            let ipc_ev = match ev {
+                PlayerEvent::TrackStarted { track_id, source } => {
+                    IpcEvent::PlayerTrackStarted { track_id, source }
+                }
+                PlayerEvent::TrackEnded { track_id, reason } => {
+                    IpcEvent::PlayerTrackEnded { track_id, reason }
+                }
+                PlayerEvent::TrackError { track_id, error } => {
+                    IpcEvent::PlayerTrackError { track_id, error }
+                }
+            };
+            if let Ok(json) = serde_json::to_string(&ipc_ev) {
+                let _ = player_ipc_tx.send(IpcFrame::ControlJson(json));
+            }
+        }
+    });
+
+    // Spawn TeamSpeak supervisor + event/voice pump if TS6_HOST is configured.
+    if let Some(ts) = session.clone() {
+        let ts_conn = Arc::clone(&ts);
+        let ts_shutdown = Arc::clone(&shutdown);
+        std::thread::Builder::new()
+            .name("ts-supervisor".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("ts-supervisor runtime");
+                rt.block_on(async move {
+                    let mut attempt: u32 = 0;
+                    while !ts_shutdown.load(Ordering::SeqCst) {
+                        match ts_conn.connect().await {
+                            Ok(()) => {
+                                attempt = 0;
+                                tracing::info!("ts session: live");
+                                while ts_conn.is_connected() && !ts_shutdown.load(Ordering::SeqCst)
+                                {
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "ts connect failed");
+                            }
+                        }
+                        if ts_shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let delay = reconnect_delay_ms(attempt, 2_000, 60_000);
+                        attempt = attempt.saturating_add(1);
+                        tracing::info!(delay_ms = delay, "scheduling ts reconnect");
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                });
+            })
+            .expect("spawn ts-supervisor");
+
+        let ts_ev_session = Arc::clone(&ts);
+        let ts_ev_engine = Arc::clone(&engine);
+        let ts_ev_tx = ipc_out_tx.clone();
+        let ts_app_connected = Arc::clone(&app_connected);
+        tokio::spawn(async move {
+            run_ts_event_pump(ts_ev_session, ts_ev_engine, ts_ev_tx, ts_app_connected).await;
+        });
+    } else {
+        tracing::info!("TS6_HOST unset — running in media/IPC-only mode");
+    }
+
+    // Bind Unix Domain Socket with 0600 permissions.
+    if let Some(parent) = args.socket.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&args.socket);
+    let listener = UnixListener::bind(&args.socket).expect("bind UDS IPC socket");
+    let _ = std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600));
+    tracing::info!(socket = %args.socket.display(), "IPC socket listening");
+
+    let accept_engine = Arc::clone(&engine);
+    let accept_session = session.clone();
+    let accept_connected = Arc::clone(&app_connected);
+    let accept_out_tx = ipc_out_tx.clone();
+    let accept_out_rx = Arc::clone(&ipc_out_rx);
+
+    tokio::select! {
+        _ = async {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _addr)) => {
+                        tracing::info!("moneypenny-app connected over IPC");
+                        accept_connected.store(true, Ordering::SeqCst);
+                        handle_ipc_client(
+                            stream,
+                            Arc::clone(&accept_engine),
+                            accept_session.clone(),
+                            accept_out_tx.clone(),
+                            Arc::clone(&accept_out_rx),
+                        ).await;
+                        accept_connected.store(false, Ordering::SeqCst);
+                        tracing::warn!("moneypenny-app disconnected — emergency fallback active");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "UDS accept error");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        } => {}
+        _ = shutdown_signal() => {
+            tracing::info!("shutdown signal received");
+        }
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    engine.stop();
+    engine.flush_voice();
+    if let Some(ts) = session {
+        ts.close().await;
+    }
+    let _ = std::fs::remove_file(&args.socket);
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn run_audio_clock(
+    engine: Arc<MediaEngine>,
+    session: Option<Arc<LiveSession>>,
+    shutdown: Arc<AtomicBool>,
+    bitrate_kbps: u32,
+) {
+    #[cfg(feature = "opus")]
+    let mut encoder = {
+        let mut enc = NativeOpus::new(SAMPLE_RATE, CHANNELS).expect("init opus encoder");
+        let _ = enc.set_bitrate_bps((bitrate_kbps as i32) * 1000);
+        enc
+    };
+    #[cfg(not(feature = "opus"))]
+    let _ = (bitrate_kbps, SAMPLE_RATE, CHANNELS);
+
+    let mixer = engine.mixer();
+    let frame_period = Duration::from_millis(FRAME_DURATION_MS);
+    let mut next_tick = Instant::now();
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let frame_opt = {
+            let mut m = mixer.lock().expect("mixer lock");
+            m.next_frame()
+        };
+
+        if let Some(pcm_frame) = frame_opt {
+            engine.publish_tee_frame(&pcm_frame);
+            #[cfg(feature = "opus")]
+            if let Some(ts) = session.as_ref()
+                && ts.is_connected()
+                && let Ok(encoded) = encoder.encode(&pcm_frame)
+            {
+                let _ = ts.send_opus_now(OpusPacket {
+                    codec: CODEC_OPUS_MUSIC,
+                    data: encoded,
+                });
+            }
+            #[cfg(not(feature = "opus"))]
+            let _ = (&session, CODEC_OPUS_MUSIC, OpusPacket { codec: 0, data: vec![] });
+        }
+
+        next_tick += frame_period;
+        let now = Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > Duration::from_millis(200) {
+            next_tick = now;
+        }
+    }
+}
+
+async fn run_ts_event_pump(
+    session: Arc<LiveSession>,
+    engine: Arc<MediaEngine>,
+    out_tx: mpsc::UnboundedSender<IpcFrame>,
+    app_connected: Arc<AtomicBool>,
+) {
+    let mut rx = session.subscribe();
+    #[cfg(feature = "opus")]
+    let mut decoder_pool = SpeakerDecoderPool::new();
+
+    while let Ok(ev) = rx.recv().await {
+        match ev {
+            TsEvent::Connected => {
+                send_event(&out_tx, &IpcEvent::TsConnected);
+            }
+            TsEvent::Disconnected { reason } => {
+                send_event(&out_tx, &IpcEvent::TsDisconnected { reason });
+            }
+            TsEvent::TextMessage {
+                invoker_id,
+                invoker_uid,
+                invoker_name,
+                body,
+                invoker_groups,
+            } => {
+                if invoker_id == session.client_id() {
+                    continue;
+                }
+                if !app_connected.load(Ordering::SeqCst)
+                    && let Some(reply) = try_handle_fallback(&body, &engine)
+                {
+                    let _ = session.send_text(Target::Channel, &reply).await;
+                    continue;
+                }
+                let groups = session.groups_for(invoker_id, invoker_groups).await;
+                send_event(
+                    &out_tx,
+                    &IpcEvent::TsChat {
+                        invoker_id,
+                        invoker_uid,
+                        invoker_name,
+                        invoker_groups: groups,
+                        body,
+                    },
+                );
+            }
+            TsEvent::Poke {
+                invoker_id,
+                invoker_uid,
+                invoker_name,
+                body,
+            } => {
+                let groups = session.groups_for(invoker_id, Vec::new()).await;
+                send_event(
+                    &out_tx,
+                    &IpcEvent::TsPoke {
+                        invoker_id,
+                        invoker_uid,
+                        invoker_name,
+                        invoker_groups: groups,
+                        body,
+                    },
+                );
+            }
+            TsEvent::ClientEnter {
+                client_id,
+                nickname,
+            } => {
+                send_event(
+                    &out_tx,
+                    &IpcEvent::TsClientEnter {
+                        client_id,
+                        nickname,
+                    },
+                );
+            }
+            TsEvent::ClientLeave { client_id } => {
+                #[cfg(feature = "opus")]
+                decoder_pool.remove_speaker(client_id);
+                send_event(&out_tx, &IpcEvent::TsClientLeave { client_id });
+            }
+            TsEvent::VoiceData {
+                client_id,
+                codec,
+                opus,
+            } => {
+                #[cfg(feature = "opus")]
+                if app_connected.load(Ordering::Relaxed)
+                    && let Ok(Some(decoded)) = decoder_pool.decode_packet(client_id, codec, &opus)
+                {
+                    let _ = out_tx.send(IpcFrame::RxVoicePcm {
+                        speaker_id: decoded.speaker_id,
+                        dtx: decoded.dtx,
+                        pcm_16k: decoded.pcm_16k,
+                    });
+                }
+                #[cfg(not(feature = "opus"))]
+                let _ = (client_id, codec, opus);
+            }
+        }
+    }
+}
+
+fn send_event(tx: &mpsc::UnboundedSender<IpcFrame>, ev: &IpcEvent) {
+    if let Ok(json) = serde_json::to_string(ev) {
+        let _ = tx.send(IpcFrame::ControlJson(json));
+    }
+}
+
+async fn handle_ipc_client(
+    stream: UnixStream,
+    engine: Arc<MediaEngine>,
+    session: Option<Arc<LiveSession>>,
+    out_tx: mpsc::UnboundedSender<IpcFrame>,
+    out_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcFrame>>>,
+) {
+    let (mut reader, mut writer) = stream.into_split();
+
+    let hello = IpcEvent::Hello {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        native_opus: native_opus_available(),
+        ts_connected: session.as_ref().is_some_and(|s| s.is_connected()),
+        ts_client_id: session.as_ref().map_or(0, |s| s.client_id()),
+        ts_channel_id: session.as_ref().map_or(0, |s| s.channel_id()),
+    };
+    if let Ok(json) = serde_json::to_string(&hello)
+        && write_frame(&mut writer, &IpcFrame::ControlJson(json))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    let write_task = tokio::spawn(async move {
+        let mut rx = out_rx.lock().await;
+        while let Some(frame) = rx.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Ok(Some(frame)) = read_frame(&mut reader).await {
+        match frame {
+            IpcFrame::ControlJson(raw) => match serde_json::from_str::<IpcCommand>(&raw) {
+                Ok(cmd) => {
+                    dispatch_command(cmd, &engine, session.as_ref(), &out_tx).await;
+                }
+                Err(e) => {
+                    send_event(
+                        &out_tx,
+                        &IpcEvent::Error {
+                            message: format!("invalid IPC command JSON: {e}"),
+                        },
+                    );
+                }
+            },
+            IpcFrame::TxVoicePcm {
+                utterance_id,
+                channels,
+                sample_rate,
+                pcm,
+            } => {
+                if let Err(e) =
+                    engine.push_voice_pcm(utterance_id, sample_rate, u32::from(channels), &pcm)
+                {
+                    send_event(&out_tx, &IpcEvent::Error { message: e });
+                }
+            }
+            IpcFrame::TxVoiceEnd { utterance_id } => {
+                engine.finish_voice_utterance(utterance_id);
+            }
+            IpcFrame::RxVoicePcm { .. } => {}
+        }
+    }
+
+    write_task.abort();
+}
+
+async fn dispatch_command(
+    cmd: IpcCommand,
+    engine: &Arc<MediaEngine>,
+    session: Option<&Arc<LiveSession>>,
+    out_tx: &mpsc::UnboundedSender<IpcFrame>,
+) {
+    match cmd {
+        IpcCommand::Ping { id } => {
+            send_event(out_tx, &IpcEvent::Pong { id });
+        }
+        IpcCommand::Status { id } => {
+            let snap = engine.snapshot();
+            send_event(
+                out_tx,
+                &IpcEvent::Status {
+                    id,
+                    ts_connected: session.is_some_and(|s| s.is_connected()),
+                    ts_client_id: session.map_or(0, |s| s.client_id()),
+                    ts_channel_id: session.map_or(0, |s| s.channel_id()),
+                    native_opus: native_opus_available(),
+                    playback: serde_json::to_value(snap).unwrap_or_default(),
+                },
+            );
+        }
+        IpcCommand::SendChat {
+            target,
+            target_id,
+            body,
+        } => {
+            if let Some(ts) = session {
+                let t = match target.as_str() {
+                    "client" => Target::Client {
+                        id: target_id.unwrap_or(0),
+                    },
+                    "poke" => Target::Poke {
+                        id: target_id.unwrap_or(0),
+                    },
+                    _ => Target::Channel,
+                };
+                if let Err(e) = ts.send_text(t, &body).await {
+                    send_event(
+                        out_tx,
+                        &IpcEvent::Error {
+                            message: format!("send_chat failed: {e}"),
+                        },
+                    );
+                }
+            }
+        }
+        IpcCommand::JoinChannel {
+            channel_id,
+            channel_name,
+        } => {
+            if let Some(ts) = session {
+                let cid = match channel_id {
+                    Some(id) if id > 0 => Some(id),
+                    _ => match channel_name {
+                        Some(ref name) => ts.resolve_channel_id_by_name(name).await,
+                        None => None,
+                    },
+                };
+                if let Some(cid) = cid {
+                    let _ = ts.join_channel(cid).await;
+                }
+            }
+        }
+        IpcCommand::MoveClient {
+            client_id,
+            channel_id,
+        } => {
+            if let Some(ts) = session
+                && let Some(q) = ts.query()
+                && let Err(e) = q.client_move(client_id, channel_id).await
+            {
+                send_event(
+                    out_tx,
+                    &IpcEvent::Error {
+                        message: format!("move_client failed: {e}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::KickClient { client_id, message } => {
+            if let Some(ts) = session
+                && let Err(e) = ts.kick_client(client_id, &message).await
+            {
+                send_event(
+                    out_tx,
+                    &IpcEvent::Error {
+                        message: format!("kick_client failed: {e}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::ListClients { id } => {
+            let clients = if let Some(ts) = session {
+                ts.list_clients()
+                    .await
+                    .into_iter()
+                    .map(|c| ClientInfo {
+                        id: c.id,
+                        uid: c.uid,
+                        nickname: c.nickname,
+                        channel_id: c.channel_id,
+                        client_type: c.client_type as u8,
+                        server_groups: c.server_groups,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            send_event(out_tx, &IpcEvent::Clients { id, clients });
+        }
+        IpcCommand::ListChannels { id } => {
+            let channels = if let Some(ts) = session
+                && let Some(q) = ts.query()
+                && let Ok(rows) = q.channel_list().await
+            {
+                rows.into_iter()
+                    .map(|c| ChannelInfo {
+                        id: c.cid,
+                        name: c.name,
+                        parent_id: 0,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            send_event(out_tx, &IpcEvent::Channels { id, channels });
+        }
+        IpcCommand::SetAway { playing } => {
+            if let Some(ts) = session {
+                let _ = ts.set_away(playing).await;
+            }
+        }
+        IpcCommand::Play {
+            track_id,
+            source,
+            seek_seconds,
+            audio_filter,
+            max_seconds,
+        } => {
+            if let Err(e) = engine.play(track_id, source, seek_seconds, audio_filter, max_seconds) {
+                send_event(out_tx, &IpcEvent::Error { message: e });
+            }
+        }
+        IpcCommand::Stop => engine.stop(),
+        IpcCommand::Pause => {
+            engine.pause();
+        }
+        IpcCommand::Resume => {
+            engine.resume();
+        }
+        IpcCommand::Seek { seconds } => {
+            if let Err(e) = engine.seek(seconds) {
+                send_event(out_tx, &IpcEvent::Error { message: e });
+            }
+        }
+        IpcCommand::SetVolume { volume } => engine.set_volume(volume),
+        IpcCommand::SetDuck {
+            active,
+            duck_volume,
+        } => engine.set_duck(active, duck_volume),
+        IpcCommand::FlushVoice => engine.flush_voice(),
+    }
+}

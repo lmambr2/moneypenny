@@ -1,35 +1,35 @@
-# Dependencies
-node_modules/
-npm-debug.log*
+# Rust build outputs
+**/target/
 
-# Build outputs
+# Python / uv
+.venv/
+app/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
 dist/
 build/
-# Rust / N-API workspace crates
-**/target/
-bot/packages/audio-native/*.node
-# NAPI-RS regenerates the ESM shim on build; package `files` ships index.cjs only.
-bot/packages/audio-native/index.js
-bot/packages/audio-native/target/
 
-# Environment & secrets
+# Environment, secrets & runtime state (anchored so source dirs are never swallowed)
 .env
 .env.local
 .env.*.local
-# Runtime state dirs only — anchored so they don't swallow source dirs like
-# bot/src/data/ (an unanchored "data/" did exactly that and broke the build).
-/data/
-/bot/data/
+*.env
+!deploy/systemd/moneypenny.env.example
 *.pem
 *.key
+/data/
+/music/
+/models/
+*.db
+*.db-shm
+*.db-wal
 
-# ---------------------------------------------------------------------------
-# REAL doctrine / RAG corpus — NEVER in the public repo.
-# Runtime knowledge base: /bot/data/doctrine/ (under /bot/data/, ignored above).
-# Private wiki: separate doctrine.git on the host — not this GitHub tree.
-# Public templates only: docs/examples/doctrine/*.example.md (+ README).
-# Product how-to: docs/rag-ingestion.md, docs/rag-ingestion-cheatsheet.md
-# ---------------------------------------------------------------------------
+# REAL doctrine / RAG corpus — NEVER commit to the public repo.
+# Runtime corpus lives in /data/doctrine/ (ignored above).
+# Public repo holds only templates under docs/examples/doctrine/*.example.md.
 /doctrine/
 /doctrine.private/
 /private-doctrine/
@@ -37,70 +37,27 @@ bot/packages/audio-native/target/
 /org-doctrine/
 /my-doctrine/
 **/*.doctrine.local.md
-# Examples dir: only *.example.md + README (filled-in copies stay local)
 /docs/examples/doctrine/**
 !/docs/examples/doctrine/README.md
 !/docs/examples/doctrine/*.example.md
 
-# Models (large binaries — never commit weights)
-models/**/*.rkllm
-models/**/*.rknn
-models/**/*.onnx
-models/**/*.bin
-models/**/*.gguf
-models/**/*.safetensors
-models/convert/hf/
-models/convert/.venv/
-models/convert/.venv-rknn2/
-models/convert/vendor/
-models/npu-llm/**
-# Tokenizer/config sidecars shipped beside weights (the weights above are
-# ignored by extension, but these are plain JSON and were slipping through).
-models/**/tokenizer/
-!models/**/README.md
-!models/**/Modelfile
-# Allow small RKNN companion text assets
-!models/rknn/vocab_en.txt
-!models/rknn/mel_80_filters.txt
+# Large model weights
+**/*.onnx
+**/*.bin
+**/*.gguf
+**/*.safetensors
 
-# Local music library — populated at runtime by downloads/uploads, not source.
-# On a live deploy this is gigabytes of audio; it must never enter the repo.
-# Anchored: unanchored `music/` also ignored `bot/src/music/` (source).
-/music/
-/bot/music/
-
-# Logs & runtime
+# Logs, editors & local tooling
 *.log
 logs/
 tmp/
-
-# OS / editor
 .DS_Store
 Thumbs.db
 .idea/
-# Keep shared Biome/editor recommendations; ignore personal workspace state.
+*.swp
 .vscode/*
 !.vscode/extensions.json
 !.vscode/settings.json
-*.swp
-
-# Docker
-*.pid
-
-# Python (scripts, voice pipeline)
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-
-# Test artifacts
-coverage/
-.nyc_output/
-
-# Personal quickstart env (real LAN IP) — never commit
-phase0.env
-
-# Machine-local Claude settings (never commit)
 .claude/
 **/.claude/
 **/settings.local.json

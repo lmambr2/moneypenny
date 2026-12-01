@@ -1,18 +1,10 @@
-# Container image scanning for the bot image.
-#
-# Was committed as the unedited GitHub template: it built
-# `docker.io/my-organization/my-app` from the repo root, where there is no
-# Dockerfile, so every run failed before Trivy ever ran. It also only watched
-# `master`, which is the branch nothing lands on.
-#
-# Builds and scans the multi-stage Rust + Vue bot image (`crates/Dockerfile`).
 name: trivy
 
 on:
   push:
-    branches: [master, dev]
+    branches: [master, v2]
   pull_request:
-    branches: [master, dev]
+    branches: [master, v2]
   schedule:
     - cron: "22 12 * * 6"
   workflow_dispatch:
@@ -26,12 +18,11 @@ concurrency:
 
 jobs:
   scan:
-    name: scan bot image
+    name: scan repository dependencies & Containerfile
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read
-      # Only this job uploads SARIF.
       security-events: write
       actions: read
 
@@ -39,27 +30,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # Context is repo root because crates/Dockerfile builds both bot/web and crates/.
-      - name: Build the bot image
-        run: docker build -f crates/Dockerfile -t moneypenny-bot:${{ github.sha }} .
-
-      - name: Run Trivy
+      - name: Run Trivy fs scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: moneypenny-bot:${{ github.sha }}
+          scan-type: fs
+          scan-ref: .
           format: template
           template: "@/contrib/sarif.tpl"
           output: trivy-results.sarif
           severity: CRITICAL,HIGH
-          # Only CVEs with a fix available upstream. The first run reported 100
-          # alerts, none in our code or our dependencies: 95 were Debian base
-          # packages and 5 were npm's own bundled deps inside the Node image.
-          # Most carry no Debian fix, so without this the Security tab fills
-          # with findings that cannot be acted on and the real ones are lost.
-          # A fixable base-image CVE now means: rebuild, or bump the base image.
           ignore-unfixed: true
-          # Report rather than gate: base-image CVEs land without warning and
-          # must not block an unrelated push. The Security tab is the signal.
           exit-code: "0"
 
       - name: Upload results

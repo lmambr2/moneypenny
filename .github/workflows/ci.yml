@@ -2,133 +2,73 @@ name: CI
 
 on:
   push:
-    branches: [master, dev]
+    branches: [master, v2]
   pull_request:
-    branches: [master, dev]
+    branches: [master, v2]
   workflow_dispatch:
 
-# Least privilege: nothing here writes to the repo. Escalate per-job if that
-# ever changes — never at the workflow level.
 permissions:
   contents: read
 
-# A new push to the same ref supersedes the run in flight.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  rust:
-    name: rust (clippy + workspace tests)
+  rust-media:
+    name: rust media (clippy + tests)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-      - name: Install native media dependencies
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
-            libopus-dev pkg-config ffmpeg
-          cargo --version
-          rustc --version
-          pkg-config --modversion opus
-          ffmpeg -version | head -1
-
-      - name: Clippy
-        run: cargo clippy --manifest-path crates/Cargo.toml --workspace --all-targets -- -D warnings
-
-      - name: Workspace tests
-        run: cargo test --manifest-path crates/Cargo.toml --workspace
-
-  web:
-    name: web (vue lint + test + build + audit)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-      - name: Setup Node 22
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install libopus
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopus-dev pkg-config
+      - name: Cache Cargo
+        uses: actions/cache@v4
         with:
-          node-version: "22.23.5"
-          cache: npm
-          cache-dependency-path: bot/web/package-lock.json
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            media/target
+          key: ${{ runner.os }}-media-cargo-${{ hashFiles('media/Cargo.toml', 'media/Cargo.lock') }}
+      - name: Clippy (-D warnings)
+        run: cargo clippy --manifest-path media/Cargo.toml --all-targets -- -D warnings
+      - name: Rust unit tests
+        run: cargo test --manifest-path media/Cargo.toml
 
-      - name: Install (web)
-        working-directory: bot/web
-        run: npm ci
+  python-app:
+    name: python app (ruff + pytest + live Rust IPC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install libopus
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopus-dev pkg-config
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Build moneypenny-media binary for live IPC integration test
+        run: cargo build --manifest-path media/Cargo.toml
+      - name: Sync Python dependencies
+        run: uv sync --project app --frozen --extra dev
+      - name: Ruff lint
+        run: uv run --project app ruff check app/src app/tests
+      - name: Pytest suite (unit + live Rust IPC + English-only policy)
+        run: uv run --project app pytest -v app/tests
 
-      - name: Lint (web)
-        working-directory: bot/web
-        run: npm run lint
-
-      - name: Test (web)
-        working-directory: bot/web
-        run: npm test
-
-      - name: Build (web)
-        working-directory: bot/web
-        run: npm run build
-
-      - name: Audit (web)
-        working-directory: bot/web
-        run: npm audit --audit-level=moderate
-
-  sidecars-and-policy:
-    name: sidecars + shell + english-only policy
+  shell-and-deploy:
+    name: shell scripts + deploy lint
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-      - name: Python sidecar syntax check
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Syntax check shell scripts
+        run: bash -n deploy/deploy-server.sh scripts/*.sh
+      - name: Verify systemd unit syntax
         run: |
-          python3 -m py_compile services/*/*.py
-
-      - name: Shell syntax check
-        run: |
-          bash -n install.sh scripts/*.sh
-
-      - name: English-only source policy check
-        run: |
-          python3 - <<'PY'
-          import pathlib, re, sys
-
-          cjk = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
-          u_esc = re.compile(r"\\u\{([0-9a-fA-F]{4,6})\}|\\u([0-9a-fA-F]{4})")
-
-          def decode_escapes(text: str) -> str:
-              def repl(m):
-                  cp = int(m.group(1) or m.group(2), 16)
-                  return chr(cp) if cp <= 0x10FFFF else m.group(0)
-              return u_esc.sub(repl, text)
-
-          roots = [pathlib.Path("crates"), pathlib.Path("bot/web/src")]
-          bad = []
-          for root in roots:
-              if not root.exists():
-                  continue
-              for p in root.rglob("*"):
-                  if not p.is_file():
-                      continue
-                  parts = set(p.parts)
-                  if "target" in parts or "vendor" in parts or "node_modules" in parts or "dist" in parts:
-                      continue
-                  if p.suffix not in {".rs", ".ts", ".vue", ".js", ".mjs", ".json", ".toml", ".sql"}:
-                      continue
-                  raw = p.read_text(encoding="utf-8", errors="ignore")
-                  decoded = decode_escapes(raw)
-                  if cjk.search(raw) or cjk.search(decoded):
-                      bad.append(str(p))
-
-          if bad:
-              print("Non-English characters/escapes found in source:", "\n".join(bad), file=sys.stderr)
-              sys.exit(1)
-          print("English-only source policy check passed.")
-          PY
+          for unit in deploy/systemd/*.service; do
+            grep -q '^\[Unit\]' "$unit"
+            grep -q '^\[Service\]' "$unit"
+          done
+          grep -q '^\[Container\]' deploy/quadlets/whisper-server.container

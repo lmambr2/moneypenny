@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+{% block title %}Doctrine &amp; Memory — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="row between">
+    <h2>Rank-Gated Doctrine Knowledge Base</h2>
+    <div class="row">
+      <span class="muted">Your clearance:</span>
+      {% for c in allowed_classes %}<span class="badge">{{ c }}</span>{% endfor %}
+      {% if user.role == 'admin' %}
+      <button hx-post="/actions/doctrine/reindex" hx-target="#doc-flash">Reindex Disk</button>
+      {% endif %}
+    </div>
+  </div>
+  <div id="doc-flash"></div>
+  <form method="get" action="/doctrine" class="row" style="margin-bottom:0.75rem">
+    <input name="q" value="{{ query }}" placeholder="Test SQLite FTS5 + dense vector RRF hybrid search..." style="flex:1">
+    <button type="submit" class="primary">Search</button>
+  </form>
+
+  {% if hits %}
+  <h3>Hybrid Search Results</h3>
+  <table>
+    <thead><tr><th>Source</th><th>Class</th><th>Heading</th><th>Excerpt</th><th>RRF Score</th></tr></thead>
+    <tbody>
+      {% for h in hits %}
+      <tr>
+        <td class="mono">{{ h.payload.source }}</td>
+        <td><span class="badge">{{ h.payload.classification }}</span></td>
+        <td>{{ h.payload.heading }}</td>
+        <td class="muted">{{ h.payload.content[:180] }}...</td>
+        <td class="mono">{{ "%.4f"|format(h.score) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h3 style="margin-top:1rem">Indexed Documents ({{ docs | length }})</h3>
+  <table>
+    <thead><tr><th>Source</th><th>Title</th><th>Classification</th><th>Chunks</th><th>Export</th></tr></thead>
+    <tbody>
+      {% for d in docs %}
+      <tr>
+        <td class="mono">{{ d.source }}</td>
+        <td>{{ d.title }}</td>
+        <td><span class="badge">{{ d.classification }}</span></td>
+        <td>{{ d.chunks }}</td>
+        <td class="row">
+          <button hx-post="/actions/doctrine/export" hx-vals='{"source": "{{ d.source }}", "fmt": "pdf"}' hx-target="#doc-flash">PDF</button>
+          <button hx-post="/actions/doctrine/export" hx-vals='{"source": "{{ d.source }}", "fmt": "docx"}' hx-target="#doc-flash">DOCX</button>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">No accessible doctrine documents indexed yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if user.role == 'admin' %}
+<div class="card">
+  <h2>Create / Update Doctrine Markdown</h2>
+  <form hx-post="/actions/doctrine/save" hx-target="#doc-flash" class="stack">
+    <div>
+      <label>Relative Filename (inside DOCTRINE_DIR)</label>
+      <input name="filename" placeholder="ops/sop-comms.md" required>
+    </div>
+    <div>
+      <label>Markdown with YAML Frontmatter</label>
+      <textarea name="content" required>---
+title: Comms SOP
+classification: org
+tags: [comms, sop]
+---
+
+# Standard Operating Procedure
+</textarea>
+    </div>
+    <button type="submit" class="primary" style="width:fit-content">Save &amp; Index</button>
+  </form>
+</div>
+{% endif %}
+
+<div class="grid">
+  <div class="card">
+    <h2>Temporal Knowledge Graph</h2>
+    <table>
+      <thead><tr><th>Subject</th><th>Fact</th></tr></thead>
+      <tbody>
+        {% for k in kg_facts %}
+        <tr><td><strong>{{ k.subject }}</strong></td><td>{{ k.fact }}</td></tr>
+        {% else %}
+        <tr><td colspan="2" class="muted">No KG facts recorded.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Your Personal Memory</h2>
+    <table>
+      <thead><tr><th>Fact</th></tr></thead>
+      <tbody>
+        {% for m in memories %}
+        <tr><td>{{ m.fact }}</td></tr>
+        {% else %}
+        <tr><td class="muted">No personal memories stored yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

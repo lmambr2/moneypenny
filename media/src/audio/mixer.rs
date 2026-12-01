@@ -1,0 +1,319 @@
+// Copyright (c) 2026 Lane Ambrose
+// SPDX-License-Identifier: MIT
+
+//! Real 2-bus 48 kHz stereo PCM mixer.
+//!
+//! - **Bus A (Music):** `ffmpeg` decoded tracks / streams with volume curve & smooth
+//!   cosine duck ramp (120 ms = 6 frames).
+//! - **Bus B (Voice / TTS / Bumpers / Duplex):** 48 kHz stereo frames pushed from Python
+//!   with instant barge-in `flush_voice()` and automatic Bus A ducking while active.
+//! - **Master:** `soft_clip(Bus A * gain_a + Bus B * gain_b)` -> 3840-byte 20 ms frame.
+
+use std::collections::VecDeque;
+
+use crate::audio::pcm::{PLAYBACK_VOLUME_CURVE, resample_to_48k_stereo, soft_clip_i16};
+use crate::audio::{FRAME_SAMPLES_STEREO, PCM_FRAME_BYTES, Result};
+
+/// 6 frames * 20 ms = 120 ms smooth duck ramp.
+const DUCK_RAMP_FRAMES: f64 = 6.0;
+/// Cap Bus A queue at ~400 ms (20 frames) for responsive pause/stop/seek.
+const MAX_BUS_A_FRAMES: usize = 20;
+/// Cap Bus B queue at ~30 seconds (1500 frames) for long streamed TTS replies.
+const MAX_BUS_B_FRAMES: usize = 1_500;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MixerConfig {
+    /// Music slider 0..=100 (default 50).
+    pub music_volume: f64,
+    /// Target music volume percentage while ducked (default 15).
+    pub duck_volume: f64,
+    /// Voice/TTS Bus B gain multiplier (default 0.85, range 0.0..=2.0).
+    pub voice_gain: f64,
+}
+
+impl Default for MixerConfig {
+    fn default() -> Self {
+        Self {
+            music_volume: 50.0,
+            duck_volume: 15.0,
+            voice_gain: 0.85,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MixerStats {
+    pub bus_a_frames: usize,
+    pub bus_b_frames: usize,
+    pub duck_progress: f64,
+    pub active_utterance_id: Option<u32>,
+}
+
+struct VoiceFrame {
+    utterance_id: u32,
+    samples: Vec<i16>,
+}
+
+pub struct AudioMixer {
+    config: MixerConfig,
+    bus_a: VecDeque<Vec<i16>>,
+    bus_b: VecDeque<VoiceFrame>,
+    /// Leftover Bus B samples not yet filling a full 1920-sample (20 ms stereo) frame.
+    bus_b_tail: Vec<i16>,
+    bus_b_tail_utterance: u32,
+    /// Explicit STT/wake duck requested by voice pipeline (even before TTS starts).
+    explicit_duck: bool,
+    /// Smooth ramp progress 0.0 (unducked) ..= 1.0 (fully ducked).
+    duck_progress: f64,
+    /// Current utterance id being mixed on Bus B.
+    active_utterance: Option<u32>,
+}
+
+impl Default for AudioMixer {
+    fn default() -> Self {
+        Self::new(MixerConfig::default())
+    }
+}
+
+impl AudioMixer {
+    pub fn new(config: MixerConfig) -> Self {
+        Self {
+            config,
+            bus_a: VecDeque::with_capacity(MAX_BUS_A_FRAMES),
+            bus_b: VecDeque::with_capacity(64),
+            bus_b_tail: Vec::with_capacity(FRAME_SAMPLES_STEREO),
+            bus_b_tail_utterance: 0,
+            explicit_duck: false,
+            duck_progress: 0.0,
+            active_utterance: None,
+        }
+    }
+
+    pub fn set_music_volume(&mut self, volume_pct: f64) {
+        self.config.music_volume = volume_pct.clamp(0.0, 100.0);
+    }
+
+    pub fn set_duck_volume(&mut self, duck_pct: f64) {
+        self.config.duck_volume = duck_pct.clamp(0.0, 100.0);
+    }
+
+    pub fn set_voice_gain(&mut self, gain: f64) {
+        self.config.voice_gain = gain.clamp(0.0, 2.0);
+    }
+
+    pub fn set_explicit_duck(&mut self, active: bool) {
+        self.explicit_duck = active;
+    }
+
+    pub fn music_volume(&self) -> f64 {
+        self.config.music_volume
+    }
+
+    pub fn bus_a_has_capacity(&self) -> bool {
+        self.bus_a.len() < MAX_BUS_A_FRAMES
+    }
+
+    /// Push one 20 ms 48 kHz stereo frame (3840 bytes) onto Bus A (Music).
+    pub fn push_music_frame(&mut self, pcm_3840: &[u8]) -> bool {
+        if self.bus_a.len() >= MAX_BUS_A_FRAMES || pcm_3840.len() != PCM_FRAME_BYTES {
+            return false;
+        }
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES_STEREO);
+        for c in pcm_3840.as_chunks::<2>().0 {
+            samples.push(i16::from_le_bytes(*c));
+        }
+        self.bus_a.push_back(samples);
+        true
+    }
+
+    pub fn clear_music(&mut self) {
+        self.bus_a.clear();
+    }
+
+    /// Push arbitrary-rate mono/stereo s16le PCM onto Bus B (Voice / TTS / Bumpers / Duplex).
+    pub fn push_voice_pcm(
+        &mut self,
+        utterance_id: u32,
+        sample_rate: u32,
+        channels: u32,
+        pcm: &[u8],
+    ) -> Result<usize> {
+        let resampled = resample_to_48k_stereo(pcm, sample_rate, channels)?;
+        if resampled.is_empty() {
+            return Ok(0);
+        }
+
+        if self.bus_b_tail_utterance != utterance_id && !self.bus_b_tail.is_empty() {
+            self.flush_tail_padded();
+        }
+        self.bus_b_tail_utterance = utterance_id;
+
+        let mut queued = 0usize;
+        for &s in &resampled {
+            self.bus_b_tail.push(s);
+            if self.bus_b_tail.len() == FRAME_SAMPLES_STEREO {
+                if self.bus_b.len() >= MAX_BUS_B_FRAMES {
+                    self.bus_b.pop_front();
+                }
+                let frame = std::mem::replace(
+                    &mut self.bus_b_tail,
+                    Vec::with_capacity(FRAME_SAMPLES_STEREO),
+                );
+                self.bus_b.push_back(VoiceFrame {
+                    utterance_id,
+                    samples: frame,
+                });
+                queued += 1;
+            }
+        }
+        Ok(queued)
+    }
+
+    /// Pad any trailing partial samples of the current Bus B utterance into a final 20 ms frame.
+    pub fn finish_voice_utterance(&mut self, utterance_id: u32) {
+        if self.bus_b_tail_utterance == utterance_id && !self.bus_b_tail.is_empty() {
+            self.flush_tail_padded();
+        }
+    }
+
+    fn flush_tail_padded(&mut self) {
+        if self.bus_b_tail.is_empty() {
+            return;
+        }
+        self.bus_b_tail.resize(FRAME_SAMPLES_STEREO, 0);
+        if self.bus_b.len() >= MAX_BUS_B_FRAMES {
+            self.bus_b.pop_front();
+        }
+        let frame = std::mem::replace(
+            &mut self.bus_b_tail,
+            Vec::with_capacity(FRAME_SAMPLES_STEREO),
+        );
+        self.bus_b.push_back(VoiceFrame {
+            utterance_id: self.bus_b_tail_utterance,
+            samples: frame,
+        });
+    }
+
+    /// Instant barge-in flush: immediately drops queued Bus B speech without stopping Bus A music.
+    pub fn flush_voice(&mut self) {
+        self.bus_b.clear();
+        self.bus_b_tail.clear();
+        self.active_utterance = None;
+    }
+
+    pub fn stats(&self) -> MixerStats {
+        MixerStats {
+            bus_a_frames: self.bus_a.len(),
+            bus_b_frames: self.bus_b.len(),
+            duck_progress: self.duck_progress,
+            active_utterance_id: self.active_utterance,
+        }
+    }
+
+    /// Mix the next 20 ms master frame (3840 bytes).
+    /// Returns `None` when both Bus A and Bus B are idle (so TS doesn't receive silent packets).
+    pub fn next_frame(&mut self) -> Option<Vec<u8>> {
+        let a = self.bus_a.pop_front();
+        let b = self.bus_b.pop_front();
+
+        let voice_active = b.is_some();
+        self.active_utterance = b.as_ref().map(|f| f.utterance_id);
+
+        let should_duck = self.explicit_duck || voice_active;
+        let step = 1.0 / DUCK_RAMP_FRAMES;
+        if should_duck {
+            self.duck_progress = (self.duck_progress + step).min(1.0);
+        } else {
+            self.duck_progress = (self.duck_progress - step).max(0.0);
+        }
+
+        if a.is_none() && b.is_none() {
+            return None;
+        }
+
+        // Smooth cosine interpolation between normal volume and duck volume.
+        let smooth_t = 0.5 * (1.0 - (std::f64::consts::PI * self.duck_progress).cos());
+        let normal_vol = self.config.music_volume;
+        let duck_vol = self.config.duck_volume.min(normal_vol);
+        let effective_music_pct = normal_vol + (duck_vol - normal_vol) * smooth_t;
+        let gain_a = (effective_music_pct / 100.0) * PLAYBACK_VOLUME_CURVE;
+        let gain_b = self.config.voice_gain;
+
+        let mut out = Vec::with_capacity(PCM_FRAME_BYTES);
+        for i in 0..FRAME_SAMPLES_STEREO {
+            let va = a.as_ref().map_or(0.0, |buf| f64::from(buf[i]) * gain_a);
+            let vb = b
+                .as_ref()
+                .map_or(0.0, |vf| f64::from(vf.samples[i]) * gain_b);
+            let mixed = soft_clip_i16(va + vb);
+            out.extend_from_slice(&mixed.to_le_bytes());
+        }
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::pcm::{pcm_peak, samples_to_bytes};
+
+    fn tone_frame(amplitude: i16) -> Vec<u8> {
+        samples_to_bytes(&vec![amplitude; FRAME_SAMPLES_STEREO])
+    }
+
+    #[test]
+    fn idle_mixer_returns_none() {
+        let mut mixer = AudioMixer::default();
+        assert!(mixer.next_frame().is_none());
+    }
+
+    #[test]
+    fn bus_b_smoothly_ducks_bus_a_and_barge_in_flushes_only_bus_b() {
+        let mut mixer = AudioMixer::new(MixerConfig {
+            music_volume: 100.0,
+            duck_volume: 10.0,
+            voice_gain: 1.0,
+        });
+
+        // Push 10 frames of music (Bus A)
+        for _ in 0..10 {
+            assert!(mixer.push_music_frame(&tone_frame(20_000)));
+        }
+        let unducked = mixer.next_frame().unwrap();
+        let unducked_peak = pcm_peak(&unducked).unwrap();
+        // 20_000 * 1.0 * 0.2 = 4000
+        assert!((3950..=4050).contains(&unducked_peak));
+
+        // Now push 8 frames of silent/quiet voice onto Bus B (auto-ducks Bus A)
+        let voice_pcm = samples_to_bytes(&vec![0i16; FRAME_SAMPLES_STEREO * 8]);
+        mixer.push_voice_pcm(1, 48_000, 2, &voice_pcm).unwrap();
+
+        let mut ducked_peak = unducked_peak;
+        for _ in 0..6 {
+            let frame = mixer.next_frame().unwrap();
+            ducked_peak = pcm_peak(&frame).unwrap();
+        }
+        // Fully ducked: 20_000 * 0.1 * 0.2 = 400
+        assert!((380..=420).contains(&ducked_peak), "got {ducked_peak}");
+
+        // Barge-in flush clears Bus B while Bus A continues uninterrupted!
+        mixer.flush_voice();
+        assert_eq!(mixer.stats().bus_b_frames, 0);
+        assert!(mixer.stats().bus_a_frames > 0);
+        let recovered = mixer.next_frame().unwrap();
+        assert!(pcm_peak(&recovered).unwrap() > ducked_peak);
+    }
+
+    #[test]
+    fn voice_on_bus_b_plays_even_when_music_is_idle() {
+        let mut mixer = AudioMixer::default();
+        // Piper-like 22050 Hz mono voice chunk (~40 ms = 882 samples)
+        let mono = samples_to_bytes(&vec![10_000i16; 882]);
+        let queued = mixer.push_voice_pcm(42, 22_050, 1, &mono).unwrap();
+        mixer.finish_voice_utterance(42);
+        assert!(queued >= 1);
+        let out = mixer.next_frame().unwrap();
+        assert_eq!(out.len(), PCM_FRAME_BYTES);
+        assert!(pcm_peak(&out).unwrap() > 5_000);
+    }
+}

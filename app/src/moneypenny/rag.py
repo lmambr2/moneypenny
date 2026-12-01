@@ -1,0 +1,337 @@
+"""Rank-gated Doctrine RAG store, Pandoc/Typst exporter, and symlink-safe TS6 file-drop poller."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from moneypenny.brain import LlmClient
+from moneypenny.config import RagSettings
+from moneypenny.db.hybrid import HybridHit
+from moneypenny.db.store import Database
+from moneypenny.music import AUDIO_EXTENSIONS
+from moneypenny.rights import Identity, RightsEvaluator
+
+log = logging.getLogger(__name__)
+
+_SAFE_DOC_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,180}$")
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+
+
+@dataclass(slots=True)
+class ParsedDoc:
+    title: str
+    classification: str
+    tags: list[str]
+    valid_until: str | None
+    body: str
+
+
+def safe_doctrine_name(name: str) -> str | None:
+    """Validate relative doctrine path (owner invariant: blocks traversal, null bytes, leading /)."""
+    n = name.strip().replace("\\", "/")
+    if not n or n.startswith("/") or ".." in n.split("/") or "\x00" in n:
+        return None
+    if not _SAFE_DOC_NAME.match(n):
+        return None
+    if not n.lower().endswith(".md"):
+        n = f"{n}.md"
+    return n
+
+
+def parse_frontmatter(raw: str, default_classification: str = "unclassified") -> ParsedDoc:
+    text = raw.lstrip("\ufeff")
+    meta: dict[str, Any] = {}
+    body = text
+    m = _FRONTMATTER_RE.match(text)
+    if m:
+        try:
+            loaded = yaml.safe_load(m.group(1))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except yaml.YAMLError:
+            meta = {}
+        body = m.group(2)
+
+    title = str(meta.get("title") or "").strip()
+    if not title:
+        hm = _HEADING_RE.search(body)
+        title = hm.group(2).strip() if hm else ""
+
+    classification = str(meta.get("classification") or default_classification).strip().lower()
+    raw_tags = meta.get("tags") or []
+    if isinstance(raw_tags, str):
+        tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    elif isinstance(raw_tags, list):
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    else:
+        tags = []
+    valid_until = str(meta["valid_until"]).strip() if meta.get("valid_until") else None
+    return ParsedDoc(
+        title=title,
+        classification=classification or default_classification,
+        tags=tags,
+        valid_until=valid_until,
+        body=body.strip(),
+    )
+
+
+def chunk_markdown(body: str, max_chars: int = 1200) -> list[dict[str, str]]:
+    """Heading-first Markdown chunker keeping semantic sections intact."""
+    if not body.strip():
+        return []
+    sections: list[tuple[str, str]] = []
+    current_heading = "Overview"
+    current_lines: list[str] = []
+
+    for line in body.splitlines():
+        hm = re.match(r"^(#{1,6})\s+(.+)$", line)
+        if hm:
+            if current_lines:
+                sections.append((current_heading, "\n".join(current_lines).strip()))
+                current_lines = []
+            current_heading = hm.group(2).strip()
+        else:
+            current_lines.append(line)
+    if current_lines:
+        sections.append((current_heading, "\n".join(current_lines).strip()))
+
+    chunks: list[dict[str, str]] = []
+    for heading, content in sections:
+        if not content:
+            continue
+        if len(content) <= max_chars:
+            chunks.append({"heading": heading, "content": content})
+            continue
+        paras = [p.strip() for p in re.split(r"\n\s*\n", content) if p.strip()]
+        buf = ""
+        for para in paras:
+            if buf and len(buf) + len(para) + 2 > max_chars:
+                chunks.append({"heading": heading, "content": buf})
+                buf = para
+            else:
+                buf = f"{buf}\n\n{para}".strip()
+        if buf:
+            chunks.append({"heading": heading, "content": buf})
+    return chunks
+
+
+class DoctrineStore:
+    """Single ingest & hybrid-search owner for the runtime `doctrine/` corpus."""
+
+    def __init__(
+        self,
+        doctrine_dir: Path,
+        db: Database,
+        rights: RightsEvaluator,
+        settings: RagSettings,
+        llm: LlmClient | None = None,
+    ) -> None:
+        self.doctrine_dir = Path(doctrine_dir).resolve()
+        self.doctrine_dir.mkdir(parents=True, exist_ok=True)
+        self.db = db
+        self.rights = rights
+        self.settings = settings
+        self.llm = llm
+
+    def safe_path(self, rel_name: str) -> Path | None:
+        clean = safe_doctrine_name(rel_name)
+        if clean is None:
+            return None
+        candidate = (self.doctrine_dir / clean).resolve()
+        try:
+            candidate.relative_to(self.doctrine_dir)
+        except ValueError:
+            return None
+        return candidate
+
+    async def write_and_ingest(self, rel_name: str, markdown_text: str) -> dict[str, Any]:
+        target = self.safe_path(rel_name)
+        if target is None:
+            raise ValueError(f"Invalid doctrine document path: {rel_name!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(markdown_text, encoding="utf-8")
+        rel = target.relative_to(self.doctrine_dir).as_posix()
+        return await self.ingest_file(rel, markdown_text)
+
+    async def ingest_file(self, rel_source: str, raw_text: str) -> dict[str, Any]:
+        parsed = parse_frontmatter(raw_text, self.settings.default_classification)
+        chunks = chunk_markdown(parsed.body, max_chars=self.settings.chunk_max_chars)
+        sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+        if chunks and self.llm is not None:
+            texts = [f"{c['heading']}\n{c['content']}" for c in chunks]
+            vecs = await self.llm.embed(texts)
+            if vecs:
+                for ch, vec in zip(chunks, vecs, strict=True):
+                    ch["embedding"] = vec  # type: ignore[assignment]
+
+        count = self.db.replace_doctrine_doc(
+            source=rel_source,
+            title=parsed.title or rel_source,
+            classification=parsed.classification,
+            tags=",".join(parsed.tags),
+            valid_until=parsed.valid_until,
+            content_sha256=sha,
+            total_bytes=len(raw_text.encode("utf-8")),
+            chunks=chunks,
+        )
+        return {
+            "source": rel_source,
+            "title": parsed.title or rel_source,
+            "classification": parsed.classification,
+            "chunks": count,
+        }
+
+    async def reindex_all(self) -> dict[str, int]:
+        indexed = 0
+        total_chunks = 0
+        seen: set[str] = set()
+        for path in sorted(self.doctrine_dir.rglob("*.md")):
+            try:
+                resolved = path.resolve(strict=True)
+                rel = resolved.relative_to(self.doctrine_dir).as_posix()
+            except (OSError, ValueError):
+                continue
+            seen.add(rel)
+            text = resolved.read_text(encoding="utf-8", errors="replace")
+            info = await self.ingest_file(rel, text)
+            indexed += 1
+            total_chunks += int(info["chunks"])
+
+        # Prune DB rows whose source file was deleted from disk
+        for doc in self.db.list_doctrine_docs(allowed_classifications=None):
+            if doc["source"] not in seen:
+                self.db.delete_doctrine_doc(doc["source"])
+
+        return {"docs": indexed, "chunks": total_chunks}
+
+    async def search(self, query: str, identity: Identity, *, top_k: int | None = None) -> list[HybridHit]:
+        allowed = self.rights.allowed_classifications(identity)
+        if not allowed:
+            return []
+        k = top_k or self.settings.top_k
+        q_vec: list[float] | None = None
+        if self.llm is not None:
+            vecs = await self.llm.embed([query])
+            if vecs:
+                q_vec = vecs[0]
+
+        hits = self.db.search_doctrine_hybrid(
+            query,
+            allowed_classifications=allowed,
+            query_embedding=q_vec,
+            top_k=k * 2 if (self.llm and self.llm.settings.rerank_url) else k,
+            rrf_k=self.settings.rrf_k,
+        )
+
+        if hits and self.llm is not None and self.llm.settings.rerank_url:
+            docs = [f"{h.payload.get('heading', '')}\n{h.payload.get('content', '')}" for h in hits]
+            order = await self.llm.rerank(query, docs, k)
+            if order:
+                hits = [hits[i] for i in order if 0 <= i < len(hits)]
+        return hits[:k]
+
+
+async def export_markdown_document(
+    markdown_text: str,
+    *,
+    stem: str,
+    fmt: str,
+    exports_dir: Path,
+) -> Path:
+    """Export Markdown to PDF (via Pandoc + Typst) or DOCX with strict path containment."""
+    fmt_clean = fmt.strip().lower()
+    if fmt_clean not in ("pdf", "docx"):
+        raise ValueError("Unsupported export format; expected 'pdf' or 'docx'")
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem.strip())[:80] or "export"
+    out_dir = Path(exports_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_path = (out_dir / f"{safe_stem}.md").resolve()
+    out_path = (out_dir / f"{safe_stem}.{fmt_clean}").resolve()
+    md_path.relative_to(out_dir)
+    out_path.relative_to(out_dir)
+
+    md_path.write_text(markdown_text, encoding="utf-8")
+    args = ["pandoc", str(md_path), "-o", str(out_path)]
+    if fmt_clean == "pdf":
+        args.extend(["--pdf-engine=typst"])
+
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+    if proc.returncode != 0 or not out_path.is_file():
+        raise RuntimeError(f"pandoc export failed (rc={proc.returncode}): {stderr.decode(errors='replace').strip()}")
+    return out_path
+
+
+class FileDropWatcher:
+    """Symlink-contained scanner for co-located TeamSpeak 6 `files/` channel drops."""
+
+    def __init__(
+        self,
+        ts_files_dir: Path | None,
+        db: Database,
+        doctrine: DoctrineStore,
+        music_dir: Path,
+        ship_list_filename: str = "Ship_List.md",
+        on_ship_list: Any | None = None,
+    ) -> None:
+        self.ts_files_dir = ts_files_dir.resolve() if ts_files_dir else None
+        self.db = db
+        self.doctrine = doctrine
+        self.music_dir = music_dir.resolve()
+        self.ship_list_filename = ship_list_filename
+        self.on_ship_list = on_ship_list
+
+    async def poll_once(self) -> list[dict[str, str]]:
+        if not self.ts_files_dir or not self.ts_files_dir.is_dir():
+            return []
+        processed: list[dict[str, str]] = []
+        for path in sorted(self.ts_files_dir.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                resolved = path.resolve(strict=True)
+                rel = resolved.relative_to(self.ts_files_dir)
+            except (OSError, ValueError):
+                continue
+            stat = resolved.stat()
+            file_key = f"{rel.as_posix()}:{stat.st_mtime_ns}:{stat.st_size}"
+            if self.db.is_file_ingested(file_key):
+                continue
+
+            name = resolved.name
+            if name.lower() == self.ship_list_filename.lower() and self.on_ship_list:
+                text = resolved.read_text(encoding="utf-8", errors="replace")
+                res = self.on_ship_list(text)
+                self.db.mark_ingested_file(file_key, name, "ship_list", str(res))
+                processed.append({"name": name, "kind": "ship_list"})
+            elif resolved.suffix.lower() == ".md":
+                text = resolved.read_text(encoding="utf-8", errors="replace")
+                safe_rel = safe_doctrine_name(f"drops/{name}")
+                if safe_rel:
+                    await self.doctrine.write_and_ingest(safe_rel, text)
+                    self.db.mark_ingested_file(file_key, name, "doctrine", safe_rel)
+                    processed.append({"name": name, "kind": "doctrine"})
+            elif resolved.suffix.lower() in AUDIO_EXTENSIONS:
+                drops_music = (self.music_dir / "drops").resolve()
+                drops_music.mkdir(parents=True, exist_ok=True)
+                dest = (drops_music / Path(name).name).resolve()
+                dest.relative_to(self.music_dir)
+                shutil.copy2(resolved, dest)
+                self.db.mark_ingested_file(file_key, name, "audio", str(dest.name))
+                processed.append({"name": name, "kind": "audio"})
+        return processed

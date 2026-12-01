@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Sign In — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="auth-wrap card">
+  <h2>Moneypenny Operator Console</h2>
+  <p class="muted">Sign in to manage playback, doctrine, radio, economy, and settings.</p>
+  {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+  <form method="post" action="/login" class="stack">
+    <div>
+      <label for="username">Username</label>
+      <input id="username" name="username" required autofocus>
+    </div>
+    <div>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required>
+    </div>
+    <button type="submit" class="primary">Sign In</button>
+  </form>
+</div>
+{% endblock %}

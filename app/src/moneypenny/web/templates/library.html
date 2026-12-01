@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Library — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="row between">
+    <h2>Local Music Library ({{ tracks | length }} shown)</h2>
+    <button hx-post="/actions/library/rescan" hx-target="#lib-flash" hx-swap="innerHTML">Rescan Disk</button>
+  </div>
+  <div id="lib-flash"></div>
+  <form method="get" action="/library" class="row" style="margin-bottom:0.75rem">
+    <input name="q" value="{{ query }}" placeholder="Filter local tracks by title, artist, album..." style="flex:1">
+    <button type="submit">Filter</button>
+  </form>
+  <table>
+    <thead><tr><th>Title</th><th>Artist</th><th>Album</th><th>Actions</th></tr></thead>
+    <tbody>
+      {% for t in tracks %}
+      <tr>
+        <td>{{ t.title }}</td>
+        <td class="muted">{{ t.artist }}</td>
+        <td class="muted">{{ t.album }}</td>
+        <td class="row">
+          <button hx-post="/actions/command" hx-vals='{"command": "!play {{ t.title }}"}' hx-target="#lib-flash">Play</button>
+          <button hx-post="/actions/command" hx-vals='{"command": "!add {{ t.title }}"}' hx-target="#lib-flash">Queue</button>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">No local tracks found in MUSIC_DIR.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>Playlists</h2>
+    <form method="post" action="/actions/playlists/create" class="row" style="margin-bottom:0.75rem">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input name="name" placeholder="New playlist name" required style="flex:1">
+      <button type="submit" class="primary">Create</button>
+    </form>
+    <table>
+      <thead><tr><th>Name</th><th>Tracks</th><th>Action</th></tr></thead>
+      <tbody>
+        {% for pl in playlists %}
+        <tr>
+          <td>{{ pl.name }}</td>
+          <td>{{ pl.track_count }}</td>
+          <td><button hx-post="/actions/command" hx-vals='{"command": "!playlist play {{ pl.name }}"}' hx-target="#lib-flash">Load</button></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="muted">No playlists created yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Playback Blacklist</h2>
+    <table>
+      <thead><tr><th>Track</th><th>Reason</th></tr></thead>
+      <tbody>
+        {% for b in blacklist %}
+        <tr>
+          <td>{{ b.name or b.track_key }}</td>
+          <td class="muted">{{ b.reason }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="2" class="muted">No blacklisted tracks.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
