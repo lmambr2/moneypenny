@@ -125,6 +125,8 @@ pub fn build_ffmpeg_args(
     if url.starts_with("http://") || url.starts_with("https://") {
         args.extend(
             [
+                "-max_redirects",
+                "0",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
@@ -227,9 +229,12 @@ mod tests {
     #[test]
     fn http_reconnect_and_seek() {
         let a = build_ffmpeg_args("https://ex/a.mp3", 12.0, None, Some(30.0));
+        assert!(a.windows(2).any(|w| w == ["-max_redirects", "0"]));
         assert!(a.contains(&"-reconnect".into()));
         assert!(a.windows(2).any(|w| w == ["-ss", "12"]));
         assert!(a.windows(2).any(|w| w == ["-t", "30"]));
+        let local = build_ffmpeg_args("/music/a.mp3", 0.0, None, None);
+        assert!(!local.contains(&"-max_redirects".into()));
     }
 
     #[test]

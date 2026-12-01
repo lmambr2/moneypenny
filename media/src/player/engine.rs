@@ -4,7 +4,7 @@
 //! `MediaEngine`: feeds `ffmpeg` 48 kHz stereo PCM into `AudioMixer` Bus A,
 //! enforces local path containment + SSRF `url_guard`, and coordinates Bus B voice mixing.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ use crate::player::ffmpeg::{
     StallAction, StallCheckInput, build_ffmpeg_args, classify_stall, decide_stall_action,
     mid_track_stall_attempts, stall_action_for_url,
 };
-use crate::player::url_guard::{assert_public_playback_url, is_configured_librespot_url};
+use crate::player::url_guard::{is_configured_librespot_url, resolve_safe_playback_url_async};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlaybackSnapshot {
@@ -106,36 +106,43 @@ impl MediaEngine {
         }
     }
 
-    /// Resolve and validate a playback source:
-    /// - `http://` / `https://` -> validated via SSRF `check_playback_url`.
+    /// Resolve and validate a playback source asynchronously:
+    /// - `http://` / `https://` -> validated via async SSRF + redirect guard, returning the final URL.
     /// - Local path -> canonicalized and verified to reside inside one of `allowed_roots`.
-    pub fn validate_source(&self, source: &str) -> Result<String, String> {
+    pub async fn validate_source(&self, source: &str) -> Result<String, String> {
         let trimmed = source.trim();
         if trimmed.is_empty() {
             return Err("empty playback source".into());
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            if assert_public_playback_url(trimmed) || is_configured_librespot_url(trimmed) {
+            if is_configured_librespot_url(trimmed) {
                 return Ok(trimmed.to_string());
             }
-            return Err("SSRF guard rejected playback URL".into());
+            return resolve_safe_playback_url_async(trimmed)
+                .await
+                .ok_or_else(|| "SSRF guard rejected playback URL".to_string());
         }
-        let candidate = Path::new(trimmed);
-        let canonical = candidate
-            .canonicalize()
-            .map_err(|e| format!("local file unreadable: {e}"))?;
-        if !canonical.is_file() {
-            return Err("local path is not a regular file".into());
-        }
-        let allowed = self.allowed_roots.iter().any(|root| {
-            root.canonicalize()
-                .ok()
-                .is_some_and(|r| canonical.starts_with(&r))
-        });
-        if !allowed {
-            return Err("local path outside allowed media directories".into());
-        }
-        Ok(canonical.to_string_lossy().into_owned())
+        let candidate = PathBuf::from(trimmed);
+        let allowed_roots = self.allowed_roots.clone();
+        tokio::task::spawn_blocking(move || {
+            let canonical = candidate
+                .canonicalize()
+                .map_err(|e| format!("local file unreadable: {e}"))?;
+            if !canonical.is_file() {
+                return Err("local path is not a regular file".into());
+            }
+            let allowed = allowed_roots.iter().any(|root| {
+                root.canonicalize()
+                    .ok()
+                    .is_some_and(|r| canonical.starts_with(&r))
+            });
+            if !allowed {
+                return Err("local path outside allowed media directories".into());
+            }
+            Ok(canonical.to_string_lossy().into_owned())
+        })
+        .await
+        .map_err(|e| format!("path validation task failed: {e}"))?
     }
 
     pub fn play(
@@ -146,40 +153,56 @@ impl MediaEngine {
         audio_filter: Option<String>,
         max_seconds: Option<f64>,
     ) -> Result<(), String> {
-        let safe_source = self.validate_source(&source)?;
+        if source.trim().is_empty() {
+            return Err("empty playback source".into());
+        }
         self.stop_music_only("replaced");
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (stop_tx, stop_rx) = watch::channel(false);
+        let seek_clamped = seek_seconds.max(0.0);
         self.paused.store(false, Ordering::SeqCst);
-        self.elapsed_ms.store(
-            (seek_seconds.max(0.0) * 1000.0) as u64,
-            Ordering::SeqCst,
-        );
-
-        {
-            let mut active = self.active.lock().expect("active lock");
-            *active = Some(ActiveJob {
-                generation,
-                stop_tx,
-                source: safe_source.clone(),
-                track_id: track_id.clone(),
-            });
-        }
-
-        let _ = self.events_tx.send(PlayerEvent::TrackStarted {
-            track_id: track_id.clone(),
-            source: safe_source.clone(),
-        });
+        self.elapsed_ms
+            .store((seek_clamped * 1000.0) as u64, Ordering::SeqCst);
 
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let safe_source = match engine.validate_source(&source).await {
+                Ok(s) => s,
+                Err(error) => {
+                    if engine.generation.load(Ordering::SeqCst) == generation {
+                        let _ = engine
+                            .events_tx
+                            .send(PlayerEvent::TrackError { track_id, error });
+                    }
+                    return;
+                }
+            };
+
+            {
+                let mut active = engine.active.lock().expect("active lock");
+                if engine.generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                *active = Some(ActiveJob {
+                    generation,
+                    stop_tx,
+                    source: safe_source.clone(),
+                    track_id: track_id.clone(),
+                });
+            }
+
+            let _ = engine.events_tx.send(PlayerEvent::TrackStarted {
+                track_id: track_id.clone(),
+                source: safe_source.clone(),
+            });
+
             engine
                 .run_ffmpeg_feeder(
                     generation,
                     track_id,
                     safe_source,
-                    seek_seconds.max(0.0),
+                    seek_clamped,
                     audio_filter,
                     max_seconds,
                     stop_rx,
@@ -194,6 +217,7 @@ impl MediaEngine {
     }
 
     fn stop_music_only(&self, _reason: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let prev = self.active.lock().expect("active lock").take();
         if let Some(job) = prev {
             let _ = job.stop_tx.send(true);
@@ -436,8 +460,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    #[test]
-    fn validate_source_blocks_traversal_and_private_urls() {
+    #[tokio::test]
+    async fn validate_source_blocks_traversal_and_private_urls() {
         let tmp = std::env::temp_dir().join(format!("mp-media-test-{}", std::process::id()));
         let music = tmp.join("music");
         let outside = tmp.join("secret.txt");
@@ -447,11 +471,21 @@ mod tests {
         fs::write(&inside, b"mp3").unwrap();
 
         let (engine, _rx) = MediaEngine::new(vec![music.clone()], MixerConfig::default());
-        assert!(engine.validate_source(inside.to_str().unwrap()).is_ok());
-        assert!(engine.validate_source(outside.to_str().unwrap()).is_err());
-        assert!(engine.validate_source("http://127.0.0.1:11434/api").is_err());
-        assert!(engine.validate_source("http://169.254.169.254/latest").is_err());
-        assert!(engine.validate_source("file:///etc/passwd").is_err());
+        assert!(engine.validate_source(inside.to_str().unwrap()).await.is_ok());
+        assert!(engine.validate_source(outside.to_str().unwrap()).await.is_err());
+        assert!(
+            engine
+                .validate_source("http://127.0.0.1:11434/api")
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .validate_source("http://169.254.169.254/latest")
+                .await
+                .is_err()
+        );
+        assert!(engine.validate_source("file:///etc/passwd").await.is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

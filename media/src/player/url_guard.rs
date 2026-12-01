@@ -3,7 +3,8 @@
 
 //! SSRF guard for URLs passed to ffmpeg / yt-dlp.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const BLOCKED_HOSTNAMES: &[&str] = &[
     "localhost",
@@ -228,37 +229,7 @@ pub fn is_configured_librespot_url(url: &str) -> bool {
         && b.port_or_known_default() == u.port_or_known_default()
 }
 
-/// Also resolve DNS and reject private A/AAAA. Fail-closed on lookup error.
-pub fn assert_public_playback_url(input: &str) -> bool {
-    if !is_public_playback_url(input) {
-        return false;
-    }
-    let Some((host, _)) = parse_http_host(input) else {
-        return false;
-    };
-    let h = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if is_explicitly_allowed_stream_host(&h) || host_to_ip(&host).is_some() {
-        return true;
-    }
-    let lookup = format!("{host}:443").to_socket_addrs();
-    let Ok(addrs) = lookup else {
-        return false;
-    };
-    let mut any = false;
-    for a in addrs {
-        any = true;
-        if ip_blocked_for_playback(a.ip()) {
-            return false;
-        }
-    }
-    any
-}
-
 /// Async DNS-checked SSRF guard with a 1500 ms lookup timeout.
-#[allow(dead_code)]
 pub async fn assert_public_playback_url_async(input: &str) -> bool {
     if !is_public_playback_url(input) {
         return false;
@@ -292,23 +263,31 @@ pub async fn assert_public_playback_url_async(input: &str) -> bool {
     any
 }
 
-/// Follow up to 5 HTTP redirects manually, validating every hop against the
-/// SSRF guard so ffmpeg cannot be bounced via 302 to internal services.
-pub async fn resolve_safe_playback_url_async(input: &str) -> Option<String> {
+async fn resolve_safe_playback_url_with<F, Fut>(
+    input: &str,
+    mut validate: F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Fut,
+    Fut: Future<Output = bool>,
+{
     let mut current = input.trim().to_string();
-    if !assert_public_playback_url_async(&current).await {
+    if !validate(&current).await {
         return None;
     }
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(4))
         .build()
         .ok()?;
     for _ in 0..5 {
-        let res = match client.head(&current).send().await {
-            Ok(r) => r,
-            Err(_) => return Some(current),
-        };
+        let res = client
+            .get(&current)
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .send()
+            .await
+            .ok()?;
         if res.status().is_redirection() {
             let loc = res
                 .headers()
@@ -326,6 +305,17 @@ pub async fn resolve_safe_playback_url_async(input: &str) -> Option<String> {
     }
     // Too many redirects — fail closed.
     None
+}
+
+/// Follow up to 5 HTTP redirects manually, validating every hop against the
+/// SSRF guard and failing closed on network/HTTP errors so ffmpeg cannot be
+/// bounced via 302 to internal services.
+pub async fn resolve_safe_playback_url_async(input: &str) -> Option<String> {
+    resolve_safe_playback_url_with(input, |u| {
+        let owned = u.to_string();
+        async move { assert_public_playback_url_async(&owned).await }
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -360,25 +350,94 @@ mod tests {
         assert!(!is_public_playback_url("http://user@127.0.0.1/x"));
     }
 
-    #[test]
-    fn rejects_mapped_ipv6_and_unspecified() {
+    #[tokio::test]
+    async fn rejects_mapped_ipv6_and_unspecified() {
         assert!(!is_public_playback_url("http://[::ffff:127.0.0.1]/x"));
         assert!(!is_public_playback_url("http://[::ffff:169.254.169.254]/"));
         assert!(!is_public_playback_url("http://[::1]/x"));
         assert!(!is_public_playback_url("http://[::]/x"));
         assert!(!is_public_playback_url("http://[fc00::1]/x"));
         assert!(!is_public_playback_url("http://[fe80::1]/x"));
-        assert!(!assert_public_playback_url(
-            "http://[::ffff:127.0.0.1]/a.mp3"
-        ));
-        assert!(!assert_public_playback_url(
-            "http://[::ffff:169.254.169.254]/"
-        ));
+        assert!(
+            !assert_public_playback_url_async("http://[::ffff:127.0.0.1]/a.mp3").await
+        );
+        assert!(
+            !assert_public_playback_url_async("http://[::ffff:169.254.169.254]/").await
+        );
     }
 
     #[test]
     fn rejects_decimal_ipv4() {
         // 127.0.0.1
         assert!(!is_public_playback_url("http://2130706433/x"));
+    }
+
+    #[tokio::test]
+    async fn redirect_resolver_rejects_private_targets_and_fails_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/redir-loopback" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:11434/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/redir-metadata" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/reset" => {
+                            drop(sock);
+                        }
+                        _ => {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let allow_initial = |u: &str| {
+            let ok = u.starts_with(&base);
+            async move { ok }
+        };
+
+        assert!(
+            resolve_safe_playback_url_with(&format!("{base}/redir-loopback"), allow_initial)
+                .await
+                .is_none()
+        );
+        assert!(
+            resolve_safe_playback_url_with(&format!("{base}/redir-metadata"), allow_initial)
+                .await
+                .is_none()
+        );
+        assert!(
+            resolve_safe_playback_url_with(&format!("{base}/reset"), allow_initial)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            resolve_safe_playback_url_with(&format!("{base}/ok"), allow_initial).await,
+            Some(format!("{base}/ok"))
+        );
     }
 }

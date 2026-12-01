@@ -41,31 +41,71 @@ class Track:
         return asdict(self)
 
 
-def is_safe_public_url(url: str) -> bool:
-    """Defense-in-depth SSRF check (paired with Rust's url_guard)."""
+def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+
+
+def _validate_url_host_literal(url: str) -> tuple[str, int] | None:
     try:
         parsed = urlparse(url.strip())
     except ValueError:
-        return False
+        return None
     if parsed.scheme not in ("http", "https"):
-        return False
+        return None
     if parsed.username or parsed.password:
-        return False
+        return None
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or host in _BLOCKED_HOSTS or host.endswith(".localhost"):
+        return None
+    return host, parsed.port or 443
+
+
+def is_safe_public_url(url: str) -> bool:
+    """Synchronous defense-in-depth SSRF check (paired with Rust's url_guard)."""
+    hp = _validate_url_host_literal(url)
+    if hp is None:
         return False
+    host, port = hp
     try:
         ip = ipaddress.ip_address(host)
-        return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved)
+        return not _ip_is_blocked(ip)
     except ValueError:
         pass
     try:
-        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
         return False
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        if _ip_is_blocked(ip):
+            return False
+    return bool(infos)
+
+
+async def is_safe_public_url_async(url: str) -> bool:
+    """Non-blocking async SSRF check for FastAPI / asyncio handlers."""
+    hp = _validate_url_host_literal(url)
+    if hp is None:
+        return False
+    host, port = hp
+    try:
+        ip = ipaddress.ip_address(host)
+        return not _ip_is_blocked(ip)
+    except ValueError:
+        pass
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+            timeout=2.0,
+        )
+    except (OSError, TimeoutError):
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if _ip_is_blocked(ip):
             return False
     return bool(infos)
 
@@ -188,7 +228,7 @@ async def resolve_youtube(query_or_url: str, *, requested_by: str = "") -> Track
     first_line = stdout.decode("utf-8", errors="replace").splitlines()[0]
     info = json.loads(first_line)
     stream_url = info.get("url")
-    if not isinstance(stream_url, str) or not stream_url.startswith(("http://", "https://")):
+    if not isinstance(stream_url, str) or not await is_safe_public_url_async(stream_url):
         return None
     vid = str(info.get("id") or hashlib.sha256(stream_url.encode()).hexdigest()[:12])
     return Track(
@@ -251,7 +291,7 @@ async def resolve_spotify_or_tidal(
                     session.load_oauth_session("Bearer", tidal_token, None, None)
                     t = session.track(int(m.group(1)))
                     stream_url = t.get_url()
-                    if stream_url and is_safe_public_url(stream_url):
+                    if stream_url and await is_safe_public_url_async(stream_url):
                         return Track(
                             track_key=f"stream:tidal:{m.group(1)}",
                             platform="stream",
@@ -338,7 +378,7 @@ class MusicController:
         if host:
             if host in _YOUTUBE_HOSTS:
                 return await resolve_youtube(q, requested_by=requested_by)
-            if not is_safe_public_url(q):
+            if not await is_safe_public_url_async(q):
                 return None
             h = hashlib.sha256(q.encode()).hexdigest()[:12]
             return Track(

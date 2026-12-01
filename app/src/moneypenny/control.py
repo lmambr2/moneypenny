@@ -142,5 +142,10 @@ class BrainDisposer:
             args = shlex.split(raw_args) if raw_args.strip() else []
         except ValueError:
             args = raw_args.split()
+        if canonical == "doctrine" and args and args[0].lower() == "reindex":
+            return CommandResult(
+                ok=False,
+                reply="LLM tool proposal rejected: `doctrine reindex` requires direct operator command.",
+            )
         parsed = ParsedCommand(name=canonical, args=args, raw_args=raw_args.strip())
         return await self.router.dispatch(parsed, identity)

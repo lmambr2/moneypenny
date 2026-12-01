@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from pathlib import Path
 
 import bcrypt
@@ -148,5 +150,76 @@ def test_v1_migration_is_idempotent_strips_secrets_and_upgrades_bcrypt(tmp_path:
         # Upgraded Argon2id password still verifies cleanly
         assert db.authenticate_user("allie", "LegacyPass!23") is not None
         assert db.authenticate_user("allie", "WrongPass") is None
+    finally:
+        db.close()
+
+
+def test_db_file_permissions_and_hmac_session_storage(tmp_path: Path) -> None:
+    data_dir = tmp_path / "secure_data"
+    db_path = data_dir / "moneypenny.db"
+    db = Database(db_path, session_secret="unit-test-secret")
+    try:
+        if os.name == "posix":
+            assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.exists():
+                    assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+
+        user = db.create_user("alice", "StrongPass123!", role="admin")
+        sess = db.create_session(user["id"])
+        raw_token = sess["id"]
+
+        row = db._conn.execute("SELECT id FROM sessions WHERE user_id = ?", (user["id"],)).fetchone()
+        assert row is not None
+        assert row["id"] != raw_token
+
+        loaded = db.get_session(raw_token)
+        assert loaded is not None and loaded["username"] == "alice"
+
+        db.delete_session(raw_token)
+        assert db.get_session(raw_token) is None
+    finally:
+        db.close()
+
+
+def test_v1_migration_translates_numeric_rights_rules(tmp_path: Path) -> None:
+    v1_db = tmp_path / "v1.db"
+    v2_db = tmp_path / "v2.db"
+    v1_cfg = tmp_path / "config.json"
+    _create_realistic_v1_db(v1_db)
+    v1_cfg.write_text(
+        json.dumps(
+            {
+                "rights": {
+                    "superAdminUids": ["uid-super-1"],
+                    "rules": [
+                        {"name": "guest", "match": {"serverGroups": ["100"]}, "deny": ["@admin"]},
+                        {"name": "member", "match": {"serverGroups": ["102"]}, "allow": ["@doctrine_restricted"]},
+                        {"name": "dj", "match": {"serverGroups": ["103"]}, "allow": ["@dj", "@doctrine_restricted"]},
+                        {
+                            "name": "admin",
+                            "match": {"serverGroups": ["106"]},
+                            "allow": ["@admin", "@analyst", "@doctrine_secret"],
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    migrate_v1_to_v2(v1_db_path=v1_db, v2_db_path=v2_db, v1_config_path=v1_cfg)
+    db = Database(v2_db)
+    try:
+        s = db.get_settings()
+        assert s.rights.admin_uids == ["uid-super-1"]
+        assert s.rights.admin_server_groups == ["106"]
+        assert s.rights.analyst_server_groups == ["106"]
+        assert s.rights.dj_server_groups == ["103"]
+        assert s.rights.member_server_groups == ["102", "103", "106"]
+        assert s.rights.classification_groups["org"] == ["102", "103", "106"]
+        assert s.rights.classification_groups["classified"] == ["106"]
     finally:
         db.close()

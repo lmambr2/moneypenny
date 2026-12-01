@@ -53,7 +53,7 @@ async def test_hybrid_rag_enforces_rank_isolation_before_scoring(tmp_path: Path)
         ],
     )
 
-    member = Identity(source="ts_chat", uid="u1", name="Member", server_groups=("Member",))
+    member = Identity(source="ts_chat", uid="u1", name="Member", server_groups=("7",))
     admin = Identity(source="ts_chat", uid="u2", name="Commander", web_role=Role.ADMIN)
 
     member_hits = db.search_doctrine_hybrid(

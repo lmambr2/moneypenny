@@ -7,8 +7,8 @@
 //! Opus decoding, real 2-bus 48 kHz stereo PCM mixing, ffmpeg playback, and the
 //! local Unix Domain Socket IPC bridge to `moneypenny-app`.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -36,8 +36,8 @@ use moneypenny_media::ts::{
 #[command(name = "moneypenny-media", version)]
 struct Args {
     /// Unix Domain Socket path for moneypenny-app IPC.
-    #[arg(long, env = "MEDIA_SOCKET_PATH", default_value = "/tmp/moneypenny-media.sock")]
-    socket: PathBuf,
+    #[arg(long, env = "MEDIA_SOCKET_PATH")]
+    socket: Option<PathBuf>,
 
     /// Data directory (stores generated ts-identity.txt if TS_IDENTITY env is unset).
     #[arg(long, env = "DATA_DIR", default_value = "./data")]
@@ -52,6 +52,13 @@ struct Args {
     bitrate_kbps: i32,
 }
 
+fn default_socket_path_from(xdg_runtime_dir: Option<PathBuf>) -> PathBuf {
+    let base = xdg_runtime_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("moneypenny").join("media.sock")
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -62,8 +69,11 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+    let socket_path = args.socket.unwrap_or_else(|| {
+        default_socket_path_from(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
+    });
     tracing::info!(
-        socket = %args.socket.display(),
+        socket = %socket_path.display(),
         music_dir = %args.music_dir.display(),
         native_opus = native_opus_available(),
         "starting moneypenny-media"
@@ -164,13 +174,25 @@ async fn main() {
     }
 
     // Bind Unix Domain Socket with 0600 permissions.
-    if let Some(parent) = args.socket.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .expect("create UDS socket parent directory");
+        if parent != Path::new("/") && parent != Path::new("/tmp") && parent != std::env::temp_dir()
+        {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 on UDS socket parent directory");
+        }
     }
-    let _ = std::fs::remove_file(&args.socket);
-    let listener = UnixListener::bind(&args.socket).expect("bind UDS IPC socket");
-    let _ = std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600));
-    tracing::info!(socket = %args.socket.display(), "IPC socket listening");
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path).expect("bind UDS IPC socket");
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 on UDS IPC socket");
+    tracing::info!(socket = %socket_path.display(), "IPC socket listening");
 
     let accept_engine = Arc::clone(&engine);
     let accept_session = session.clone();
@@ -213,7 +235,7 @@ async fn main() {
     if let Some(ts) = session {
         ts.close().await;
     }
-    let _ = std::fs::remove_file(&args.socket);
+    let _ = std::fs::remove_file(&socket_path);
 }
 
 async fn shutdown_signal() {
@@ -630,5 +652,22 @@ async fn dispatch_command(
             duck_volume,
         } => engine.set_duck(active, duck_volume),
         IpcCommand::FlushVoice => engine.flush_voice(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_socket_path_matches_python_app() {
+        assert_eq!(
+            default_socket_path_from(Some(PathBuf::from("/run/user/1000"))),
+            PathBuf::from("/run/user/1000/moneypenny/media.sock")
+        );
+        assert_eq!(
+            default_socket_path_from(None),
+            std::env::temp_dir().join("moneypenny").join("media.sock")
+        );
     }
 }

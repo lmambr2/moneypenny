@@ -39,6 +39,10 @@ _TEMPLATES = Jinja2Templates(directory=str(_WEB_DIR / "templates"))
 SESSION_COOKIE = "mp_session"
 
 
+def _csv_list(raw: Any) -> list[str]:
+    return [item.strip() for item in str(raw or "").split(",") if item.strip()]
+
+
 def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -541,15 +545,15 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             0.0, min(100.0, float(form.get("voice_duck_volume") or updated.voice.duck_volume))
         )
         updated.radio.station_name = str(form.get("radio_station_name") or updated.radio.station_name).strip()
+        if "radio_enabled_present" in form:
+            updated.radio.enabled = form.get("radio_enabled") == "on"
+        else:
+            updated.radio.enabled = runtime.radio.enabled
         updated.radio.harmonic_mixing = form.get("radio_harmonic_mixing") == "on"
         if "radio_genre_filter" in form:
-            updated.radio.genre_filter = [
-                g.strip() for g in str(form.get("radio_genre_filter") or "").split(",") if g.strip()
-            ]
+            updated.radio.genre_filter = _csv_list(form.get("radio_genre_filter"))
         if "radio_mood_filter" in form:
-            updated.radio.mood_filter = [
-                m.strip() for m in str(form.get("radio_mood_filter") or "").split(",") if m.strip()
-            ]
+            updated.radio.mood_filter = _csv_list(form.get("radio_mood_filter"))
         if "radio_bpm_min" in form:
             raw_min = str(form.get("radio_bpm_min") or "").strip()
             updated.radio.bpm_min = float(raw_min) if raw_min else None
@@ -557,9 +561,27 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             raw_max = str(form.get("radio_bpm_max") or "").strip()
             updated.radio.bpm_max = float(raw_max) if raw_max else None
         if "radio_bumper_topics" in form:
-            updated.radio.bumper_topics = [
-                t.strip() for t in str(form.get("radio_bumper_topics") or "").split(",") if t.strip()
-            ]
+            updated.radio.bumper_topics = _csv_list(form.get("radio_bumper_topics"))
+        if "rights_admin_uids" in form:
+            updated.rights.admin_uids = _csv_list(form.get("rights_admin_uids"))
+        if "rights_admin_server_groups" in form:
+            updated.rights.admin_server_groups = _csv_list(form.get("rights_admin_server_groups"))
+        if "rights_analyst_server_groups" in form:
+            updated.rights.analyst_server_groups = _csv_list(form.get("rights_analyst_server_groups"))
+        if "rights_dj_server_groups" in form:
+            updated.rights.dj_server_groups = _csv_list(form.get("rights_dj_server_groups"))
+        if "rights_member_server_groups" in form:
+            updated.rights.member_server_groups = _csv_list(form.get("rights_member_server_groups"))
+        if "rights_class_org_groups" in form:
+            updated.rights.classification_groups["org"] = _csv_list(form.get("rights_class_org_groups"))
+        if "rights_class_restricted_groups" in form:
+            updated.rights.classification_groups["restricted"] = _csv_list(
+                form.get("rights_class_restricted_groups")
+            )
+        if "rights_class_classified_groups" in form:
+            updated.rights.classification_groups["classified"] = _csv_list(
+                form.get("rights_class_classified_groups")
+            )
         updated.roast.enabled = form.get("roast_enabled") == "on"
         updated.mcp.enabled = form.get("mcp_enabled") == "on"
         ver = runtime.reload_settings(updated)

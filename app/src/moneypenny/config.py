@@ -52,10 +52,15 @@ class Secrets:
             if keyfile.is_file():
                 session_secret = keyfile.read_text(encoding="utf-8").strip()
             else:
-                data_dir.mkdir(parents=True, exist_ok=True)
+                data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if os.name == "posix":
+                    os.chmod(data_dir, 0o700)
                 session_secret = secrets.token_hex(32)
-                keyfile.write_text(session_secret, encoding="utf-8")
-                os.chmod(keyfile, 0o600)
+                fd = os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(session_secret)
+                if os.name == "posix":
+                    os.chmod(keyfile, 0o600)
         if not session_secret:
             session_secret = secrets.token_hex(32)
 
@@ -158,16 +163,16 @@ class RightsRule(BaseModel):
 class RightsSettings(BaseModel):
     default_deny: bool = True
     admin_uids: list[str] = Field(default_factory=list)
-    admin_server_groups: list[str] = Field(default_factory=lambda: ["Server Admin", "Command"])
-    analyst_server_groups: list[str] = Field(default_factory=lambda: ["Analyst", "Intel", "Officer"])
-    dj_server_groups: list[str] = Field(default_factory=lambda: ["DJ", "Member"])
-    member_server_groups: list[str] = Field(default_factory=lambda: ["Member", "Normal"])
+    admin_server_groups: list[str] = Field(default_factory=lambda: ["6"])
+    analyst_server_groups: list[str] = Field(default_factory=list)
+    dj_server_groups: list[str] = Field(default_factory=lambda: ["7"])
+    member_server_groups: list[str] = Field(default_factory=lambda: ["7"])
     classification_groups: dict[str, list[str]] = Field(
         default_factory=lambda: {
             "unclassified": [],
-            "org": ["Member", "DJ", "Analyst", "Intel", "Officer", "Command", "Server Admin"],
-            "restricted": ["Analyst", "Intel", "Officer", "Command", "Server Admin"],
-            "classified": ["Command", "Server Admin"],
+            "org": ["7", "6"],
+            "restricted": ["6"],
+            "classified": ["6"],
         }
     )
     command_overrides: dict[str, RightsRule] = Field(default_factory=dict)

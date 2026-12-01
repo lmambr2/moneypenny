@@ -384,3 +384,83 @@ def _apply_v1_config(raw: dict[str, Any], settings: AppSettings, report: Migrati
         settings.roast.enabled = raw["roastEnabled"]
     if isinstance(raw.get("mcpEnabled"), bool):
         settings.mcp.enabled = raw["mcpEnabled"]
+
+    rights_raw = raw.get("rights")
+    if isinstance(rights_raw, dict):
+        _migrate_v1_rights(rights_raw, settings)
+
+
+def _dedup_extend(target: list[str], items: list[str]) -> list[str]:
+    seen = set(target)
+    for item in items:
+        s = str(item).strip()
+        if s and s not in seen:
+            seen.add(s)
+            target.append(s)
+    return target
+
+
+def _migrate_v1_rights(rights_raw: dict[str, Any], settings: AppSettings) -> None:
+    """Translate v1 `rights` (superAdminUids + numeric serverGroups rules) into v2 `RightsSettings`."""
+    super_uids = rights_raw.get("superAdminUids")
+    if isinstance(super_uids, list):
+        settings.rights.admin_uids = _dedup_extend([], [str(u) for u in super_uids])
+
+    rules = rights_raw.get("rules")
+    if not isinstance(rules, list):
+        return
+
+    admin_sgids: list[str] = []
+    analyst_sgids: list[str] = []
+    dj_sgids: list[str] = []
+    member_sgids: list[str] = []
+    org_sgids: list[str] = []
+    restricted_sgids: list[str] = []
+    classified_sgids: list[str] = []
+
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        match = rule.get("match")
+        if not isinstance(match, dict):
+            continue
+        sgids_raw = match.get("serverGroups")
+        if not isinstance(sgids_raw, list):
+            continue
+        sgids = [str(g).strip() for g in sgids_raw if str(g).strip()]
+        if not sgids:
+            continue
+        allow = {str(a).strip() for a in (rule.get("allow") or []) if str(a).strip()}
+        if not allow:
+            continue
+
+        if "@admin" in allow:
+            _dedup_extend(admin_sgids, sgids)
+        if "@analyst" in allow:
+            _dedup_extend(analyst_sgids, sgids)
+        if "@dj" in allow:
+            _dedup_extend(dj_sgids, sgids)
+        if rule.get("name") != "guest":
+            _dedup_extend(member_sgids, sgids)
+
+        if "@doctrine_restricted" in allow or "@admin" in allow:
+            _dedup_extend(org_sgids, sgids)
+        if "@doctrine_confidential" in allow or "@admin" in allow:
+            _dedup_extend(restricted_sgids, sgids)
+        if "@doctrine_secret" in allow or "@admin" in allow:
+            _dedup_extend(classified_sgids, sgids)
+
+    if admin_sgids:
+        settings.rights.admin_server_groups = admin_sgids
+    if analyst_sgids:
+        settings.rights.analyst_server_groups = analyst_sgids
+    if dj_sgids:
+        settings.rights.dj_server_groups = dj_sgids
+    if member_sgids:
+        settings.rights.member_server_groups = member_sgids
+    if org_sgids:
+        settings.rights.classification_groups["org"] = org_sgids
+    if restricted_sgids:
+        settings.rights.classification_groups["restricted"] = restricted_sgids
+    if classified_sgids:
+        settings.rights.classification_groups["classified"] = classified_sgids
