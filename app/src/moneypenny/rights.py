@@ -178,16 +178,16 @@ class RightsEvaluator:
 
         allowed: set[str] = set()
         groups = set(identity.server_groups)
+        role_floor = {"org": Role.MEMBER, "restricted": Role.ANALYST, "classified": Role.ADMIN}
         for level, req_groups in self.settings.classification_groups.items():
             lvl = level.lower()
-            if not req_groups:
+            if lvl == "unclassified" and not req_groups:
                 allowed.add(lvl)
                 continue
-            if groups & set(req_groups):
+            if req_groups and (groups & set(req_groups)):
                 allowed.add(lvl)
                 continue
             # Role fallback for web console operators without live TS presence
-            role_floor = {"org": Role.MEMBER, "restricted": Role.ANALYST, "classified": Role.ADMIN}
             if lvl in role_floor and eff >= role_floor[lvl]:
                 allowed.add(lvl)
         return allowed

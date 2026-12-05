@@ -147,19 +147,55 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
     m_home = member_client.get("/")
     m_csrf = re.search(r'"X-CSRF-Token":\s*"([^"]+)"', m_home.text).group(1)  # type: ignore[union-attr]
 
-    # Member cannot save settings or execute !kick
+    # Member cannot save settings or execute !kick, !doctrine reindex, or !playlist play
     r_forbid_settings = member_client.post(
         "/actions/settings/save",
         headers={"X-CSRF-Token": m_csrf},
         data={"bot_nickname": "Hacked"},
     )
     assert r_forbid_settings.status_code == 403
-    r_forbid_kick = member_client.post(
+    for cmd in ("!kick Boss", "!doctrine reindex", "!playlist play ops"):
+        r_forbid = member_client.post(
+            "/actions/command",
+            headers={"X-CSRF-Token": m_csrf},
+            data={"command": cmd},
+        )
+        assert "Denied" in r_forbid.text
+
+    # Radio state toggled via !radio on persists in SQLite & survives unrelated settings saves
+    r_radio_on = client.post(
         "/actions/command",
-        headers={"X-CSRF-Token": m_csrf},
-        data={"command": "!kick Boss"},
+        headers={"X-CSRF-Token": csrf},
+        data={"command": "!radio on"},
     )
-    assert "Denied" in r_forbid_kick.text
+    assert r_radio_on.status_code == 200
+    assert runtime.radio.enabled is True
+    assert runtime.db.get_settings().radio.enabled is True
+
+    r_other_save = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={"bot_nickname": "Col. Penny"},
+    )
+    assert r_other_save.status_code == 200
+    assert runtime.radio.enabled is True
+    assert runtime.db.get_settings().radio.enabled is True
+
+    # Saving rights sgid fields & voice_mode updates RightsSettings and hot-reloads VoiceEngine
+    r_rights_voice = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "rights_admin_server_groups": "6, 106",
+            "rights_dj_server_groups": "7, 103",
+            "voice_mode": "duplex",
+        },
+    )
+    assert r_rights_voice.status_code == 200
+    assert runtime.settings.rights.admin_server_groups == ["6", "106"]
+    assert runtime.settings.rights.dj_server_groups == ["7", "103"]
+    assert runtime.voice.diagnostics()["mode"] == "duplex"
+    assert runtime.voice.diagnostics()["engine"] == "duplex"
     runtime.db.close()
 
 

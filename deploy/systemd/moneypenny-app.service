@@ -11,6 +11,7 @@ Environment=MEDIA_SOCKET_PATH=%t/moneypenny/media.sock
 ExecStart=/usr/bin/env uv run --project /media/storage/moneypenny/app --frozen moneypenny serve --host 127.0.0.1 --port 3000
 Restart=always
 RestartSec=3
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 

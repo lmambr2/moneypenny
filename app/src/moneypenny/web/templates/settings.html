@@ -172,8 +172,6 @@
           <label>Radio Bumper Topics (comma-separated, blank to clear)</label>
           <input name="radio_bumper_topics" value="{{ cfg.radio.bumper_topics | join(', ') }}">
         </div>
-      </div>
-
       <h3>Roast Style</h3>
       <div class="grid">
         <div>
@@ -186,6 +184,7 @@
         <textarea name="roast_style_prompt" rows="2">{{ cfg.roast.style_prompt }}</textarea>
       </div>
 
+      <input type="hidden" name="radio_enabled_present" value="1">
       <div class="row" style="gap:1.1rem;margin-top:0.5rem;flex-wrap:wrap">
         <label class="row"><input type="checkbox" name="auto_follow" {{ 'checked' if cfg.auto_follow else '' }} style="width:auto"> Auto-Follow Crowd</label>
         <label class="row"><input type="checkbox" name="hud_enabled" {{ 'checked' if cfg.hud.enabled else '' }} style="width:auto"> Live TS HUD</label>
@@ -197,6 +196,7 @@
         <label class="row"><input type="checkbox" name="voice_stream_tts" {{ 'checked' if cfg.voice.stream_tts else '' }} style="width:auto"> Streaming TTS</label>
         <label class="row"><input type="checkbox" name="music_loudnorm" {{ 'checked' if cfg.music.loudnorm else '' }} style="width:auto"> EBU R128 Loudnorm</label>
         <label class="row"><input type="checkbox" name="music_allow_lan_streams" {{ 'checked' if cfg.music.allow_lan_streams else '' }} style="width:auto"> Allow LAN Streams</label>
+        <label class="row"><input type="checkbox" name="radio_enabled" {{ 'checked' if cfg.radio.enabled else '' }} style="width:auto"> Radio Enabled</label>
         <label class="row"><input type="checkbox" name="radio_harmonic_mixing" {{ 'checked' if cfg.radio.harmonic_mixing else '' }} style="width:auto"> Harmonic Radio</label>
         <label class="row"><input type="checkbox" name="radio_llm_bumpers" {{ 'checked' if cfg.radio.llm_bumpers else '' }} style="width:auto"> LLM DJ Bumpers</label>
         <label class="row"><input type="checkbox" name="roast_enabled" {{ 'checked' if cfg.roast.enabled else '' }} style="width:auto"> Roast</label>
@@ -211,7 +211,7 @@
 
   <div x-show="tab === 'rights'" class="card">
     <h2>Default-Deny Rights &amp; TeamSpeak Server Groups</h2>
-    <p class="muted">Map TeamSpeak 6 server group names (or numeric SGIDs) to Moneypenny's rank hierarchy: <code>guest &lt; member &lt; dj &lt; analyst &lt; admin</code>.</p>
+    <p class="muted">Map TeamSpeak 6 numeric server group IDs (SGIDs) to Moneypenny's rank hierarchy: <code>guest &lt; member &lt; dj &lt; analyst &lt; admin</code>.</p>
     {% if ts_server_groups %}
     <div style="margin-bottom:0.75rem">
       <span class="muted">Live TS6 Server Groups:</span>
@@ -224,24 +224,36 @@
       <input type="hidden" name="_rights_present" value="1">
       <div class="grid">
         <div>
-          <label>Admin UIDs (comma-separated TS UIDs)</label>
-          <input name="admin_uids" value="{{ cfg.rights.admin_uids | join(', ') }}">
+          <label>Rights Admin UIDs (comma-separated TS UIDs)</label>
+          <input name="rights_admin_uids" value="{{ cfg.rights.admin_uids | join(', ') }}">
         </div>
         <div>
-          <label>Admin Server Groups</label>
-          <input name="admin_server_groups" value="{{ cfg.rights.admin_server_groups | join(', ') }}">
+          <label>Rights Admin Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_admin_server_groups" value="{{ cfg.rights.admin_server_groups | join(', ') }}">
         </div>
         <div>
-          <label>Analyst Server Groups</label>
-          <input name="analyst_server_groups" value="{{ cfg.rights.analyst_server_groups | join(', ') }}">
+          <label>Rights Analyst Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_analyst_server_groups" value="{{ cfg.rights.analyst_server_groups | join(', ') }}">
         </div>
         <div>
-          <label>DJ Server Groups</label>
-          <input name="dj_server_groups" value="{{ cfg.rights.dj_server_groups | join(', ') }}">
+          <label>Rights DJ Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_dj_server_groups" value="{{ cfg.rights.dj_server_groups | join(', ') }}">
         </div>
         <div>
-          <label>Member Server Groups</label>
-          <input name="member_server_groups" value="{{ cfg.rights.member_server_groups | join(', ') }}">
+          <label>Rights Member Server Group IDs (sgid, comma-separated)</label>
+          <input name="rights_member_server_groups" value="{{ cfg.rights.member_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>Doctrine Org Group IDs (sgid, comma-separated)</label>
+          <input name="rights_class_org_groups" value="{{ cfg.rights.classification_groups.get('org', []) | join(', ') }}">
+        </div>
+        <div>
+          <label>Doctrine Restricted Group IDs (sgid, comma-separated)</label>
+          <input name="rights_class_restricted_groups" value="{{ cfg.rights.classification_groups.get('restricted', []) | join(', ') }}">
+        </div>
+        <div>
+          <label>Doctrine Classified Group IDs (sgid, comma-separated)</label>
+          <input name="rights_class_classified_groups" value="{{ cfg.rights.classification_groups.get('classified', []) | join(', ') }}">
         </div>
       </div>
       <label class="row"><input type="checkbox" name="rights_default_deny" {{ 'checked' if cfg.rights.default_deny else '' }} style="width:auto"> Enforce Default-Deny Rank Gating</label>

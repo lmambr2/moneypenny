@@ -6,9 +6,13 @@ verification & automatic rehash upgrade for bcrypt hashes migrated from v1.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import os
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -58,16 +62,41 @@ def verify_password(password: str, stored_hash: str) -> tuple[bool, bool]:
 
 
 class Database:
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, session_secret: str = "") -> None:
         self.path = Path(path)
-        if str(path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._session_secret = session_secret
+        self._is_memory = str(path) == ":memory:"
+        if not self._is_memory:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name == "posix":
+                if self.path.parent.resolve() != Path(tempfile.gettempdir()).resolve():
+                    os.chmod(self.path.parent, 0o700)
+                if not self.path.exists():
+                    fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+                    os.close(fd)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._doctrine_vec_cache = Float16VectorCache()
         self._kg_vec_cache = Float16VectorCache()
         self._init_schema()
+        self._chmod_db_files()
+
+    def _chmod_db_files(self) -> None:
+        if self._is_memory or os.name != "posix":
+            return
+        for candidate in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
+
+    def _hash_session_token(self, token: str) -> str:
+        if self._session_secret:
+            return hmac.new(
+                self._session_secret.encode("utf-8"),
+                token.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     def _init_schema(self) -> None:
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
@@ -200,7 +229,8 @@ class Database:
             }
 
     def create_session(self, user_id: str, ttl_seconds: int = 86400 * 7) -> dict[str, Any]:
-        sid = secrets.token_urlsafe(32)
+        raw_token = secrets.token_urlsafe(32)
+        stored_id = self._hash_session_token(raw_token)
         csrf = secrets.token_urlsafe(32)
         now = _now_ts()
         exp = now + ttl_seconds
@@ -210,12 +240,13 @@ class Database:
                 INSERT INTO sessions(id, user_id, csrf_token, created_at, expires_at, last_seen_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (sid, user_id, csrf, now, exp, now),
+                (stored_id, user_id, csrf, now, exp, now),
             )
             self._conn.commit()
-        return {"id": sid, "user_id": user_id, "csrf_token": csrf, "expires_at": exp}
+        return {"id": raw_token, "user_id": user_id, "csrf_token": csrf, "expires_at": exp}
 
-    def get_session(self, session_id: str) -> dict[str, Any] | None:
+    def get_session(self, session_token: str) -> dict[str, Any] | None:
+        stored_id = self._hash_session_token(session_token)
         now = _now_ts()
         with self._lock:
             row = self._conn.execute(
@@ -226,21 +257,25 @@ class Database:
                 JOIN users u ON u.id = s.user_id
                 WHERE s.id = ?
                 """,
-                (session_id,),
+                (stored_id,),
             ).fetchone()
             if row is None:
                 return None
             if int(row["expires_at"]) <= now:
-                self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                self._conn.execute("DELETE FROM sessions WHERE id = ?", (stored_id,))
                 self._conn.commit()
                 return None
-            self._conn.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now, session_id))
+            self._conn.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now, stored_id))
             self._conn.commit()
             return dict(row)
 
-    def delete_session(self, session_id: str) -> None:
+    def delete_session(self, session_id_or_token: str) -> None:
+        hashed = self._hash_session_token(session_id_or_token)
         with self._lock:
-            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            self._conn.execute(
+                "DELETE FROM sessions WHERE id = ? OR id = ?",
+                (session_id_or_token, hashed),
+            )
             self._conn.commit()
 
     def _audit_unlocked(

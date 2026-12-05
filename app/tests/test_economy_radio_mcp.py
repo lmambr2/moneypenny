@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,7 +20,7 @@ from moneypenny.economy import (
 )
 from moneypenny.ipc_client import MediaIpcClient
 from moneypenny.mcp_server import build_mcp_router
-from moneypenny.music import LocalLibrary, MusicController
+from moneypenny.music import LocalLibrary, MusicController, is_safe_public_url_async
 from moneypenny.radio import RadioDirector, harmonic_compatibility, to_camelot
 from moneypenny.rights import RightsEvaluator
 
@@ -193,3 +194,16 @@ def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
     )
     assert r_conf.json()["result"]["isError"] is False
     assert r_conf.json()["result"]["content"][0]["text"] == "kicked target"
+
+
+@pytest.mark.asyncio
+async def test_python_async_ssrf_guard_blocks_private_and_local_urls() -> None:
+    for bad in (
+        "http://127.0.0.1:11434/api",
+        "http://169.254.169.254/latest",
+        "http://0.0.0.0/",
+        "http://[::ffff:127.0.0.1]/x",
+        "http://user@example.com/a.mp3",
+        "file:///etc/passwd",
+    ):
+        assert await is_safe_public_url_async(bad) is False

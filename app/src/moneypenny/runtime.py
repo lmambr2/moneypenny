@@ -33,7 +33,7 @@ from moneypenny.rag import (
     export_markdown_document,
     wait_for_fs_change,
 )
-from moneypenny.rights import Identity, RightsEvaluator
+from moneypenny.rights import Identity, RightsEvaluator, Role
 from moneypenny.roast import RoastService
 from moneypenny.voice import (
     CascadedVoiceEngine,
@@ -79,7 +79,7 @@ class AppRuntime:
     ) -> None:
         self.paths = paths
         self.secrets = secrets
-        self.db = db or Database(paths.db_path)
+        self.db = db or Database(paths.db_path, session_secret=secrets.session_secret)
         self.settings: AppSettings = self.db.get_settings()
         self.events = EventHub()
         self._speaker_names: dict[int, str] = {}
@@ -105,7 +105,7 @@ class AppRuntime:
             self.library,
             self.music,
             self.settings.radio,
-            speak_callback=self._speak_current_engine,
+            speak_callback=self._speak_via_active_voice,
             llm=self.llm,
         )
         self.file_drop = FileDropWatcher(
@@ -123,7 +123,7 @@ class AppRuntime:
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._register_all_commands()
 
-    async def _speak_current_engine(self, text: str) -> bool:
+    async def _speak_via_active_voice(self, text: str) -> bool:
         return await self.voice.speak(text)
 
     def _build_voice_engine(self) -> VoiceEngine:
@@ -143,7 +143,7 @@ class AppRuntime:
 
     def reload_settings(self, new_settings: AppSettings) -> int:
         old_icecast = self.settings.radio.icecast_url
-        old_voice_mode = self.settings.voice.mode
+        prev_voice = self.settings.voice
         version = self.db.save_settings(new_settings)
         self.settings = new_settings
         self.rights.settings = new_settings.rights
@@ -153,10 +153,25 @@ class AppRuntime:
         self.roast.settings = new_settings.roast
         self.radio.settings = new_settings.radio
         self.radio.enabled = new_settings.radio.enabled
-        if hasattr(self.voice, "settings"):
-            self.voice.settings = new_settings.voice  # type: ignore[attr-defined]
-        if old_voice_mode != new_settings.voice.mode:
+
+        voice_rebuild_keys = (
+            "mode",
+            "whisper_url",
+            "piper_model_path",
+            "silero_vad_path",
+            "duplex_ws_url",
+            "vad_threshold",
+        )
+        if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys):
+            old_voice = self.voice
             self.voice = self._build_voice_engine()
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(old_voice.close())
+                if isinstance(self.voice, DuplexVoiceEngine):
+                    self.voice.start()
+        else:
+            self.voice.settings = new_settings.voice  # type: ignore[attr-defined]
+
         if old_icecast != new_settings.radio.icecast_url and self.ipc.connected:
             with contextlib.suppress(RuntimeError):
                 asyncio.get_running_loop().create_task(self.ipc.set_icecast(new_settings.radio.icecast_url))
@@ -603,6 +618,8 @@ class AppRuntime:
             return CommandResult(False, f"No matching track `{target_ref}` in `{pl['name']}`.")
 
         if sub == "play" and len(cmd.args) >= 2:
+            if self.rights.effective_role(ident) < Role.DJ:
+                return CommandResult(False, "Denied: `!playlist play` requires role `dj`.")
             name = " ".join(cmd.args[1:])
             pl = self.db.get_playlist_by_name(name)
             if not pl:
@@ -679,13 +696,17 @@ class AppRuntime:
     async def _cmd_radio(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         arg = cmd.args[0].lower() if cmd.args else "status"
         if arg in ("on", "start"):
-            self.radio.enabled = True
+            updated = self.settings.model_copy(deep=True)
+            updated.radio.enabled = True
+            self.reload_settings(updated)
             if self.music.current is None:
                 await self.radio.on_player_idle()
             self._schedule_hud_sync()
             return CommandResult(True, f"Radio ON ({self.settings.radio.station_name}).")
         if arg in ("off", "stop"):
-            self.radio.enabled = False
+            updated = self.settings.model_copy(deep=True)
+            updated.radio.enabled = False
+            self.reload_settings(updated)
             self._schedule_hud_sync()
             return CommandResult(True, "Radio OFF.")
         st = self.radio.status()
@@ -762,6 +783,8 @@ class AppRuntime:
             lines = [f"- `{d['source']}` [{d['classification']}] ({d['chunks']} chunks)" for d in docs[:15]]
             return CommandResult(True, "Accessible doctrine:\n" + "\n".join(lines))
         if cmd.args[0].lower() == "reindex":
+            if self.rights.effective_role(ident) < Role.ADMIN:
+                return CommandResult(False, "Denied: `!doctrine reindex` requires role `admin`.")
             stats = await self.doctrine.reindex_all()
             return CommandResult(True, f"Reindexed {stats['docs']} doctrine docs ({stats['chunks']} chunks).")
         hits = await self.doctrine.search(cmd.raw_args, ident, top_k=4)

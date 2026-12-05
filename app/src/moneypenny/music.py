@@ -57,7 +57,6 @@ def _is_rfc1918_lan_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     if isinstance(ip, ipaddress.IPv4Address):
         o = ip.packed
         return o[0] == 10 or (o[0] == 172 and 16 <= o[1] <= 31) or (o[0] == 192 and o[1] == 168)
-    # IPv6 Unique Local Address fc00::/7 (not loopback ::1 or link-local fe80::/10)
     return (ip.packed[0] & 0xFE) == 0xFC
 
 
@@ -66,6 +65,8 @@ def _ip_permitted(
     *,
     allow_lan: bool,
 ) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
         return False
     if ip.is_private or ip.is_reserved:
@@ -86,23 +87,31 @@ def _effective_lan_policy(
     return bool(allow_lan or env_lan), hosts
 
 
+def _validate_url_host_literal(url: str) -> tuple[str, int] | None:
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_HOSTS or host.endswith(".localhost"):
+        return None
+    return host, parsed.port or 443
+
+
 def is_safe_public_url(
     url: str,
     *,
     allow_lan: bool = False,
     allowed_hosts: list[str] | None = None,
 ) -> bool:
-    """Defense-in-depth SSRF check paired with Rust `url_guard.rs` (`S6`)."""
+    """Synchronous defense-in-depth SSRF check paired with Rust `url_guard.rs` (`S6`)."""
     eff_lan, eff_hosts = _effective_lan_policy(allow_lan, allowed_hosts)
-    try:
-        parsed = urlparse(url.strip())
-    except ValueError:
+    hp = _validate_url_host_literal(url)
+    if hp is None:
         return False
-    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
-        return False
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or host in _BLOCKED_HOSTS or host.endswith(".localhost"):
-        return False
+    host, port = hp
     if host in eff_hosts:
         return True
     try:
@@ -111,7 +120,7 @@ def is_safe_public_url(
     except ValueError:
         pass
     try:
-        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
         return False
     for info in infos:
@@ -129,15 +138,10 @@ async def is_safe_public_url_async(
 ) -> bool:
     """Non-blocking async DNS SSRF check (`B8` + `S6`)."""
     eff_lan, eff_hosts = _effective_lan_policy(allow_lan, allowed_hosts)
-    try:
-        parsed = urlparse(url.strip())
-    except ValueError:
+    hp = _validate_url_host_literal(url)
+    if hp is None:
         return False
-    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
-        return False
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or host in _BLOCKED_HOSTS or host.endswith(".localhost"):
-        return False
+    host, port = hp
     if host in eff_hosts:
         return True
     try:
@@ -148,7 +152,7 @@ async def is_safe_public_url_async(
     try:
         loop = asyncio.get_running_loop()
         infos = await asyncio.wait_for(
-            loop.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM),
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
             timeout=2.0,
         )
     except (OSError, TimeoutError):
@@ -301,11 +305,11 @@ async def resolve_youtube(query_or_url: str, *, requested_by: str = "") -> Track
     first_line = stdout.decode("utf-8", errors="replace").splitlines()[0]
     info = json.loads(first_line)
     raw_id = str(info.get("id") or "").strip()
-    stream_url = str(info.get("url") or "").strip()
+    stream_url = info.get("url")
     if _YT_ID_RE.match(raw_id):
         vid = raw_id
         canonical_source = f"https://www.youtube.com/watch?v={vid}"
-    elif stream_url.startswith(("http://", "https://")):
+    elif isinstance(stream_url, str) and await is_safe_public_url_async(stream_url):
         vid = hashlib.sha256(stream_url.encode()).hexdigest()[:12]
         canonical_source = stream_url
     else:

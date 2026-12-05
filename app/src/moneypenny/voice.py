@@ -304,6 +304,8 @@ class WhisperServerClient:
 
 
 class VoiceEngine(Protocol):
+    settings: VoiceSettings
+
     async def push_rx_pcm(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
         raise NotImplementedError
 

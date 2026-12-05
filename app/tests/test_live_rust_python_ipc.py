@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
 import struct
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,8 @@ async def test_live_rust_media_and_python_ipc_roundtrip(tmp_path: Path) -> None:
                 break
             await asyncio.sleep(0.05)
         assert sock_path.exists(), "moneypenny-media failed to bind UDS socket"
+        if os.name == "posix":
+            assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
 
         client.start()
         for _ in range(40):

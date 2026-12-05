@@ -14,6 +14,7 @@ RuntimeDirectoryMode=0700
 ExecStart=/media/storage/moneypenny/media/target/release/moneypenny-media
 Restart=always
 RestartSec=3
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 

@@ -979,6 +979,10 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             updated.radio.station_name = str(form.get("radio_station_name")).strip()
         if "radio_icecast_url" in form:
             updated.radio.icecast_url = str(form.get("radio_icecast_url") or "").strip()
+        if "radio_enabled_present" in form or full_form:
+            updated.radio.enabled = form.get("radio_enabled") == "on"
+        else:
+            updated.radio.enabled = runtime.radio.enabled
         updated.radio.harmonic_mixing = _chk("radio_harmonic_mixing", updated.radio.harmonic_mixing)
         updated.radio.llm_bumpers = _chk("radio_llm_bumpers", updated.radio.llm_bumpers)
         if "radio_genre_filter" in form:
@@ -1004,19 +1008,30 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             )
         updated.mcp.enabled = _chk("mcp_enabled", updated.mcp.enabled)
 
-        # Rights & TeamSpeak Server Groups (dedicated form or explicit fields)
+        # Rights & TeamSpeak Server Groups (supports both `rights_*` and short field names)
         if rights_form:
             updated.rights.default_deny = form.get("rights_default_deny") == "on"
-        if "admin_uids" in form:
-            updated.rights.admin_uids = _split_csv(str(form.get("admin_uids") or ""))
-        if "admin_server_groups" in form:
-            updated.rights.admin_server_groups = _split_csv(str(form.get("admin_server_groups") or ""))
-        if "analyst_server_groups" in form:
-            updated.rights.analyst_server_groups = _split_csv(str(form.get("analyst_server_groups") or ""))
-        if "dj_server_groups" in form:
-            updated.rights.dj_server_groups = _split_csv(str(form.get("dj_server_groups") or ""))
-        if "member_server_groups" in form:
-            updated.rights.member_server_groups = _split_csv(str(form.get("member_server_groups") or ""))
+        for src_key, attr in (
+            ("rights_admin_uids", "admin_uids"),
+            ("admin_uids", "admin_uids"),
+            ("rights_admin_server_groups", "admin_server_groups"),
+            ("admin_server_groups", "admin_server_groups"),
+            ("rights_analyst_server_groups", "analyst_server_groups"),
+            ("analyst_server_groups", "analyst_server_groups"),
+            ("rights_dj_server_groups", "dj_server_groups"),
+            ("dj_server_groups", "dj_server_groups"),
+            ("rights_member_server_groups", "member_server_groups"),
+            ("member_server_groups", "member_server_groups"),
+        ):
+            if src_key in form:
+                setattr(updated.rights, attr, _split_csv(str(form.get(src_key) or "")))
+        for src_key, cls_key in (
+            ("rights_class_org_groups", "org"),
+            ("rights_class_restricted_groups", "restricted"),
+            ("rights_class_classified_groups", "classified"),
+        ):
+            if src_key in form:
+                updated.rights.classification_groups[cls_key] = _split_csv(str(form.get(src_key) or ""))
 
         ver = runtime.reload_settings(updated)
         return HTMLResponse(f'<div class="flash">Settings saved &amp; hot-reloaded (version {ver}).</div>')
