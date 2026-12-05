@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Download whisper.cpp ggml weights into a models directory (Server STT track).
+# Download whisper.cpp ggml weights for the Moneypenny v2 Vulkan whisper-server Quadlet.
 #
-#   ./scripts/download-whisper-ggml.sh              # small → ./models/whisper-cpp
-#   ./scripts/download-whisper-ggml.sh tiny base
-#   ./scripts/download-whisper-ggml.sh --dir /path large-v3
+#   ./scripts/download-whisper-ggml.sh                       # large-v3-turbo -> ./models/whisper-cpp
+#   ./scripts/download-whisper-ggml.sh medium.en
+#   ./scripts/download-whisper-ggml.sh --dir /media/storage/moneypenny/models/whisper-cpp large-v3-turbo
 #
-# Primary source: Hugging Face ggerganov/whisper.cpp (same files as whisper.cpp scripts).
+# Primary source: Hugging Face ggerganov/whisper.cpp
 set -euo pipefail
 
 OUT_DIR="${STT_MODELS_DIR:-./models/whisper-cpp}"
@@ -15,12 +15,9 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/download-whisper-ggml.sh [--dir DIR] [MODEL ...]
 
-Models: tiny base small medium large-v3 large-v3-turbo
-Default model: small
+Models: tiny base small medium medium.en large-v3 large-v3-turbo
+Default model: large-v3-turbo
 Default dir:   ./models/whisper-cpp  (or $STT_MODELS_DIR)
-
-After download, point compose volume whisper-models at this dir, or:
-  STT_MODEL=small STT_MODEL_PATH=/models/ggml-small.bin
 EOF
 }
 
@@ -33,11 +30,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ ${#MODELS[@]} -eq 0 ]; then
-  MODELS=(small)
+  MODELS=(large-v3-turbo)
 fi
 
 mkdir -p "$OUT_DIR"
-# HF resolve URL pattern used by whisper.cpp community weights
 BASE_URL="${WHISPER_GGML_BASE_URL:-https://huggingface.co/ggerganov/whisper.cpp/resolve/main}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -58,7 +54,7 @@ for m in "${MODELS[@]}"; do
     continue
   fi
   url="${BASE_URL}/${name}"
-  echo "GET $url → $dest"
+  echo "GET $url -> $dest"
   tmp="${dest}.partial"
   fetch "$url" "$tmp"
   mv "$tmp" "$dest"
@@ -66,8 +62,6 @@ for m in "${MODELS[@]}"; do
 done
 
 echo
-echo "Next (Server edition):"
-echo "  # bind or copy into compose volume whisper-models → /models"
-echo "  export STT_MODEL=${MODELS[0]}"
-echo "  docker compose -f docker-compose.yml -f docker-compose.server.yml \\"
-echo "    --profile voice-server up -d --build stt-whisper"
+echo "Next (Moneypenny v2 Quadlet):"
+echo "  Verify Volume= in deploy/quadlets/whisper-server.container points to $(realpath "$OUT_DIR")"
+echo "  systemctl --user daemon-reload && systemctl --user restart whisper-server.service"

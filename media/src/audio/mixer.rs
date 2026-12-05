@@ -16,8 +16,9 @@ use crate::audio::{FRAME_SAMPLES_STEREO, PCM_FRAME_BYTES, Result};
 
 /// 6 frames * 20 ms = 120 ms smooth duck ramp.
 const DUCK_RAMP_FRAMES: f64 = 6.0;
-/// Cap Bus A queue at ~400 ms (20 frames) for responsive pause/stop/seek.
-const MAX_BUS_A_FRAMES: usize = 20;
+/// Cap Bus A queue at ~2.2 seconds (110 frames) to support up to 2.0s smooth track crossfades
+/// while keeping pause/stop/seek instantaneous via `music_paused` and `clear_music()`.
+const MAX_BUS_A_FRAMES: usize = 110;
 /// Cap Bus B queue at ~30 seconds (1500 frames) for long streamed TTS replies.
 const MAX_BUS_B_FRAMES: usize = 1_500;
 
@@ -57,6 +58,10 @@ struct VoiceFrame {
 pub struct AudioMixer {
     config: MixerConfig,
     bus_a: VecDeque<Vec<i16>>,
+    bus_a_fade_out: VecDeque<Vec<i16>>,
+    crossfade_total: usize,
+    crossfade_pos: usize,
+    music_paused: bool,
     bus_b: VecDeque<VoiceFrame>,
     /// Leftover Bus B samples not yet filling a full 1920-sample (20 ms stereo) frame.
     bus_b_tail: Vec<i16>,
@@ -80,6 +85,10 @@ impl AudioMixer {
         Self {
             config,
             bus_a: VecDeque::with_capacity(MAX_BUS_A_FRAMES),
+            bus_a_fade_out: VecDeque::new(),
+            crossfade_total: 0,
+            crossfade_pos: 0,
+            music_paused: false,
             bus_b: VecDeque::with_capacity(64),
             bus_b_tail: Vec::with_capacity(FRAME_SAMPLES_STEREO),
             bus_b_tail_utterance: 0,
@@ -105,8 +114,16 @@ impl AudioMixer {
         self.explicit_duck = active;
     }
 
+    pub fn set_music_paused(&mut self, paused: bool) {
+        self.music_paused = paused;
+    }
+
     pub fn music_volume(&self) -> f64 {
         self.config.music_volume
+    }
+
+    pub fn duck_volume(&self) -> f64 {
+        self.config.duck_volume
     }
 
     pub fn bus_a_has_capacity(&self) -> bool {
@@ -128,6 +145,30 @@ impl AudioMixer {
 
     pub fn clear_music(&mut self) {
         self.bus_a.clear();
+        self.bus_a_fade_out.clear();
+        self.crossfade_total = 0;
+        self.crossfade_pos = 0;
+        self.music_paused = false;
+    }
+
+    /// Move buffered Bus A tail into a cosine fade-out deck so incoming Bus A frames
+    /// from the next track smoothly crossfade without gaps or clicks.
+    pub fn begin_crossfade(&mut self, crossfade_frames: usize) {
+        if crossfade_frames == 0 || self.bus_a.is_empty() {
+            self.clear_music();
+            return;
+        }
+        self.bus_a_fade_out.clear();
+        let n = self.bus_a.len().min(crossfade_frames);
+        for _ in 0..n {
+            if let Some(f) = self.bus_a.pop_front() {
+                self.bus_a_fade_out.push_back(f);
+            }
+        }
+        self.bus_a.clear();
+        self.crossfade_total = self.bus_a_fade_out.len();
+        self.crossfade_pos = 0;
+        self.music_paused = false;
     }
 
     /// Push arbitrary-rate mono/stereo s16le PCM onto Bus B (Voice / TTS / Bumpers / Duplex).
@@ -213,7 +254,11 @@ impl AudioMixer {
     /// Mix the next 20 ms master frame (3840 bytes).
     /// Returns `None` when both Bus A and Bus B are idle (so TS doesn't receive silent packets).
     pub fn next_frame(&mut self) -> Option<Vec<u8>> {
-        let a = self.bus_a.pop_front();
+        let (a, fade_out) = if self.music_paused {
+            (None, None)
+        } else {
+            (self.bus_a.pop_front(), self.bus_a_fade_out.pop_front())
+        };
         let b = self.bus_b.pop_front();
 
         let voice_active = b.is_some();
@@ -227,9 +272,22 @@ impl AudioMixer {
             self.duck_progress = (self.duck_progress - step).max(0.0);
         }
 
-        if a.is_none() && b.is_none() {
+        if a.is_none() && fade_out.is_none() && b.is_none() {
             return None;
         }
+
+        let (w_in, w_out) = if fade_out.is_some() {
+            let t = if self.crossfade_total > 0 {
+                (self.crossfade_pos as f64 / self.crossfade_total as f64).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.crossfade_pos = self.crossfade_pos.saturating_add(1);
+            let wi = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+            (wi, 1.0 - wi)
+        } else {
+            (1.0, 0.0)
+        };
 
         // Smooth cosine interpolation between normal volume and duck volume.
         let smooth_t = 0.5 * (1.0 - (std::f64::consts::PI * self.duck_progress).cos());
@@ -241,7 +299,11 @@ impl AudioMixer {
 
         let mut out = Vec::with_capacity(PCM_FRAME_BYTES);
         for i in 0..FRAME_SAMPLES_STEREO {
-            let va = a.as_ref().map_or(0.0, |buf| f64::from(buf[i]) * gain_a);
+            let raw_a = a.as_ref().map_or(0.0, |buf| f64::from(buf[i]) * w_in)
+                + fade_out
+                    .as_ref()
+                    .map_or(0.0, |old| f64::from(old[i]) * w_out);
+            let va = raw_a * gain_a;
             let vb = b
                 .as_ref()
                 .map_or(0.0, |vf| f64::from(vf.samples[i]) * gain_b);
@@ -274,6 +336,7 @@ mod tests {
             duck_volume: 10.0,
             voice_gain: 1.0,
         });
+        assert_eq!(mixer.duck_volume(), 10.0);
 
         // Push 10 frames of music (Bus A)
         for _ in 0..10 {
@@ -302,6 +365,52 @@ mod tests {
         assert!(mixer.stats().bus_a_frames > 0);
         let recovered = mixer.next_frame().unwrap();
         assert!(pcm_peak(&recovered).unwrap() > ducked_peak);
+    }
+
+    #[test]
+    fn pause_gates_bus_a_immediately_while_allowing_bus_b_speech() {
+        let mut mixer = AudioMixer::default();
+        assert!(mixer.push_music_frame(&tone_frame(20_000)));
+        mixer.set_music_paused(true);
+        assert!(mixer.next_frame().is_none());
+        assert_eq!(mixer.stats().bus_a_frames, 1);
+
+        let mono = samples_to_bytes(&vec![10_000i16; 882]);
+        mixer.push_voice_pcm(7, 22_050, 1, &mono).unwrap();
+        mixer.finish_voice_utterance(7);
+        assert!(mixer.next_frame().is_some());
+        assert_eq!(mixer.stats().bus_a_frames, 1);
+
+        mixer.set_music_paused(false);
+        mixer.flush_voice();
+        assert!(mixer.next_frame().is_some());
+        assert_eq!(mixer.stats().bus_a_frames, 0);
+    }
+
+    #[test]
+    fn crossfade_blends_outgoing_and_incoming_bus_a_smoothly() {
+        let mut mixer = AudioMixer::new(MixerConfig {
+            music_volume: 100.0,
+            duck_volume: 15.0,
+            voice_gain: 1.0,
+        });
+        for _ in 0..5 {
+            mixer.push_music_frame(&tone_frame(20_000));
+        }
+        mixer.begin_crossfade(4);
+        assert_eq!(mixer.stats().bus_a_frames, 0);
+        for _ in 0..5 {
+            mixer.push_music_frame(&tone_frame(10_000));
+        }
+        let first = mixer.next_frame().unwrap();
+        // t = 0 -> 100% outgoing (20_000 * 0.2 = 4000)
+        assert!((3950..=4050).contains(&pcm_peak(&first).unwrap()));
+        let _ = mixer.next_frame().unwrap();
+        let _ = mixer.next_frame().unwrap();
+        let _ = mixer.next_frame().unwrap();
+        let after = mixer.next_frame().unwrap();
+        // After crossfade -> 100% incoming (10_000 * 0.2 = 2000)
+        assert!((1950..=2050).contains(&pcm_peak(&after).unwrap()));
     }
 
     #[test]

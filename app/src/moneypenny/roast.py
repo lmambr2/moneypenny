@@ -23,7 +23,12 @@ class RoastService:
         cleaned = text.strip()
         if len(cleaned) < 12 or cleaned.startswith("!"):
             return False
-        self.db.add_roast_quote(user_uid, user_name, cleaned[:300])
+        self.db.add_roast_quote(
+            user_uid,
+            user_name,
+            cleaned[:300],
+            max_per_user=self.settings.max_quotes_per_user,
+        )
         return True
 
     async def roast_target(self, target_query: str) -> str:
@@ -40,11 +45,11 @@ class RoastService:
         bullet_list = "\n".join(f'- "{q["text"]}"' for q in sample)
         target_name = sample[0]["user_name"]
         if self.llm.settings.enabled:
-            prompt = (
-                f"Deliver a sharp, good-natured, 2-sentence military-dry roast of {target_name} "
-                f"referencing one of their actual TeamSpeak quotes below. Keep it PG-13 and witty:\n"
-                f"{bullet_list}"
+            style = self.settings.style_prompt.strip() or (
+                "Deliver a sharp, dry, 2-sentence military-officer roast referencing one of "
+                "their actual TeamSpeak quotes below."
             )
+            prompt = f"Target: {target_name}\n{style}\nQuotes:\n{bullet_list}"
             reply = await self.llm.chat(prompt, session_key=f"roast:{target_name}", fresh=True)
             if not reply.startswith("Unable to reach LLM"):
                 return reply

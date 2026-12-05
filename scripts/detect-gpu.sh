@@ -51,11 +51,11 @@ echo "video_gid=${VIDEO_GID:-}"
 if [ "$GPU" = "amd" ]; then
   echo "recommend_llm=host-ollama"
   echo "recommend_stt=whisper-cpp-vulkan"
-  echo "docs=docs/gpu-amd.md"
+  echo "docs=docs/deploy-amd.md"
 elif [ "$GPU" = "nvidia" ]; then
   echo "recommend_llm=ollama-docker-or-host"
   echo "recommend_stt=whisper-cpp"
-  echo "docs=docs/gpu-amd.md"
+  echo "docs=docs/deploy-amd.md"
 else
   echo "recommend_llm=ollama-cpu"
   echo "recommend_stt=whisper-cpp-cpu"

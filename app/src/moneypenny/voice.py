@@ -1,9 +1,9 @@
 """Pluggable VoiceEngine: Cascaded (ONNX Silero VAD + GPU whisper-server + in-process PiperVoice)
-and future model-agnostic Full-Duplex S2S hook over the same bidirectional PCM interface.
+and Local AMD Full-Duplex S2S WebSocket engine over the same bidirectional UDS PCM interface.
 
 Preserves all AGENTS.md voice invariants:
 - Never hard-pause music on wake — duck Rust Mixer Bus A smoothly instead.
-- Strict command-shape & bare-`play` rejection guards; zero STT word-alias tables.
+- Strict command-shape & bare-`play` rejection guards; operator-defined `user_aliases` only.
 - Zero cold-spawn subprocesses: `PiperVoice` stays resident in-process (~30 ms/sentence)
   and `whisper-server` stays resident on the AMD GPU via Podman Quadlet.
 """
@@ -11,18 +11,24 @@ Preserves all AGENTS.md voice invariants:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import io
+import json
 import logging
 import math
+import os
 import re
+import ssl
 import struct
 import time
 import wave
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 import httpx
 import numpy as np
@@ -49,6 +55,7 @@ _SAFE_VOICE_COMMANDS: dict[str, str] = {
 }
 
 _PUNCT_RE = re.compile(r"[^\w\s'-]+")
+_SENTENCE_BOUNDARY_RE = re.compile(r"([.!?;:\n])\s+")
 
 
 def normalize_transcript(text: str) -> str:
@@ -64,7 +71,6 @@ def extract_wake_payload(transcript: str, wake_words: list[str]) -> str | None:
     for wake in sorted((w.lower().strip() for w in wake_words if w.strip()), key=len, reverse=True):
         idx = norm.find(wake)
         if idx != -1:
-            # Ensure word boundary around wake word
             before_ok = idx == 0 or norm[idx - 1] == " "
             end = idx + len(wake)
             after_ok = end == len(norm) or norm[end] == " "
@@ -73,7 +79,10 @@ def extract_wake_payload(transcript: str, wake_words: list[str]) -> str | None:
     return None
 
 
-def voice_command_shape_ok(payload: str) -> tuple[bool, str | None]:
+def voice_command_shape_ok(
+    payload: str,
+    user_aliases: dict[str, str] | None = None,
+) -> tuple[bool, str | None]:
     """Guard against voice false positives (bare `play`, single-word noise, etc.).
 
     Returns `(accepted, deterministic_command_or_none)`:
@@ -85,12 +94,19 @@ def voice_command_shape_ok(payload: str) -> tuple[bool, str | None]:
     if not p or len(p) < 2:
         return False, None
 
+    # Bare "play" / "add" without a title is ALWAYS rejected.
+    if p in ("play", "add"):
+        return False, None
+
+    if user_aliases:
+        for phrase, target_cmd in user_aliases.items():
+            norm_phrase = normalize_transcript(phrase)
+            if norm_phrase and p == norm_phrase and target_cmd.strip():
+                cmd = target_cmd.strip()
+                return True, cmd if cmd.startswith("!") else f"!{cmd}"
+
     if p in _SAFE_VOICE_COMMANDS:
         return True, _SAFE_VOICE_COMMANDS[p]
-
-    # Bare "play" without a title is rejected (AGENTS.md §4).
-    if p == "play" or p == "add":
-        return False, None
 
     if p.startswith("play "):
         arg = p[5:].strip()
@@ -110,6 +126,24 @@ def voice_command_shape_ok(payload: str) -> tuple[bool, str | None]:
     return False, None
 
 
+def pop_complete_sentences(buf: str) -> tuple[list[str], str]:
+    """Extract ready-to-speak sentences (`>= 12` chars) from an incremental token buffer (`O1`)."""
+    sentences: list[str] = []
+    while True:
+        found_split = -1
+        for m in _SENTENCE_BOUNDARY_RE.finditer(buf):
+            if m.end() >= 12:
+                found_split = m.end()
+                break
+        if found_split == -1:
+            break
+        chunk = buf[:found_split].strip()
+        buf = buf[found_split:]
+        if chunk:
+            sentences.append(chunk)
+    return sentences, buf
+
+
 def pcm16_to_wav_bytes(pcm_16k: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -121,12 +155,14 @@ def pcm16_to_wav_bytes(pcm_16k: bytes, sample_rate: int = 16000) -> bytes:
 
 
 class SpeechDetector:
-    """In-process ONNX Silero VAD with transparent RMS energy fallback."""
+    """In-process ONNX Silero VAD with per-speaker 512-sample rolling accumulator (`B3`) & RMS fallback."""
 
     def __init__(self, model_path: str, threshold: float = 0.5) -> None:
         self.threshold = threshold
         self._session: Any = None
         self._states: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._sample_accum: dict[int, np.ndarray] = {}
+        self._last_decision: dict[int, bool] = {}
         p = Path(model_path)
         if model_path and p.is_file():
             try:
@@ -146,13 +182,27 @@ class SpeechDetector:
         if samples.size == 0:
             return False
 
-        if self._session is not None and samples.size >= 512:
+        if self._session is not None:
             try:
-                return self._run_silero(speaker_id, samples[:512])
+                prev = self._sample_accum.get(speaker_id)
+                accum = samples.copy() if prev is None or prev.size == 0 else np.concatenate((prev, samples))
+                any_window_speech = False
+                ran_window = False
+                while accum.size >= 512:
+                    ran_window = True
+                    if self._run_silero(speaker_id, accum[:512]):
+                        any_window_speech = True
+                    accum = accum[512:]
+                self._sample_accum[speaker_id] = accum
+                if ran_window:
+                    self._last_decision[speaker_id] = any_window_speech
+                    return any_window_speech
+                if speaker_id in self._last_decision:
+                    return self._last_decision[speaker_id]
             except Exception as exc:
                 log.debug("Silero VAD inference error, falling back to RMS: %s", exc)
 
-        # Clean calibrated RMS energy fallback (500 on int16 scale matches v1 SilenceSegmenter)
+        # Calibrated RMS energy fallback (500 on int16 scale)
         rms = math.sqrt(float(np.mean(samples.astype(np.float32) ** 2)))
         return rms >= 500.0
 
@@ -165,7 +215,6 @@ class SpeechDetector:
         sr = np.array([16000], dtype=np.int64)
         inputs = {inp.name for inp in self._session.get_inputs()}
         if "state" in inputs:
-            # Silero v5 single state tensor (2, 1, 128)
             st = np.concatenate([h, c], axis=2)
             out, new_st = self._session.run(None, {"input": x, "state": st, "sr": sr})
             self._states[speaker_id] = (new_st[:, :, :64], new_st[:, :, 64:])
@@ -177,6 +226,8 @@ class SpeechDetector:
 
     def reset_speaker(self, speaker_id: int) -> None:
         self._states.pop(speaker_id, None)
+        self._sample_accum.pop(speaker_id, None)
+        self._last_decision.pop(speaker_id, None)
 
 
 class ResidentPiperTts:
@@ -218,7 +269,7 @@ class WhisperServerClient:
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.AsyncClient(timeout=15.0)
+        self._client = httpx.AsyncClient(timeout=20.0)
 
     async def transcribe(self, pcm_16k: bytes) -> str:
         if not pcm_16k or not self.base_url:
@@ -261,6 +312,9 @@ class VoiceEngine(Protocol):
     async def speak(self, text: str) -> bool:
         raise NotImplementedError
 
+    async def speak_stream(self, token_stream: AsyncIterator[str]) -> str:
+        raise NotImplementedError
+
     async def interrupt(self) -> None:
         raise NotImplementedError
 
@@ -280,25 +334,33 @@ class _SpeakerBuffer:
 
 
 UtteranceHandler = Callable[[int, str], Awaitable[str | None]]
+TranscriptTap = Callable[[int, str], Awaitable[None]]
+DuplexToolHandler = Callable[[int, str, str], Awaitable[str]]
 
 
 class CascadedVoiceEngine:
-    """Day-1 VoiceEngine: per-speaker Silero VAD -> GPU whisper-server -> handler -> PiperVoice Bus B."""
+    """Per-speaker Silero VAD -> GPU whisper-server -> handler -> streaming PiperVoice Bus B."""
 
     def __init__(
         self,
         settings: VoiceSettings,
         ipc: MediaIpcClient,
         on_utterance: UtteranceHandler,
+        *,
+        on_transcript: TranscriptTap | None = None,
     ) -> None:
         self.settings = settings
         self.ipc = ipc
         self.on_utterance = on_utterance
+        self.on_transcript = on_transcript
         self.vad = SpeechDetector(settings.silero_vad_path, settings.vad_threshold)
         self.stt = WhisperServerClient(settings.whisper_url)
         self.tts = ResidentPiperTts(settings.piper_model_path)
         self._buffers: dict[int, _SpeakerBuffer] = {}
-        self._max_utterance_bytes = 16000 * 2 * 12  # 12 seconds max
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def _max_utterance_bytes(self) -> int:
+        return int(max(5.0, float(self.settings.max_utterance_sec)) * 16000 * 2)
 
     async def push_rx_pcm(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
         if self.settings.mode != "cascaded":
@@ -308,7 +370,7 @@ class CascadedVoiceEngine:
 
         if dtx:
             if buf.in_speech and len(buf.pcm) >= 16000:  # >= 0.5 s
-                await self._flush_speaker(speaker_id, buf)
+                self._schedule_flush(speaker_id, buf)
             return
 
         speaking = self.vad.is_speech(speaker_id, pcm_16k)
@@ -318,29 +380,38 @@ class CascadedVoiceEngine:
                 buf.started_ms = now_ms
             buf.last_speech_ms = now_ms
             buf.pcm.extend(pcm_16k)
-            if len(buf.pcm) >= self._max_utterance_bytes:
-                await self._flush_speaker(speaker_id, buf)
+            if len(buf.pcm) >= self._max_utterance_bytes():
+                self._schedule_flush(speaker_id, buf)
         elif buf.in_speech:
             buf.pcm.extend(pcm_16k)
             if (now_ms - buf.last_speech_ms) >= self.settings.silence_ms:
-                await self._flush_speaker(speaker_id, buf)
+                self._schedule_flush(speaker_id, buf)
 
-    async def _flush_speaker(self, speaker_id: int, buf: _SpeakerBuffer) -> None:
+    def _schedule_flush(self, speaker_id: int, buf: _SpeakerBuffer) -> None:
         audio = bytes(buf.pcm)
         buf.pcm.clear()
         buf.in_speech = False
         self.vad.reset_speaker(speaker_id)
         if len(audio) < 6400:  # < 200 ms
             return
+        task = asyncio.create_task(self._process_utterance(speaker_id, audio))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _process_utterance(self, speaker_id: int, audio: bytes) -> None:
+        transcript = await self.stt.transcribe(audio)
+        if not transcript:
+            return
+        if self.on_transcript is not None:
+            with contextlib.suppress(Exception):
+                await self.on_transcript(speaker_id, transcript)
+
+        payload = extract_wake_payload(transcript, self.settings.wake_words)
+        if payload is None:
+            return
 
         await self.ipc.set_duck(True, self.settings.duck_volume)
         try:
-            transcript = await self.stt.transcribe(audio)
-            if not transcript:
-                return
-            payload = extract_wake_payload(transcript, self.settings.wake_words)
-            if payload is None:
-                return
             reply = await self.on_utterance(speaker_id, payload)
             if reply and self.settings.reply_in_voice:
                 await self.speak(reply)
@@ -348,11 +419,8 @@ class CascadedVoiceEngine:
             await self.ipc.set_duck(False)
 
     async def speak(self, text: str) -> bool:
-        if not text.strip():
+        if not text.strip() or not self.tts.loaded:
             return False
-        if not self.tts.loaded:
-            return False
-        # Split into sentences so first audio plays in ~30 ms without waiting for whole paragraph.
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
         utterance_id = self.ipc.next_utterance_id()
         sent_any = False
@@ -365,6 +433,35 @@ class CascadedVoiceEngine:
             await self.ipc.end_voice_utterance(utterance_id)
         return sent_any
 
+    async def speak_stream(self, token_stream: AsyncIterator[str]) -> str:
+        """Consume an LLM SSE token stream, synthesizing each sentence immediately (`O1`)."""
+        full_parts: list[str] = []
+        pending = ""
+        utterance_id = self.ipc.next_utterance_id()
+        sent_any = False
+
+        async for piece in token_stream:
+            full_parts.append(piece)
+            if not self.settings.reply_in_voice or not self.tts.loaded:
+                continue
+            pending += piece
+            ready, pending = pop_complete_sentences(pending)
+            for sentence in ready:
+                pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, sentence)
+                if pcm:
+                    await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
+                    sent_any = True
+
+        tail = pending.strip()
+        if tail and self.settings.reply_in_voice and self.tts.loaded:
+            pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, tail)
+            if pcm:
+                await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
+                sent_any = True
+        if sent_any:
+            await self.ipc.end_voice_utterance(utterance_id)
+        return "".join(full_parts).strip()
+
     async def interrupt(self) -> None:
         await self.ipc.flush_voice()
 
@@ -376,55 +473,325 @@ class CascadedVoiceEngine:
             "piper_loaded": self.tts.loaded,
             "piper_sample_rate": self.tts.sample_rate,
             "whisper_url": self.settings.whisper_url,
+            "max_utterance_sec": self.settings.max_utterance_sec,
+            "stream_tts": self.settings.stream_tts,
             "wake_words": self.settings.wake_words,
         }
 
     async def close(self) -> None:
+        for t in list(self._tasks):
+            t.cancel()
+        self._tasks.clear()
         await self.stt.close()
 
 
-class DuplexVoiceEngine:
-    """Model-agnostic Full-Duplex S2S hook (ready for future AMD-compatible S2S engine).
+# ── Minimal Zero-Dependency RFC 6455 Async WebSocket Client for Duplex S2S ──
 
-    Streams 16 kHz RX PCM frames out to `duplex_ws_url` and pipes returned PCM straight
-    into Rust Mixer Bus B with instant barge-in `flush_voice()`.
+
+class _Rfc6455Client:
+    """Lightweight async RFC 6455 WebSocket client (`ws://` / `wss://`) using stdlib `asyncio`."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    async def connect(cls, ws_url: str, timeout: float = 5.0) -> _Rfc6455Client:
+        parsed = urlparse(ws_url.strip())
+        if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
+            raise ValueError(f"Invalid WebSocket URL: {ws_url!r}")
+        use_tls = parsed.scheme == "wss"
+        port = parsed.port or (443 if use_tls else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        ssl_ctx = ssl.create_default_context() if use_tls else None
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(parsed.hostname, port, ssl=ssl_ctx), timeout=timeout
+        )
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        writer.write(req.encode("ascii"))
+        await writer.drain()
+        status_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        if b"101" not in status_line:
+            writer.close()
+            raise ConnectionError(f"WebSocket upgrade rejected: {status_line.decode(errors='replace').strip()}")
+        expected_accept = base64.b64encode(
+            hashlib.sha1(
+                (ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii"),
+                usedforsecurity=False,
+            ).digest()
+        ).decode("ascii")
+        accept_ok = False
+        while True:
+            hdr = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            if hdr in (b"\r\n", b"\n", b""):
+                break
+            low = hdr.decode("latin1").strip()
+            if low.lower().startswith("sec-websocket-accept:"):
+                val = low.split(":", 1)[1].strip()
+                accept_ok = val == expected_accept
+        if not accept_ok:
+            writer.close()
+            raise ConnectionError("Invalid Sec-WebSocket-Accept header")
+        return cls(reader, writer)
+
+    async def send_frame(self, opcode: int, data: bytes) -> None:
+        mask_key = os.urandom(4)
+        n = len(data)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack(">H", n))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack(">Q", n))
+        hdr.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+        async with self._lock:
+            self.writer.write(bytes(hdr) + masked)
+            await self.writer.drain()
+
+    async def send_json(self, obj: dict[str, Any]) -> None:
+        await self.send_frame(0x1, json.dumps(obj).encode("utf-8"))
+
+    async def recv_message(self) -> tuple[int, bytes] | None:
+        while True:
+            try:
+                head = await self.reader.readexactly(2)
+            except asyncio.IncompleteReadError:
+                return None
+            opcode = head[0] & 0x0F
+            masked = (head[1] & 0x80) != 0
+            length = head[1] & 0x7F
+            if length == 126:
+                (length,) = struct.unpack(">H", await self.reader.readexactly(2))
+            elif length == 127:
+                (length,) = struct.unpack(">Q", await self.reader.readexactly(8))
+            if length > 4 * 1024 * 1024:
+                raise ValueError("Oversized WebSocket frame")
+            mask_key = await self.reader.readexactly(4) if masked else b""
+            payload = await self.reader.readexactly(length)
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x8:  # Close
+                return None
+            if opcode == 0x9:  # Ping -> Pong
+                await self.send_frame(0xA, payload)
+                continue
+            if opcode in (0x1, 0x2):
+                return opcode, payload
+
+    async def close(self) -> None:
+        with contextlib.suppress(Exception):
+            await self.send_frame(0x8, b"")
+            self.writer.close()
+            await self.writer.wait_closed()
+
+
+class DuplexVoiceEngine:
+    """Local AMD Full-Duplex S2S WebSocket Engine (`E4`).
+
+    - Streams 16 kHz RX PCM frames to `duplex_ws_url` (`ws://127.0.0.1:8999/v1/duplex`)
+    - Instant `<200 ms` natural barge-in: human speech flushes Rust Bus B & cancels S2S turn
+    - Routes S2S tool-call JSON frames back through `BrainDisposer` + `RightsEvaluator`
+    - Falls back to resident `PiperVoice` for out-of-band `speak()` if S2S socket is offline
     """
 
-    def __init__(self, settings: VoiceSettings, ipc: MediaIpcClient) -> None:
+    def __init__(
+        self,
+        settings: VoiceSettings,
+        ipc: MediaIpcClient,
+        *,
+        on_tool_call: DuplexToolHandler | None = None,
+        on_transcript: TranscriptTap | None = None,
+    ) -> None:
         self.settings = settings
         self.ipc = ipc
+        self.on_tool_call = on_tool_call
+        self.on_transcript = on_transcript
+        self.vad = SpeechDetector(settings.silero_vad_path, settings.vad_threshold)
+        self.fallback_tts = ResidentPiperTts(settings.piper_model_path)
         self._active_utterance: int = 0
+        self._bot_speaking: bool = False
+        self._ws_connected: bool = False
+        self._ws: _Rfc6455Client | None = None
+        self._stop = asyncio.Event()
         self._rx_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=256)
+        self._supervisor_task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        if self._supervisor_task is None or self._supervisor_task.done():
+            self._stop.clear()
+            self._supervisor_task = asyncio.create_task(self._duplex_supervisor(), name="duplex-s2s")
 
     async def push_rx_pcm(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
         if self.settings.mode != "duplex" or dtx or not pcm_16k:
             return
+        if self._supervisor_task is None:
+            self.start()
+        # Sub-200ms natural barge-in: flush Bus B immediately when a human interrupts!
+        if self._bot_speaking and self.vad.is_speech(speaker_id, pcm_16k):
+            await self.interrupt()
+        if self._rx_queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._rx_queue.get_nowait()
         with contextlib.suppress(asyncio.QueueFull):
             self._rx_queue.put_nowait((speaker_id, pcm_16k))
 
+    async def _duplex_supervisor(self) -> None:
+        backoff = 1.0
+        while not self._stop.is_set():
+            url = self.settings.duplex_ws_url.strip()
+            if not url or self.settings.mode != "duplex":
+                await asyncio.sleep(1.0)
+                continue
+            try:
+                ws = await _Rfc6455Client.connect(url)
+                self._ws = ws
+                self._ws_connected = True
+                backoff = 1.0
+                log.info("Connected to Full-Duplex S2S server at %s", url)
+                tx_pump = asyncio.create_task(self._ws_tx_pump(ws))
+                try:
+                    await self._ws_rx_pump(ws)
+                finally:
+                    tx_pump.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await tx_pump
+                    await ws.close()
+            except Exception as exc:
+                log.debug("Duplex S2S connect/read pending (%s): %s", url, exc)
+            finally:
+                self._ws = None
+                self._ws_connected = False
+                self._bot_speaking = False
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=backoff)
+            except TimeoutError:
+                backoff = min(backoff * 2.0, 10.0)
+
+    async def _ws_tx_pump(self, ws: _Rfc6455Client) -> None:
+        while not self._stop.is_set():
+            speaker_id, pcm_16k = await self._rx_queue.get()
+            await ws.send_json(
+                {
+                    "type": "input_audio_buffer.append",
+                    "speaker_id": speaker_id,
+                    "sample_rate": 16000,
+                    "audio": base64.b64encode(pcm_16k).decode("ascii"),
+                }
+            )
+
+    async def _ws_rx_pump(self, ws: _Rfc6455Client) -> None:
+        while not self._stop.is_set():
+            msg = await ws.recv_message()
+            if msg is None:
+                return
+            opcode, payload = msg
+            if opcode == 0x2:
+                await self.push_duplex_tx_pcm(payload, sample_rate=24000, channels=1)
+                continue
+            try:
+                ev = json.loads(payload.decode("utf-8"))
+            except json.JSONDecodeError:
+                continue
+            etype = str(ev.get("type") or "")
+            if etype in ("audio", "response.audio.delta"):
+                b64 = str(ev.get("pcm_b64") or ev.get("delta") or "")
+                if b64:
+                    sr = int(ev.get("sample_rate", 24000))
+                    ch = int(ev.get("channels", 1))
+                    await self.push_duplex_tx_pcm(base64.b64decode(b64), sample_rate=sr, channels=ch)
+            elif etype in ("turn_end", "response.done", "response.audio.done"):
+                if self._active_utterance:
+                    await self.ipc.end_voice_utterance(self._active_utterance)
+                    self._active_utterance = 0
+                self._bot_speaking = False
+                await self.ipc.set_duck(False)
+            elif etype == "transcript" and self.on_transcript is not None:
+                spk = int(ev.get("speaker_id", 0))
+                txt = str(ev.get("text") or "").strip()
+                if txt:
+                    await self.on_transcript(spk, txt)
+            elif etype == "tool_call" and self.on_tool_call is not None:
+                spk = int(ev.get("speaker_id", 0))
+                name = str(ev.get("name") or ev.get("command") or "")
+                args = str(ev.get("args") or "")
+                call_id = str(ev.get("call_id") or "")
+                reply = await self.on_tool_call(spk, name, args)
+                await ws.send_json({"type": "tool_result", "call_id": call_id, "output": reply})
+
     async def push_duplex_tx_pcm(self, pcm: bytes, *, sample_rate: int = 24000, channels: int = 1) -> None:
+        if not pcm:
+            return
         if self._active_utterance == 0:
             self._active_utterance = self.ipc.next_utterance_id()
+            await self.ipc.set_duck(True, self.settings.duck_volume)
+        self._bot_speaking = True
         await self.ipc.push_voice_pcm(self._active_utterance, pcm, sample_rate=sample_rate, channels=channels)
 
     async def speak(self, text: str) -> bool:
-        # In duplex mode, out-of-band text prompts are ignored unless bridged by S2S control.
-        _ = text
+        if not text.strip():
+            return False
+        if self._ws is not None and self._ws_connected:
+            with contextlib.suppress(Exception):
+                await self._ws.send_json({"type": "input_text", "text": text.strip()})
+                return True
+        if self.fallback_tts.loaded:
+            pcm, sr = await asyncio.to_thread(self.fallback_tts.synthesize_pcm, text.strip())
+            if pcm:
+                uid = self.ipc.next_utterance_id()
+                await self.ipc.push_voice_pcm(uid, pcm, sample_rate=sr, channels=1)
+                await self.ipc.end_voice_utterance(uid)
+                return True
         return False
+
+    async def speak_stream(self, token_stream: AsyncIterator[str]) -> str:
+        chunks = [c async for c in token_stream]
+        text = "".join(chunks).strip()
+        if text:
+            await self.speak(text)
+        return text
 
     async def interrupt(self) -> None:
         self._active_utterance = 0
+        self._bot_speaking = False
+        if self._ws is not None and self._ws_connected:
+            with contextlib.suppress(Exception):
+                await self._ws.send_json({"type": "response.cancel"})
         await self.ipc.flush_voice()
+        await self.ipc.set_duck(False)
 
     def diagnostics(self) -> dict[str, Any]:
         return {
             "mode": self.settings.mode,
             "engine": "duplex",
             "duplex_ws_url": self.settings.duplex_ws_url,
+            "duplex_connected": self._ws_connected,
+            "silero_onnx_loaded": self.vad._session is not None,
+            "piper_loaded": self.fallback_tts.loaded,
             "queued_rx_frames": self._rx_queue.qsize(),
         }
 
     async def close(self) -> None:
+        self._stop.set()
+        if self._supervisor_task:
+            self._supervisor_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._supervisor_task
+            self._supervisor_task = None
         await self.interrupt()
 
 

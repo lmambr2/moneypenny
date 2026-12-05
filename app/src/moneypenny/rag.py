@@ -277,8 +277,73 @@ async def export_markdown_document(
     return out_path
 
 
+IMAGE_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+async def wait_for_fs_change(directory: Path, timeout: float = 15.0) -> bool:
+    """Wait for a Linux kernel `inotify` write/move/create event (`O4`), or timeout."""
+    import ctypes
+    import os
+    import sys
+
+    if sys.platform != "linux" or not directory.is_dir():
+        await asyncio.sleep(timeout)
+        return False
+
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        # IN_NONBLOCK (0o4000 = 2048) | IN_CLOEXEC (0o2000000 = 524288)
+        fd = int(libc.inotify_init1(0o2004000))
+        if fd < 0:
+            await asyncio.sleep(timeout)
+            return False
+    except Exception:
+        await asyncio.sleep(timeout)
+        return False
+
+    # IN_CREATE (0x100) | IN_MOVED_TO (0x80) | IN_CLOSE_WRITE (0x08)
+    mask = 0x100 | 0x80 | 0x08
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+
+    def _on_readable() -> None:
+        with ExceptionSuppression():
+            os.read(fd, 4096)
+        ready.set()
+
+    class ExceptionSuppression:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_: object) -> bool:
+            return True
+
+    try:
+        dirs = [directory] + [p for p in directory.rglob("*") if p.is_dir() and not p.is_symlink()]
+        for d in dirs[:128]:
+            libc.inotify_add_watch(fd, str(d).encode("utf-8"), ctypes.c_uint32(mask))
+        loop.add_reader(fd, _on_readable)
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=timeout)
+            # Brief 60ms coalesce window so multi-chunk uploads finish flushing
+            await asyncio.sleep(0.06)
+            return True
+        except TimeoutError:
+            return False
+    finally:
+        with ExceptionSuppression():
+            loop.remove_reader(fd)
+        with ExceptionSuppression():
+            os.close(fd)
+
+
 class FileDropWatcher:
-    """Symlink-contained scanner for co-located TeamSpeak 6 `files/` channel drops."""
+    """Symlink-contained watcher for co-located TeamSpeak 6 `files/` channel drops."""
 
     def __init__(
         self,
@@ -288,6 +353,7 @@ class FileDropWatcher:
         music_dir: Path,
         ship_list_filename: str = "Ship_List.md",
         on_ship_list: Any | None = None,
+        on_screenshot: Any | None = None,
     ) -> None:
         self.ts_files_dir = ts_files_dir.resolve() if ts_files_dir else None
         self.db = db
@@ -295,6 +361,7 @@ class FileDropWatcher:
         self.music_dir = music_dir.resolve()
         self.ship_list_filename = ship_list_filename
         self.on_ship_list = on_ship_list
+        self.on_screenshot = on_screenshot
 
     async def poll_once(self) -> list[dict[str, str]]:
         if not self.ts_files_dir or not self.ts_files_dir.is_dir():
@@ -314,19 +381,20 @@ class FileDropWatcher:
                 continue
 
             name = resolved.name
+            ext = resolved.suffix.lower()
             if name.lower() == self.ship_list_filename.lower() and self.on_ship_list:
                 text = resolved.read_text(encoding="utf-8", errors="replace")
                 res = self.on_ship_list(text)
                 self.db.mark_ingested_file(file_key, name, "ship_list", str(res))
                 processed.append({"name": name, "kind": "ship_list"})
-            elif resolved.suffix.lower() == ".md":
+            elif ext == ".md":
                 text = resolved.read_text(encoding="utf-8", errors="replace")
                 safe_rel = safe_doctrine_name(f"drops/{name}")
                 if safe_rel:
                     await self.doctrine.write_and_ingest(safe_rel, text)
                     self.db.mark_ingested_file(file_key, name, "doctrine", safe_rel)
                     processed.append({"name": name, "kind": "doctrine"})
-            elif resolved.suffix.lower() in AUDIO_EXTENSIONS:
+            elif ext in AUDIO_EXTENSIONS:
                 drops_music = (self.music_dir / "drops").resolve()
                 drops_music.mkdir(parents=True, exist_ok=True)
                 dest = (drops_music / Path(name).name).resolve()
@@ -334,4 +402,10 @@ class FileDropWatcher:
                 shutil.copy2(resolved, dest)
                 self.db.mark_ingested_file(file_key, name, "audio", str(dest.name))
                 processed.append({"name": name, "kind": "audio"})
+            elif ext in IMAGE_MIME_TYPES and self.on_screenshot is not None:
+                img_bytes = resolved.read_bytes()
+                ocr_res = await self.on_screenshot(img_bytes, IMAGE_MIME_TYPES[ext], name)
+                if ocr_res:
+                    self.db.mark_ingested_file(file_key, name, "terminal_ocr", str(ocr_res.get("terminal_name", "")))
+                    processed.append({"name": name, "kind": "terminal_ocr"})
         return processed

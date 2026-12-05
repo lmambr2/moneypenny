@@ -14,7 +14,7 @@
   </div>
   <div id="doc-flash"></div>
   <form method="get" action="/doctrine" class="row" style="margin-bottom:0.75rem">
-    <input name="q" value="{{ query }}" placeholder="Test SQLite FTS5 + dense vector RRF hybrid search..." style="flex:1">
+    <input name="q" value="{{ query }}" placeholder="Test SQLite FTS5 + float16 dense vector RRF hybrid search..." style="flex:1">
     <button type="submit" class="primary">Search</button>
   </form>
 
@@ -47,8 +47,16 @@
         <td><span class="badge">{{ d.classification }}</span></td>
         <td>{{ d.chunks }}</td>
         <td class="row">
-          <button hx-post="/actions/doctrine/export" hx-vals='{"source": "{{ d.source }}", "fmt": "pdf"}' hx-target="#doc-flash">PDF</button>
-          <button hx-post="/actions/doctrine/export" hx-vals='{"source": "{{ d.source }}", "fmt": "docx"}' hx-target="#doc-flash">DOCX</button>
+          <form hx-post="/actions/doctrine/export" hx-target="#doc-flash" style="margin:0">
+            <input type="hidden" name="source" value="{{ d.source }}">
+            <input type="hidden" name="fmt" value="pdf">
+            <button type="submit">PDF</button>
+          </form>
+          <form hx-post="/actions/doctrine/export" hx-target="#doc-flash" style="margin:0">
+            <input type="hidden" name="source" value="{{ d.source }}">
+            <input type="hidden" name="fmt" value="docx">
+            <button type="submit">DOCX</button>
+          </form>
         </td>
       </tr>
       {% else %}
@@ -59,16 +67,17 @@
 </div>
 
 {% if user.role == 'admin' %}
-<div class="card">
-  <h2>Create / Update Doctrine Markdown</h2>
-  <form hx-post="/actions/doctrine/save" hx-target="#doc-flash" class="stack">
-    <div>
-      <label>Relative Filename (inside DOCTRINE_DIR)</label>
-      <input name="filename" placeholder="ops/sop-comms.md" required>
-    </div>
-    <div>
-      <label>Markdown with YAML Frontmatter</label>
-      <textarea name="content" required>---
+<div class="grid">
+  <div class="card">
+    <h2>Create / Update Doctrine Markdown</h2>
+    <form hx-post="/actions/doctrine/save" hx-target="#doc-flash" class="stack">
+      <div>
+        <label>Relative Filename (inside DOCTRINE_DIR)</label>
+        <input name="filename" placeholder="ops/sop-comms.md" required>
+      </div>
+      <div>
+        <label>Markdown with YAML Frontmatter (supports valid_from / valid_until)</label>
+        <textarea name="content" required>---
 title: Comms SOP
 classification: org
 tags: [comms, sop]
@@ -76,9 +85,26 @@ tags: [comms, sop]
 
 # Standard Operating Procedure
 </textarea>
-    </div>
-    <button type="submit" class="primary" style="width:fit-content">Save &amp; Index</button>
-  </form>
+      </div>
+      <button type="submit" class="primary" style="width:fit-content">Save &amp; Index</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>Upload Markdown File</h2>
+    <p class="muted">Directly upload a <code>.md</code> file into <code>DOCTRINE_DIR</code> and index its chunks immediately.</p>
+    <form hx-post="/actions/doctrine/upload" hx-encoding="multipart/form-data" hx-target="#doc-flash" class="stack">
+      <div>
+        <label>Target Subdirectory</label>
+        <input name="subdir" value="uploads" placeholder="uploads">
+      </div>
+      <div>
+        <label>Markdown File (.md)</label>
+        <input type="file" name="file" accept=".md,text/markdown" required>
+      </div>
+      <button type="submit" class="primary" style="width:fit-content">Upload &amp; Index</button>
+    </form>
+  </div>
 </div>
 {% endif %}
 
@@ -86,12 +112,12 @@ tags: [comms, sop]
   <div class="card">
     <h2>Temporal Knowledge Graph</h2>
     <table>
-      <thead><tr><th>Subject</th><th>Fact</th></tr></thead>
+      <thead><tr><th>#</th><th>Subject</th><th>Fact</th></tr></thead>
       <tbody>
         {% for k in kg_facts %}
-        <tr><td><strong>{{ k.subject }}</strong></td><td>{{ k.fact }}</td></tr>
+        <tr><td class="mono">#{{ k.id }}</td><td><strong>{{ k.subject }}</strong></td><td>{{ k.fact }}</td></tr>
         {% else %}
-        <tr><td colspan="2" class="muted">No KG facts recorded.</td></tr>
+        <tr><td colspan="3" class="muted">No active KG facts recorded.</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -100,12 +126,12 @@ tags: [comms, sop]
   <div class="card">
     <h2>Your Personal Memory</h2>
     <table>
-      <thead><tr><th>Fact</th></tr></thead>
+      <thead><tr><th>#</th><th>Fact</th></tr></thead>
       <tbody>
         {% for m in memories %}
-        <tr><td>{{ m.fact }}</td></tr>
+        <tr><td class="mono">#{{ m.id }}</td><td>{{ m.fact }}</td></tr>
         {% else %}
-        <tr><td class="muted">No personal memories stored yet.</td></tr>
+        <tr><td colspan="2" class="muted">No personal memories stored yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>

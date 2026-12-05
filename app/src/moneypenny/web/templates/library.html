@@ -7,21 +7,35 @@
     <button hx-post="/actions/library/rescan" hx-target="#lib-flash" hx-swap="innerHTML">Rescan Disk</button>
   </div>
   <div id="lib-flash"></div>
-  <form method="get" action="/library" class="row" style="margin-bottom:0.75rem">
-    <input name="q" value="{{ query }}" placeholder="Filter local tracks by title, artist, album..." style="flex:1">
-    <button type="submit">Filter</button>
-  </form>
+
+  <div class="grid" style="margin-bottom:0.75rem">
+    <form method="get" action="/library" class="row">
+      <input name="q" value="{{ query }}" placeholder="Filter local tracks by title, artist, album, genre..." style="flex:1">
+      <button type="submit">Filter</button>
+    </form>
+    <form hx-post="/actions/library/upload" hx-encoding="multipart/form-data" hx-target="#lib-flash" hx-swap="innerHTML" class="row">
+      <input type="file" name="file" accept=".mp3,.flac,.ogg,.opus,.wav,.m4a" required style="flex:1">
+      <button type="submit" class="primary">Upload Audio</button>
+    </form>
+  </div>
+
   <table>
-    <thead><tr><th>Title</th><th>Artist</th><th>Album</th><th>Actions</th></tr></thead>
+    <thead><tr><th>Title</th><th>Artist</th><th>Genre</th><th>Actions</th></tr></thead>
     <tbody>
       {% for t in tracks %}
       <tr>
         <td>{{ t.title }}</td>
         <td class="muted">{{ t.artist }}</td>
-        <td class="muted">{{ t.album }}</td>
+        <td class="muted">{{ t.genre or '—' }}</td>
         <td class="row">
-          <button hx-post="/actions/command" hx-vals='{"command": "!play {{ t.title }}"}' hx-target="#lib-flash">Play</button>
-          <button hx-post="/actions/command" hx-vals='{"command": "!add {{ t.title }}"}' hx-target="#lib-flash">Queue</button>
+          <form hx-post="/actions/command" hx-target="#lib-flash" hx-swap="innerHTML" style="margin:0">
+            <input type="hidden" name="command" value="!play {{ t.track_key }}">
+            <button type="submit">Play</button>
+          </form>
+          <form hx-post="/actions/command" hx-target="#lib-flash" hx-swap="innerHTML" style="margin:0">
+            <input type="hidden" name="command" value="!add {{ t.track_key }}">
+            <button type="submit">Queue</button>
+          </form>
         </td>
       </tr>
       {% else %}
@@ -39,20 +53,55 @@
       <input name="name" placeholder="New playlist name" required style="flex:1">
       <button type="submit" class="primary">Create</button>
     </form>
-    <table>
-      <thead><tr><th>Name</th><th>Tracks</th><th>Action</th></tr></thead>
-      <tbody>
+
+    {% if playlists %}
+    <form method="post" action="/actions/playlists/add-track" class="row" style="margin-bottom:0.75rem">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <select name="playlist_name" style="max-width:160px">
         {% for pl in playlists %}
-        <tr>
-          <td>{{ pl.name }}</td>
-          <td>{{ pl.track_count }}</td>
-          <td><button hx-post="/actions/command" hx-vals='{"command": "!playlist play {{ pl.name }}"}' hx-target="#lib-flash">Load</button></td>
-        </tr>
-        {% else %}
-        <tr><td colspan="3" class="muted">No playlists created yet.</td></tr>
+        <option value="{{ pl.name }}">{{ pl.name }}</option>
         {% endfor %}
-      </tbody>
-    </table>
+      </select>
+      <input name="track_ref" placeholder="Track title, track_key, or URL..." required style="flex:1">
+      <button type="submit">Add Track</button>
+    </form>
+    {% endif %}
+
+    {% for pl in playlists %}
+    <div style="border-top:1px solid var(--border, #2a2f3a);padding-top:0.6rem;margin-top:0.6rem">
+      <div class="row between">
+        <div><strong>{{ pl.name }}</strong> <span class="muted">({{ pl.track_count }} tracks)</span></div>
+        <div class="row">
+          <form hx-post="/actions/command" hx-target="#lib-flash" hx-swap="innerHTML" style="margin:0">
+            <input type="hidden" name="command" value="!playlist play {{ pl.name }}">
+            <button type="submit" class="primary">Load</button>
+          </form>
+          <form method="post" action="/actions/playlists/delete" style="margin:0">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="name" value="{{ pl.name }}">
+            <button type="submit" class="danger">Delete</button>
+          </form>
+        </div>
+      </div>
+      {% if pl.tracks %}
+      <ul class="log-list" style="margin-top:0.4rem">
+        {% for pt in pl.tracks[:12] %}
+        <li class="row between">
+          <span>{{ loop.index }}. {{ pt.title }}{% if pt.artist %} <span class="muted">— {{ pt.artist }}</span>{% endif %}</span>
+          <form method="post" action="/actions/playlists/remove-track" style="margin:0">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="playlist_id" value="{{ pl.id }}">
+            <input type="hidden" name="track_ref" value="{{ pt.track_key }}">
+            <button type="submit">Remove</button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+    {% else %}
+    <p class="muted">No playlists created yet.</p>
+    {% endfor %}
   </div>
 
   <div class="card">

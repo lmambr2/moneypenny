@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::audio::PCM_FRAME_BYTES;
 use crate::audio::mixer::{AudioMixer, MixerConfig, MixerStats};
 use crate::player::ffmpeg::{
-    StallAction, StallCheckInput, build_ffmpeg_args, classify_stall, decide_stall_action,
-    mid_track_stall_attempts, stall_action_for_url,
+    StallAction, StallCheckInput, build_ffmpeg_args, build_ffmpeg_pipe_args, classify_stall,
+    decide_stall_action, is_youtube_watch_url, mid_track_stall_attempts, stall_action_for_url,
 };
 use crate::player::url_guard::{is_configured_librespot_url, resolve_safe_playback_url_async};
 
@@ -59,6 +59,7 @@ struct ActiveJob {
     stop_tx: watch::Sender<bool>,
     source: String,
     track_id: String,
+    audio_filter: Option<String>,
 }
 
 pub struct MediaEngine {
@@ -68,6 +69,7 @@ pub struct MediaEngine {
     elapsed_ms: Arc<AtomicU64>,
     generation: AtomicU64,
     active: Mutex<Option<ActiveJob>>,
+    icecast_stop: Mutex<Option<watch::Sender<bool>>>,
     events_tx: mpsc::UnboundedSender<PlayerEvent>,
     icecast_tx: broadcast::Sender<Vec<u8>>,
 }
@@ -86,6 +88,7 @@ impl MediaEngine {
             elapsed_ms: Arc::new(AtomicU64::new(0)),
             generation: AtomicU64::new(0),
             active: Mutex::new(None),
+            icecast_stop: Mutex::new(None),
             events_tx,
             icecast_tx,
         });
@@ -115,7 +118,7 @@ impl MediaEngine {
             return Err("empty playback source".into());
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            if is_configured_librespot_url(trimmed) {
+            if is_configured_librespot_url(trimmed) || is_youtube_watch_url(trimmed) {
                 return Ok(trimmed.to_string());
             }
             return resolve_safe_playback_url_async(trimmed)
@@ -152,11 +155,13 @@ impl MediaEngine {
         seek_seconds: f64,
         audio_filter: Option<String>,
         max_seconds: Option<f64>,
+        crossfade_ms: u32,
     ) -> Result<(), String> {
         if source.trim().is_empty() {
             return Err("empty playback source".into());
         }
-        self.stop_music_only("replaced");
+        let crossfade_frames = ((crossfade_ms as usize) / 20).min(100);
+        self.stop_music_only("replaced", crossfade_frames);
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -189,6 +194,7 @@ impl MediaEngine {
                     stop_tx,
                     source: safe_source.clone(),
                     track_id: track_id.clone(),
+                    audio_filter: audio_filter.clone(),
                 });
             }
 
@@ -213,10 +219,10 @@ impl MediaEngine {
     }
 
     pub fn stop(&self) {
-        self.stop_music_only("stopped");
+        self.stop_music_only("stopped", 0);
     }
 
-    fn stop_music_only(&self, _reason: &str) {
+    fn stop_music_only(&self, _reason: &str, crossfade_frames: usize) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let prev = self.active.lock().expect("active lock").take();
         if let Some(job) = prev {
@@ -224,13 +230,19 @@ impl MediaEngine {
         }
         self.paused.store(false, Ordering::SeqCst);
         self.elapsed_ms.store(0, Ordering::SeqCst);
-        self.mixer.lock().expect("mixer lock").clear_music();
+        let mut mixer = self.mixer.lock().expect("mixer lock");
+        if crossfade_frames > 0 {
+            mixer.begin_crossfade(crossfade_frames);
+        } else {
+            mixer.clear_music();
+        }
     }
 
     pub fn pause(&self) -> bool {
         let has_active = self.active.lock().expect("active lock").is_some();
         if has_active {
             self.paused.store(true, Ordering::SeqCst);
+            self.mixer.lock().expect("mixer lock").set_music_paused(true);
         }
         has_active
     }
@@ -239,6 +251,10 @@ impl MediaEngine {
         let has_active = self.active.lock().expect("active lock").is_some();
         if has_active {
             self.paused.store(false, Ordering::SeqCst);
+            self.mixer
+                .lock()
+                .expect("mixer lock")
+                .set_music_paused(false);
         }
         has_active
     }
@@ -248,12 +264,96 @@ impl MediaEngine {
             let active = self.active.lock().expect("active lock");
             active
                 .as_ref()
-                .map(|j| (j.track_id.clone(), j.source.clone()))
+                .map(|j| (j.track_id.clone(), j.source.clone(), j.audio_filter.clone()))
         };
-        let Some((track_id, source)) = current else {
+        let Some((track_id, source, audio_filter)) = current else {
             return Err("nothing is playing".into());
         };
-        self.play(track_id, source, seconds.max(0.0), None, None)
+        self.play(track_id, source, seconds.max(0.0), audio_filter, None, 0)
+    }
+
+    /// Start or stop an Icecast Ogg/Opus output stream fed from the master 48 kHz PCM tee.
+    pub fn set_icecast(self: &Arc<Self>, url: Option<String>) -> Result<(), String> {
+        if let Some(prev) = self.icecast_stop.lock().expect("icecast lock").take() {
+            let _ = prev.send(true);
+        }
+        let Some(raw_url) = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
+            return Ok(());
+        };
+        let parsed = reqwest::Url::parse(&raw_url).map_err(|_| "invalid Icecast URL".to_string())?;
+        if !matches!(parsed.scheme(), "icecast" | "http" | "https") || parsed.host_str().is_none() {
+            return Err("Icecast URL must use icecast://, http://, or https://".into());
+        }
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        *self.icecast_stop.lock().expect("icecast lock") = Some(stop_tx);
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut rx = engine.subscribe_pcm_tee();
+            let silence = vec![0u8; PCM_FRAME_BYTES];
+            while !*stop_rx.borrow() {
+                let mut child = match Command::new("ffmpeg")
+                    .args([
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "s16le",
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "2",
+                        "-i",
+                        "pipe:0",
+                        "-c:a",
+                        "libopus",
+                        "-b:a",
+                        "96k",
+                        "-content_type",
+                        "audio/ogg",
+                        "-f",
+                        "ogg",
+                        &raw_url,
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "icecast ffmpeg spawn failed");
+                        break;
+                    }
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => break,
+                            res = tokio::time::timeout(Duration::from_millis(40), rx.recv()) => {
+                                let frame = match res {
+                                    Ok(Ok(f)) => f,
+                                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                                    Err(_) => silence.clone(),
+                                };
+                                if stdin.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = child.kill().await;
+                if *stop_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+            }
+        });
+        Ok(())
     }
 
     pub fn set_volume(&self, pct: f64) {
@@ -301,9 +401,9 @@ impl MediaEngine {
                 None => (false, None, None),
             }
         };
-        let (volume, stats): (f64, MixerStats) = {
+        let (volume, duck_volume, stats): (f64, f64, MixerStats) = {
             let m = self.mixer.lock().expect("mixer lock");
-            (m.music_volume(), m.stats())
+            (m.music_volume(), m.duck_volume(), m.stats())
         };
         PlaybackSnapshot {
             playing,
@@ -312,7 +412,7 @@ impl MediaEngine {
             source,
             elapsed_ms: self.elapsed_ms.load(Ordering::SeqCst),
             volume,
-            duck_volume: 15.0,
+            duck_volume,
             duck_active: stats.duck_progress > 0.01,
             bus_a_frames: stats.bus_a_frames,
             bus_b_frames: stats.bus_b_frames,
@@ -330,23 +430,81 @@ impl MediaEngine {
         max_seconds: Option<f64>,
         mut stop_rx: watch::Receiver<bool>,
     ) {
-        let args = build_ffmpeg_args(&source, seek_seconds, audio_filter.as_deref(), max_seconds);
-        let mut child = match Command::new("ffmpeg")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-        {
+        let mut ytdlp_child: Option<tokio::process::Child> = None;
+        let child_res = if is_youtube_watch_url(&source) {
+            let mut yt = match Command::new("yt-dlp")
+                .args([
+                    "--no-playlist",
+                    "--quiet",
+                    "--no-warnings",
+                    "-f",
+                    "bestaudio/best",
+                    "-o",
+                    "-",
+                    "--",
+                    &source,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    self.finish_job(
+                        generation,
+                        &track_id,
+                        Err(format!("yt-dlp spawn failed: {e}")),
+                    );
+                    return;
+                }
+            };
+            let Some(yt_out) = yt.stdout.take() else {
+                self.finish_job(generation, &track_id, Err("yt-dlp stdout missing".into()));
+                return;
+            };
+            let Ok(owned_fd) = yt_out.into_owned_fd() else {
+                self.finish_job(generation, &track_id, Err("yt-dlp pipe fd failed".into()));
+                return;
+            };
+            ytdlp_child = Some(yt);
+            let pipe_args =
+                build_ffmpeg_pipe_args(seek_seconds, audio_filter.as_deref(), max_seconds);
+            Command::new("ffmpeg")
+                .args(&pipe_args)
+                .stdin(Stdio::from(owned_fd))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+        } else {
+            let args =
+                build_ffmpeg_args(&source, seek_seconds, audio_filter.as_deref(), max_seconds);
+            Command::new("ffmpeg")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+        };
+
+        let mut child = match child_res {
             Ok(c) => c,
             Err(e) => {
+                if let Some(mut yt) = ytdlp_child {
+                    let _ = yt.kill().await;
+                }
                 self.finish_job(generation, &track_id, Err(format!("ffmpeg spawn failed: {e}")));
                 return;
             }
         };
 
         let Some(mut stdout) = child.stdout.take() else {
+            if let Some(mut yt) = ytdlp_child {
+                let _ = yt.kill().await;
+            }
             self.finish_job(generation, &track_id, Err("ffmpeg stdout missing".into()));
             return;
         };
@@ -422,6 +580,9 @@ impl MediaEngine {
             }
         };
 
+        if let Some(mut yt) = ytdlp_child {
+            let _ = yt.kill().await;
+        }
         let _ = child.kill().await;
         self.finish_job(generation, &track_id, outcome);
     }

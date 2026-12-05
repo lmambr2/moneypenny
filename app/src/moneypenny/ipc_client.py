@@ -26,6 +26,7 @@ FRAME_CONTROL_JSON = 0x01
 FRAME_RX_VOICE_PCM = 0x02
 FRAME_TX_VOICE_PCM = 0x03
 FRAME_TX_VOICE_END = 0x04
+FRAME_MIX_PCM = 0x05
 MAX_FRAME_BYTES = 1024 * 1024
 
 ControlCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -71,6 +72,10 @@ class MediaIpcClient:
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._voice_task: asyncio.Task[None] | None = None
+        self._rx_voice_queue: asyncio.Queue[tuple[int, bool, bytes]] = asyncio.Queue(maxsize=512)
+        self._bg_event_tasks: set[asyncio.Task[None]] = set()
+        self._mix_subscribers: set[asyncio.Queue[bytes]] = set()
         self.connected: bool = False
         self.hello_info: dict[str, Any] = {}
         self.ts_connected: bool = False
@@ -94,15 +99,22 @@ class MediaIpcClient:
         if self._task is None or self._task.done():
             self._stop.clear()
             self._task = asyncio.create_task(self._supervisor(), name="media-ipc")
+        if self._voice_task is None or self._voice_task.done():
+            self._voice_task = asyncio.create_task(self._voice_worker(), name="media-ipc-voice")
 
     async def stop(self) -> None:
         self._stop.set()
         await self._close_transport()
-        if self._task:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+        for t in (self._task, self._voice_task):
+            if t:
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
+        self._task = None
+        self._voice_task = None
+        for bt in list(self._bg_event_tasks):
+            bt.cancel()
+        self._bg_event_tasks.clear()
 
     async def _close_transport(self) -> None:
         self.connected = False
@@ -130,6 +142,8 @@ class MediaIpcClient:
                 self.connected = True
                 backoff = 0.5
                 log.info("Connected to moneypenny-media at %s", self.socket_path)
+                if self._mix_subscribers:
+                    await self.set_audio_tee(True)
                 await self._read_loop(reader)
             except (FileNotFoundError, ConnectionRefusedError, OSError) as exc:
                 log.debug("Media IPC connect pending (%s): %s", self.socket_path, exc)
@@ -142,7 +156,32 @@ class MediaIpcClient:
             except TimeoutError:
                 backoff = min(backoff * 2.0, 5.0)
 
+    async def _voice_worker(self) -> None:
+        while not self._stop.is_set():
+            speaker_id, dtx_flag, pcm_16k = await self._rx_voice_queue.get()
+            if self._on_rx_voice is not None:
+                try:
+                    await self._on_rx_voice(speaker_id, dtx_flag, pcm_16k)
+                except Exception as exc:
+                    log.warning("RX voice handler error: %s", exc)
+
+    def _spawn_event_task(self, ev: dict[str, Any]) -> None:
+        if self._on_event is None:
+            return
+        cb = self._on_event
+
+        async def _runner() -> None:
+            try:
+                await cb(ev)
+            except Exception as exc:
+                log.warning("IPC event handler failed (%s): %s", ev.get("event"), exc)
+
+        task = asyncio.create_task(_runner())
+        self._bg_event_tasks.add(task)
+        task.add_done_callback(self._bg_event_tasks.discard)
+
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:
+        """Pure socket reader: NEVER awaits downstream handlers that could issue re-entrant IPC requests."""
         while not self._stop.is_set():
             frame = await read_frame(reader)
             if frame is None:
@@ -150,13 +189,23 @@ class MediaIpcClient:
             kind, payload = frame
             if kind == FRAME_CONTROL_JSON:
                 ev = json.loads(payload.decode("utf-8"))
-                await self._handle_control_event(ev)
+                self._handle_control_event(ev)
             elif kind == FRAME_RX_VOICE_PCM and len(payload) >= 5:
                 speaker_id, dtx_flag = struct.unpack(">iB", payload[:5])
-                if self._on_rx_voice is not None:
-                    await self._on_rx_voice(speaker_id, bool(dtx_flag), payload[5:])
+                if self._rx_voice_queue.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        self._rx_voice_queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    self._rx_voice_queue.put_nowait((speaker_id, bool(dtx_flag), payload[5:]))
+            elif kind == FRAME_MIX_PCM and payload:
+                for sub_q in list(self._mix_subscribers):
+                    if sub_q.full():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            sub_q.get_nowait()
+                    with contextlib.suppress(asyncio.QueueFull):
+                        sub_q.put_nowait(payload)
 
-    async def _handle_control_event(self, ev: dict[str, Any]) -> None:
+    def _handle_control_event(self, ev: dict[str, Any]) -> None:
         etype = ev.get("event")
         if etype == "hello":
             self.hello_info = ev
@@ -168,6 +217,10 @@ class MediaIpcClient:
             self.ts_connected = True
         elif etype == "ts_disconnected":
             self.ts_connected = False
+            self.ts_client_id = 0
+            self.ts_channel_id = 0
+        elif etype == "ts_client_moved" and int(ev.get("client_id", -1)) == self.ts_client_id > 0:
+            self.ts_channel_id = int(ev.get("target_channel_id", self.ts_channel_id))
 
         req_id = ev.get("id")
         if isinstance(req_id, str) and req_id in self._pending:
@@ -176,8 +229,20 @@ class MediaIpcClient:
                 fut.set_result(ev)
             return
 
-        if self._on_event is not None:
-            await self._on_event(ev)
+        self._spawn_event_task(ev)
+
+    async def subscribe_mix_pcm(self) -> asyncio.Queue[bytes]:
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+        was_empty = len(self._mix_subscribers) == 0
+        self._mix_subscribers.add(q)
+        if was_empty and self.connected:
+            await self.set_audio_tee(True)
+        return q
+
+    async def unsubscribe_mix_pcm(self, q: asyncio.Queue[bytes]) -> None:
+        self._mix_subscribers.discard(q)
+        if not self._mix_subscribers and self.connected:
+            await self.set_audio_tee(False)
 
     async def send_cmd(self, cmd: dict[str, Any]) -> bool:
         writer = self._writer
@@ -257,8 +322,30 @@ class MediaIpcClient:
         res = await self.request({"cmd": "list_channels"}, timeout=3.0)
         return list(res.get("channels", [])) if res else []
 
+    async def list_server_groups(self) -> list[dict[str, Any]]:
+        res = await self.request({"cmd": "list_server_groups"}, timeout=3.0)
+        return list(res.get("groups", [])) if res else []
+
     async def send_chat(self, body: str, *, target: str = "channel", target_id: int | None = None) -> bool:
         return await self.send_cmd({"cmd": "send_chat", "target": target, "target_id": target_id, "body": body})
+
+    async def set_hud(
+        self,
+        *,
+        client_description: str | None = None,
+        channel_id: int | None = None,
+        channel_topic: str | None = None,
+        channel_description: str | None = None,
+    ) -> bool:
+        return await self.send_cmd(
+            {
+                "cmd": "set_hud",
+                "client_description": client_description,
+                "channel_id": channel_id,
+                "channel_topic": channel_topic,
+                "channel_description": channel_description,
+            }
+        )
 
     async def play(
         self,
@@ -268,6 +355,7 @@ class MediaIpcClient:
         seek_seconds: float = 0.0,
         audio_filter: str | None = None,
         max_seconds: float | None = None,
+        crossfade_ms: int = 0,
     ) -> bool:
         return await self.send_cmd(
             {
@@ -277,6 +365,7 @@ class MediaIpcClient:
                 "seek_seconds": seek_seconds,
                 "audio_filter": audio_filter,
                 "max_seconds": max_seconds,
+                "crossfade_ms": max(0, int(crossfade_ms)),
             }
         )
 
@@ -300,6 +389,12 @@ class MediaIpcClient:
 
     async def flush_voice(self) -> bool:
         return await self.send_cmd({"cmd": "flush_voice"})
+
+    async def set_icecast(self, url: str | None) -> bool:
+        return await self.send_cmd({"cmd": "set_icecast", "url": url or None})
+
+    async def set_audio_tee(self, enabled: bool) -> bool:
+        return await self.send_cmd({"cmd": "set_audio_tee", "enabled": bool(enabled)})
 
     async def join_channel(self, *, channel_id: int | None = None, channel_name: str | None = None) -> bool:
         return await self.send_cmd({"cmd": "join_channel", "channel_id": channel_id, "channel_name": channel_name})

@@ -3,15 +3,32 @@
 {% block content %}
 <div hx-ext="sse" sse-connect="/events">
   <div class="grid">
-    <div sse-swap="none" hx-get="/partials/player" hx-trigger="sse:player" hx-target="#player-card" hx-swap="outerHTML">
-      {% include "partials/player_card.html" %}
+    <div class="stack">
+      <div sse-swap="none" hx-get="/partials/player" hx-trigger="sse:player" hx-target="#player-card" hx-swap="outerHTML">
+        {% include "partials/player_card.html" %}
+      </div>
+
+      <div class="card" x-data="{ listening: false }">
+        <div class="row between">
+          <div>
+            <strong>Live Browser Audio Monitor</strong>
+            <div class="muted" style="font-size:0.85rem">Direct post-limiter 48 kHz stereo tap (Bus A Music + Bus B TTS/Radio)</div>
+          </div>
+          <button type="button" :class="listening ? 'danger' : 'primary'" @click="listening = !listening" x-text="listening ? 'Stop Listening' : 'Listen Live'"></button>
+        </div>
+        <template x-if="listening">
+          <div style="margin-top:0.75rem">
+            <audio src="/api/audio/stream" controls autoplay style="width:100%"></audio>
+          </div>
+        </template>
+      </div>
     </div>
 
     <div class="card">
       <h2>Command Terminal</h2>
       <p class="muted">Executes through the exact same rank-gated deterministic router as TeamSpeak chat.</p>
       <form hx-post="/actions/command" hx-target="#cmd-out" hx-swap="innerHTML" class="row" style="margin-bottom:0.75rem">
-        <input name="command" placeholder="!status, !ask ..., !refine quantanium 32 dinyx, !ships..." style="flex:1">
+        <input name="command" placeholder="!status, !op start Patrol, !crew mining, !refine quantanium 32 dinyx..." style="flex:1">
         <button type="submit" class="primary">Run</button>
       </form>
       <div id="cmd-out"></div>

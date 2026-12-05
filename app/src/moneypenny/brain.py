@@ -1,22 +1,33 @@
 """OpenAI-compatible /v1 LLM client supporting both host Ollama and llama-server + llama-swap.
 
 Features:
-- KV-cache prefix reuse (`cache_prompt: true` for llama-server)
-- Primary -> fallback failover + `!analyst` 31B delegate
+- KV-cache prefix reuse (`cache_prompt: true` for llama-server) + `num_ctx` for Ollama
+- Primary -> fallback failover + `!analyst` 31B delegate (`analyst_max_tokens`)
+- Safe OpenAI `tools` execution routed back through `BrainDisposer` + `RightsEvaluator`
+- Incremental SSE token streaming (`chat_stream`) for ~450 ms time-to-first-voice
+- Multimodal vision JSON extraction (`vision_extract_json`) for Star Citizen terminal OCR
 - Built-in `/v1/embeddings` and optional llama-server `/rerank`
 - Rolling per-user conversation memory with configurable inactivity TTL + `!newchat`
 """
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
+import re
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from moneypenny.config import LlmSettings, Secrets
+
+if TYPE_CHECKING:
+    from moneypenny.control import BrainDisposer
+    from moneypenny.rights import Identity
 
 log = logging.getLogger(__name__)
 
@@ -56,12 +67,29 @@ class ConversationMemory:
         self._sessions.pop(key, None)
 
 
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    s = raw.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, re.DOTALL)
+    if fence:
+        s = fence.group(1).strip()
+    else:
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end > start:
+            s = s[start : end + 1]
+    try:
+        parsed = json.loads(s)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
 class LlmClient:
     def __init__(self, settings: LlmSettings, secrets: Secrets) -> None:
         self.settings = settings
         self.secrets = secrets
         self.memory = ConversationMemory(ttl_hours=settings.history_ttl_hours)
-        self._client = httpx.AsyncClient(timeout=60.0)
+        self._client = httpx.AsyncClient(timeout=90.0)
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -75,20 +103,14 @@ class LlmClient:
             return ""
         return u if u.endswith("/v1") else f"{u}/v1"
 
-    async def chat(
+    def _build_messages(
         self,
         prompt: str,
         *,
         session_key: str,
-        context_blocks: list[str] | None = None,
-        analyst: bool = False,
-        fresh: bool = False,
-    ) -> str:
-        if not self.settings.enabled:
-            return "AI assistant is disabled in settings."
-        if fresh:
-            self.memory.reset(session_key)
-
+        context_blocks: list[str] | None,
+        analyst: bool,
+    ) -> list[dict[str, Any]]:
         system_parts = [self.settings.persona_prompt]
         if analyst:
             system_parts.append(
@@ -99,41 +121,143 @@ class LlmClient:
             joined = "\n\n---\n\n".join(context_blocks)
             system_parts.append(f"Authoritative org context:\n\n{joined}")
 
-        messages: list[dict[str, str]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
         messages.extend(self.memory.get(session_key))
         messages.append({"role": "user", "content": prompt})
+        return messages
 
+    def _targets(self, *, analyst: bool) -> list[tuple[str, str]]:
         targets: list[tuple[str, str]] = []
         if analyst and self.settings.analyst_enabled and self.settings.analyst_url:
             targets.append((self.settings.analyst_url, self.settings.analyst_model))
         targets.append((self.settings.primary_url, self.settings.primary_model))
         if self.settings.fallback_url and self.settings.fallback_model:
             targets.append((self.settings.fallback_url, self.settings.fallback_model))
+        return targets
+
+    def _build_payload(
+        self,
+        raw_url: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        analyst: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        stream: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.settings.temperature,
+            "max_tokens": self.settings.analyst_max_tokens if analyst else self.settings.max_tokens,
+        }
+        if stream:
+            payload["stream"] = True
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if self.settings.cache_prompt and self.settings.backend in ("auto", "llama_server"):
+            payload["cache_prompt"] = True
+        if self.settings.backend == "ollama" or (self.settings.backend == "auto" and ":11434" in raw_url):
+            payload["options"] = {"num_ctx": self.settings.num_ctx}
+        return payload
+
+    async def _run_disposer_calls(
+        self,
+        tool_calls: list[dict[str, Any]],
+        disposer: BrainDisposer,
+        caller: Identity,
+    ) -> list[tuple[str, str, str]]:
+        """Execute up to 4 LLM-proposed tool calls via BrainDisposer. Returns `(call_id, fn_name, reply)`."""
+        results: list[tuple[str, str, str]] = []
+        for tc in tool_calls[:4]:
+            tc_id = str(tc.get("id") or f"call_{len(results)}")
+            fn = tc.get("function") or {}
+            fn_name = str(fn.get("name") or "")
+            raw_json = str(fn.get("arguments") or "{}")
+            try:
+                parsed_args = json.loads(raw_json) if raw_json.strip() else {}
+            except json.JSONDecodeError:
+                parsed_args = {}
+            if fn_name == "execute_bot_command":
+                cmd_verb = str(parsed_args.get("command") or "")
+                cmd_args = str(parsed_args.get("args") or "")
+            else:
+                cmd_verb = fn_name
+                cmd_args = str(parsed_args.get("args") or parsed_args.get("query") or "")
+            res = await disposer.dispose_tool_call(cmd_verb, cmd_args, caller)
+            results.append((tc_id, fn_name or cmd_verb, res.reply))
+        return results
+
+    async def chat(
+        self,
+        prompt: str,
+        *,
+        session_key: str,
+        context_blocks: list[str] | None = None,
+        analyst: bool = False,
+        fresh: bool = False,
+        disposer: BrainDisposer | None = None,
+        caller: Identity | None = None,
+    ) -> str:
+        if not self.settings.enabled:
+            return "AI assistant is disabled in settings."
+        if fresh:
+            self.memory.reset(session_key)
+
+        messages = self._build_messages(prompt, session_key=session_key, context_blocks=context_blocks, analyst=analyst)
+        use_tools = (
+            disposer is not None and caller is not None and self.settings.enable_tool_calling and not analyst
+        )
+        tools_schema = disposer.openai_tools() if (use_tools and disposer is not None) else None
 
         last_err = "No LLM endpoint configured."
-        for raw_url, model in targets:
+        for raw_url, model in self._targets(analyst=analyst):
             base = self._base_v1(raw_url)
             if not base or not model:
                 continue
-            payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "temperature": self.settings.temperature,
-                "max_tokens": self.settings.max_tokens,
-            }
-            if self.settings.cache_prompt and self.settings.backend in ("auto", "llama_server"):
-                payload["cache_prompt"] = True
+            payload = self._build_payload(raw_url, model, messages, analyst=analyst, tools=tools_schema)
             try:
-                res = await self._client.post(
-                    f"{base}/chat/completions",
-                    headers=self._headers(),
-                    json=payload,
-                )
+                res = await self._client.post(f"{base}/chat/completions", headers=self._headers(), json=payload)
+                if res.status_code == 400 and tools_schema is not None:
+                    # Graceful retry without tools if model template doesn't support tool calling
+                    payload = self._build_payload(raw_url, model, messages, analyst=analyst, tools=None)
+                    res = await self._client.post(f"{base}/chat/completions", headers=self._headers(), json=payload)
                 if res.status_code == 200:
                     data = res.json()
                     choices = data.get("choices") or []
                     if choices:
-                        content = str(choices[0].get("message", {}).get("content") or "").strip()
+                        msg = choices[0].get("message") or {}
+                        tool_calls = msg.get("tool_calls") or []
+                        if tool_calls and disposer is not None and caller is not None:
+                            executed = await self._run_disposer_calls(tool_calls, disposer, caller)
+                            followup_msgs = list(messages)
+                            followup_msgs.append(msg)
+                            for tc_id, fn_name, tool_reply in executed:
+                                followup_msgs.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc_id,
+                                        "name": fn_name,
+                                        "content": tool_reply,
+                                    }
+                                )
+                            f_payload = self._build_payload(raw_url, model, followup_msgs, analyst=analyst)
+                            f_res = await self._client.post(
+                                f"{base}/chat/completions", headers=self._headers(), json=f_payload
+                            )
+                            if f_res.status_code == 200:
+                                f_choices = f_res.json().get("choices") or []
+                                if f_choices:
+                                    final_text = str(f_choices[0].get("message", {}).get("content") or "").strip()
+                                    if final_text:
+                                        self.memory.append(session_key, prompt, final_text)
+                                        return final_text
+                            joined_tools = " | ".join(r for _, _, r in executed)
+                            self.memory.append(session_key, prompt, joined_tools)
+                            return joined_tools
+
+                        content = str(msg.get("content") or "").strip()
                         if content:
                             self.memory.append(session_key, prompt, content)
                             return content
@@ -143,6 +267,141 @@ class LlmClient:
                 log.warning("LLM target %s (%s) failed: %s", base, model, exc)
 
         return f"Unable to reach LLM backend ({last_err})."
+
+    async def chat_stream(
+        self,
+        prompt: str,
+        *,
+        session_key: str,
+        context_blocks: list[str] | None = None,
+        analyst: bool = False,
+        fresh: bool = False,
+        disposer: BrainDisposer | None = None,
+        caller: Identity | None = None,
+    ) -> AsyncIterator[str]:
+        """Stream SSE token deltas from `/v1/chat/completions` (`O1`), with tool-call fallback."""
+        if not self.settings.enabled:
+            yield "AI assistant is disabled in settings."
+            return
+        if fresh:
+            self.memory.reset(session_key)
+
+        messages = self._build_messages(prompt, session_key=session_key, context_blocks=context_blocks, analyst=analyst)
+        use_tools = (
+            disposer is not None and caller is not None and self.settings.enable_tool_calling and not analyst
+        )
+        tools_schema = disposer.openai_tools() if (use_tools and disposer is not None) else None
+
+        last_err = "No LLM endpoint configured."
+        for raw_url, model in self._targets(analyst=analyst):
+            base = self._base_v1(raw_url)
+            if not base or not model:
+                continue
+            payload = self._build_payload(
+                raw_url, model, messages, analyst=analyst, tools=tools_schema, stream=True
+            )
+            try:
+                async with self._client.stream(
+                    "POST", f"{base}/chat/completions", headers=self._headers(), json=payload
+                ) as res:
+                    if res.status_code != 200:
+                        last_err = f"HTTP {res.status_code} from {base}"
+                        continue
+                    collected: list[str] = []
+                    tool_accum: dict[int, dict[str, str]] = {}
+                    async for line in res.aiter_lines():
+                        s = line.strip()
+                        if not s or not s.startswith("data:"):
+                            continue
+                        data_str = s[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        for tc in delta.get("tool_calls") or []:
+                            idx = int(tc.get("index", 0))
+                            slot = tool_accum.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc.get("id"):
+                                slot["id"] = str(tc["id"])
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                slot["arguments"] += str(fn["arguments"])
+                        piece = delta.get("content")
+                        if isinstance(piece, str) and piece:
+                            collected.append(piece)
+                            yield piece
+
+                    if tool_accum and disposer is not None and caller is not None:
+                        reconstructed = [
+                            {
+                                "id": v["id"] or f"call_{k}",
+                                "type": "function",
+                                "function": {"name": v["name"], "arguments": v["arguments"]},
+                            }
+                            for k, v in sorted(tool_accum.items())
+                        ]
+                        executed = await self._run_disposer_calls(reconstructed, disposer, caller)
+                        summary = " ".join(r for _, _, r in executed)
+                        if summary:
+                            collected.append(summary)
+                            yield summary
+
+                    full_text = "".join(collected).strip()
+                    if full_text:
+                        self.memory.append(session_key, prompt, full_text)
+                        return
+            except Exception as exc:
+                last_err = str(exc)
+                log.warning("LLM stream target %s (%s) failed: %s", base, model, exc)
+
+        yield f"Unable to reach LLM backend ({last_err})."
+
+    async def vision_extract_json(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        prompt: str,
+    ) -> dict[str, Any] | None:
+        """Multimodal vision JSON extraction (`E2` Star Citizen terminal screenshot OCR)."""
+        if not self.settings.enabled or not image_bytes:
+            return None
+        raw_url = self.settings.vision_url or self.settings.primary_url
+        model = self.settings.vision_model or self.settings.primary_model
+        base = self._base_v1(raw_url)
+        if not base or not model:
+            return None
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                ],
+            }
+        ]
+        payload = self._build_payload(raw_url, model, messages, analyst=False)
+        payload["temperature"] = 0.0
+        try:
+            res = await self._client.post(f"{base}/chat/completions", headers=self._headers(), json=payload)
+            if res.status_code != 200:
+                return None
+            choices = res.json().get("choices") or []
+            if not choices:
+                return None
+            raw_content = str(choices[0].get("message", {}).get("content") or "")
+            return _extract_json_object(raw_content)
+        except Exception as exc:
+            log.warning("Vision OCR call failed: %s", exc)
+            return None
 
     async def embed(self, texts: list[str]) -> list[list[float]] | None:
         base = self._base_v1(self.settings.embedding_url)
@@ -195,12 +454,12 @@ class LlmClient:
     async def health(self) -> dict[str, Any]:
         base = self._base_v1(self.settings.primary_url)
         if not base:
-            return {"ok": False, "url": ""}
+            return {"ok": False, "url": "", "model": self.settings.primary_model}
         try:
             res = await self._client.get(f"{base}/models", headers=self._headers(), timeout=3.0)
             return {"ok": res.status_code == 200, "url": base, "model": self.settings.primary_model}
         except Exception as exc:
-            return {"ok": False, "url": base, "error": str(exc)}
+            return {"ok": False, "url": base, "model": self.settings.primary_model, "error": str(exc)}
 
     async def close(self) -> None:
         await self._client.aclose()

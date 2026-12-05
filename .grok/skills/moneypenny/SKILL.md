@@ -1,26 +1,22 @@
-# Moneypenny station control
+# Moneypenny v2 — MCP Station & Operations Control
 
-Use the `moneypenny` MCP server when the user asks about music, the TeamSpeak
-bot, doctrine/RAG, radio, or station ops.
+Use the `moneypenny` JSON-RPC 2.0 MCP server (`POST /mcp`) when controlling TeamSpeak music, autonomous radio, rank-gated doctrine RAG, Star Citizen economy/hangars/wing planning, or live operation AAR scribing.
 
-## Tool policy
+## Tool Catalog (30 Tools) & Policy
 
-1. Prefer `status_*` (now playing, queue, health) before mutating.
-2. Explicit song/URL requests → `music_play` / `music_add` (not free-form chat).
-3. Org/doctrine questions → `rag_ask` (not general web search). Chunk-only → `rag_search`.
-4. Do not invent ban/unban/stop/clear — confirm with the user first.
-5. Prefer structured `music_*` over `harness_turn` when the song is already known.
-6. `harness_turn` with `mode=intent` only for fuzzy NL music when structured tools are a poor fit.
-7. Never claim a track is playing without checking `status_now_playing`.
-8. Volume/mode/stop/clear/radio power → admin tools (`music_volume`, `music_mode`,
-   `music_stop`, `music_clear`, `radio_set`). Reindex → `doctrine_reindex`.
-9. Private facts → `memory_remember` / `memory_recall` / `memory_forget` (MCP subject).
-10. High-impact (`music_ban` / `music_stop` / `music_clear` / `mod_*`) return
-    `NEEDS_CONFIRMATION` until you re-call with `confirm: true` after the user agrees.
-11. Economy: `econ_run` / `workorder_run` / `work_items`. Music gen: `generate_music`.
-12. Moderation tools only exist when the server has `MCP_ENABLE_MODERATION=1`.
+1. **Inspect before mutating:** Call `status`, `np`, or `queue` before changing playback or channels.
+2. **Transport & Library (`play`, `add`, `skip`, `pause`, `resume`, `stop`, `vol`, `playlist`, `radio`, `lyrics`, `rate`):**
+   - `stop`, `pause`, `resume`, and `skip` execute in a single call with zero confirmation delay.
+   - Use `playlist` (`list`, `create <name>`, `show <name>`, `add <name> [query]`, `remove <name> <pos>`, `play <name>`, `delete <name>`) for saved queues.
+3. **Doctrine, Memory & Ops Scribe (`ask`, `analyst`, `doctrine`, `remember`, `recall`, `forget`, `kg`, `op`):**
+   - Use `doctrine` or `ask` for rank-gated org knowledge; use `analyst` for deep 31B synthesis.
+   - Use `op` (`start <name>`, `note <text>`, `status`, `end`) to record per-speaker Whisper comms and compile Typst PDF After-Action Reports into `doctrine/aars/`.
+4. **Star Citizen Economy & Fleet (`mine`, `refine`, `trade`, `ships`, `crew`, `workorder`):**
+   - `trade` queries org-captured Vision OCR terminal snapshots first, then UEX / seed catalog.
+   - `crew` matches online TeamSpeak pilots against `Ship_List.md` hangars for a mission profile (`mining`, `salvage`, `cargo`, `combat`, `bounty`, `stealth`, `medical`).
+5. **High-Impact Confirmation (`kick`, `moveall`, `blacklist`):**
+   - Destructive moderation tools return `NEEDS_CONFIRMATION` unless invoked with `"confirmed": true` after explicit operator approval.
 
-## Auth
+## Authentication
 
-Tools require a Bearer token configured on the MCP server (`MCP_TOKEN` on the bot).
-If tools fail with Unauthorized, the token or URL is wrong — do not retry with guesses.
+Every `/mcp` request requires `Authorization: Bearer <MCP_TOKEN>` (validated in constant time via `hmac.compare_digest`). Never guess or log tokens on `401`.

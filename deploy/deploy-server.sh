@@ -120,6 +120,7 @@ remote "mkdir -p ~/.config/systemd/user ~/.config/containers/systemd && \
   cp deploy/systemd/moneypenny-media.service deploy/systemd/moneypenny-app.service ~/.config/systemd/user/ && \
   cp deploy/quadlets/whisper-server.container ~/.config/containers/systemd/ && \
   systemctl --user daemon-reload && \
+  systemctl --user restart whisper-server.service || true && \
   systemctl --user enable moneypenny-media.service moneypenny-app.service && \
   systemctl --user restart moneypenny-media.service moneypenny-app.service"
 
