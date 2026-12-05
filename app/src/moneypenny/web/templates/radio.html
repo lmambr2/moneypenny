@@ -8,7 +8,8 @@
   </div>
   <p class="muted">
     Camelot harmonic mixing: <strong>{{ 'Enabled' if radio.harmonic_mixing else 'Disabled' }}</strong> ·
-    Bumper cadence: every <strong>{{ radio.bumper_every_n_tracks }}</strong> tracks (spoken live on Mixer Bus B via in-process PiperVoice) ·
+    Bumper cadence: every <strong>{{ radio.bumper_every_n_tracks }}</strong> tracks (contextual LLM + PiperVoice on Mixer Bus B) ·
+    Icecast target: <strong>{{ cfg.icecast_url if cfg.icecast_url else 'Not configured' }}</strong> ·
     Local pool: <strong>{{ radio.library_count }}</strong> tracks.
   </p>
   <form method="post" action="/actions/radio/toggle" class="row">
@@ -16,5 +17,20 @@
     <button type="submit" name="state" value="on" class="primary">Start Radio</button>
     <button type="submit" name="state" value="off" class="danger">Stop Radio</button>
   </form>
+</div>
+
+<div class="card" x-data="{ listening: false }">
+  <div class="row between">
+    <div>
+      <h2>Live Station Stream Monitor</h2>
+      <p class="muted" style="margin:0">Listen directly to the post-limiter 48 kHz stereo broadcast in your browser.</p>
+    </div>
+    <button type="button" :class="listening ? 'danger' : 'primary'" @click="listening = !listening" x-text="listening ? 'Disconnect Stream' : 'Tune In Live'"></button>
+  </div>
+  <template x-if="listening">
+    <div style="margin-top:0.75rem">
+      <audio src="/api/audio/stream" controls autoplay style="width:100%"></audio>
+    </div>
+  </template>
 </div>
 {% endblock %}

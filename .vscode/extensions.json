@@ -1,7 +1,7 @@
 {
   "recommendations": [
     "rust-lang.rust-analyzer",
-    "biomejs.biome",
-    "Vue.volar"
+    "ms-python.python",
+    "charliermarsh.ruff"
   ]
 }

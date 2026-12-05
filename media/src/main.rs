@@ -20,10 +20,13 @@ use tokio::sync::mpsc;
 use moneypenny_media::audio::mixer::MixerConfig;
 #[cfg(feature = "opus")]
 use moneypenny_media::audio::{codec::NativeOpus, rx_pool::SpeakerDecoderPool};
-use moneypenny_media::audio::{CHANNELS, FRAME_DURATION_MS, SAMPLE_RATE, native_opus_available};
+use moneypenny_media::audio::{
+    CHANNELS, FRAME_DURATION_MS, PCM_FRAME_BYTES, SAMPLE_RATE, native_opus_available,
+};
 use moneypenny_media::fallback::try_handle_fallback;
 use moneypenny_media::ipc::{
-    ChannelInfo, ClientInfo, IpcCommand, IpcEvent, IpcFrame, read_frame, write_frame,
+    ChannelInfo, ClientInfo, IpcCommand, IpcEvent, IpcFrame, ServerGroupInfo, read_frame,
+    write_frame,
 };
 use moneypenny_media::player::ffmpeg::clamp_music_opus_bitrate_kbps;
 use moneypenny_media::player::{MediaEngine, PlayerEvent};
@@ -77,8 +80,11 @@ async fn main() {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let app_connected = Arc::new(AtomicBool::new(false));
-    let (ipc_out_tx, ipc_out_rx) = mpsc::unbounded_channel::<IpcFrame>();
-    let ipc_out_rx = Arc::new(tokio::sync::Mutex::new(ipc_out_rx));
+    let tee_enabled = Arc::new(AtomicBool::new(false));
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<IpcFrame>(512);
+    let (voice_tx, voice_rx) = mpsc::channel::<IpcFrame>(256);
+    let ctrl_rx = Arc::new(tokio::sync::Mutex::new(ctrl_rx));
+    let voice_rx = Arc::new(tokio::sync::Mutex::new(voice_rx));
 
     // Spawn 20 ms paced master mixer -> Opus encoder -> TS6 UDP voice thread.
     let mixer_engine = Arc::clone(&engine);
@@ -92,10 +98,45 @@ async fn main() {
         })
         .expect("spawn audio-clock");
 
-    // Forward PlayerEvents -> IPC outbound queue.
-    let player_ipc_tx = ipc_out_tx.clone();
+    // Optional live 48 kHz stereo PCM monitor tee over IPC (`0x05`) for browser audio monitor.
+    {
+        let tee_engine = Arc::clone(&engine);
+        let tee_voice_tx = voice_tx.clone();
+        let tee_flag = Arc::clone(&tee_enabled);
+        let tee_app = Arc::clone(&app_connected);
+        tokio::spawn(async move {
+            let mut rx = tee_engine.subscribe_pcm_tee();
+            let silence = vec![0u8; PCM_FRAME_BYTES];
+            loop {
+                if !tee_app.load(Ordering::Relaxed) || !tee_flag.load(Ordering::Relaxed) {
+                    while rx.try_recv().is_ok() {}
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                match tokio::time::timeout(Duration::from_millis(25), rx.recv()).await {
+                    Ok(Ok(pcm_48k)) => {
+                        let _ = tee_voice_tx.try_send(IpcFrame::MixPcm { pcm_48k });
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => {
+                        let _ = tee_voice_tx.try_send(IpcFrame::MixPcm {
+                            pcm_48k: silence.clone(),
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    // Forward PlayerEvents -> priority IPC control queue (when app is connected).
+    let player_ctrl_tx = ctrl_tx.clone();
+    let player_app_connected = Arc::clone(&app_connected);
     tokio::spawn(async move {
         while let Some(ev) = player_events.recv().await {
+            if !player_app_connected.load(Ordering::Relaxed) {
+                continue;
+            }
             let ipc_ev = match ev {
                 PlayerEvent::TrackStarted { track_id, source } => {
                     IpcEvent::PlayerTrackStarted { track_id, source }
@@ -107,9 +148,7 @@ async fn main() {
                     IpcEvent::PlayerTrackError { track_id, error }
                 }
             };
-            if let Ok(json) = serde_json::to_string(&ipc_ev) {
-                let _ = player_ipc_tx.send(IpcFrame::ControlJson(json));
-            }
+            send_event(&player_ctrl_tx, &ipc_ev);
         }
     });
 
@@ -154,10 +193,18 @@ async fn main() {
 
         let ts_ev_session = Arc::clone(&ts);
         let ts_ev_engine = Arc::clone(&engine);
-        let ts_ev_tx = ipc_out_tx.clone();
+        let ts_ctrl_tx = ctrl_tx.clone();
+        let ts_voice_tx = voice_tx.clone();
         let ts_app_connected = Arc::clone(&app_connected);
         tokio::spawn(async move {
-            run_ts_event_pump(ts_ev_session, ts_ev_engine, ts_ev_tx, ts_app_connected).await;
+            run_ts_event_pump(
+                ts_ev_session,
+                ts_ev_engine,
+                ts_ctrl_tx,
+                ts_voice_tx,
+                ts_app_connected,
+            )
+            .await;
         });
     } else {
         tracing::info!("TS6_HOST unset — running in media/IPC-only mode");
@@ -175,8 +222,10 @@ async fn main() {
     let accept_engine = Arc::clone(&engine);
     let accept_session = session.clone();
     let accept_connected = Arc::clone(&app_connected);
-    let accept_out_tx = ipc_out_tx.clone();
-    let accept_out_rx = Arc::clone(&ipc_out_rx);
+    let accept_tee = Arc::clone(&tee_enabled);
+    let accept_ctrl_tx = ctrl_tx.clone();
+    let accept_ctrl_rx = Arc::clone(&ctrl_rx);
+    let accept_voice_rx = Arc::clone(&voice_rx);
 
     tokio::select! {
         _ = async {
@@ -184,14 +233,18 @@ async fn main() {
                 match listener.accept().await {
                     Ok((stream, _addr)) => {
                         tracing::info!("moneypenny-app connected over IPC");
+                        accept_tee.store(false, Ordering::SeqCst);
                         accept_connected.store(true, Ordering::SeqCst);
                         handle_ipc_client(
                             stream,
                             Arc::clone(&accept_engine),
                             accept_session.clone(),
-                            accept_out_tx.clone(),
-                            Arc::clone(&accept_out_rx),
+                            Arc::clone(&accept_tee),
+                            accept_ctrl_tx.clone(),
+                            Arc::clone(&accept_ctrl_rx),
+                            Arc::clone(&accept_voice_rx),
                         ).await;
+                        accept_tee.store(false, Ordering::SeqCst);
                         accept_connected.store(false, Ordering::SeqCst);
                         tracing::warn!("moneypenny-app disconnected — emergency fallback active");
                     }
@@ -210,6 +263,7 @@ async fn main() {
     shutdown.store(true, Ordering::SeqCst);
     engine.stop();
     engine.flush_voice();
+    let _ = engine.set_icecast(None);
     if let Some(ts) = session {
         ts.close().await;
     }
@@ -274,7 +328,14 @@ fn run_audio_clock(
                 });
             }
             #[cfg(not(feature = "opus"))]
-            let _ = (&session, CODEC_OPUS_MUSIC, OpusPacket { codec: 0, data: vec![] });
+            let _ = (
+                &session,
+                CODEC_OPUS_MUSIC,
+                OpusPacket {
+                    codec: 0,
+                    data: vec![],
+                },
+            );
         }
 
         next_tick += frame_period;
@@ -290,7 +351,8 @@ fn run_audio_clock(
 async fn run_ts_event_pump(
     session: Arc<LiveSession>,
     engine: Arc<MediaEngine>,
-    out_tx: mpsc::UnboundedSender<IpcFrame>,
+    ctrl_tx: mpsc::Sender<IpcFrame>,
+    voice_tx: mpsc::Sender<IpcFrame>,
     app_connected: Arc<AtomicBool>,
 ) {
     let mut rx = session.subscribe();
@@ -300,10 +362,14 @@ async fn run_ts_event_pump(
     while let Ok(ev) = rx.recv().await {
         match ev {
             TsEvent::Connected => {
-                send_event(&out_tx, &IpcEvent::TsConnected);
+                if app_connected.load(Ordering::Relaxed) {
+                    send_event(&ctrl_tx, &IpcEvent::TsConnected);
+                }
             }
             TsEvent::Disconnected { reason } => {
-                send_event(&out_tx, &IpcEvent::TsDisconnected { reason });
+                if app_connected.load(Ordering::Relaxed) {
+                    send_event(&ctrl_tx, &IpcEvent::TsDisconnected { reason });
+                }
             }
             TsEvent::TextMessage {
                 invoker_id,
@@ -315,15 +381,15 @@ async fn run_ts_event_pump(
                 if invoker_id == session.client_id() {
                     continue;
                 }
-                if !app_connected.load(Ordering::SeqCst)
-                    && let Some(reply) = try_handle_fallback(&body, &engine)
-                {
-                    let _ = session.send_text(Target::Channel, &reply).await;
+                if !app_connected.load(Ordering::SeqCst) {
+                    if let Some(reply) = try_handle_fallback(&body, &engine) {
+                        let _ = session.send_text(Target::Channel, &reply).await;
+                    }
                     continue;
                 }
                 let groups = session.groups_for(invoker_id, invoker_groups).await;
                 send_event(
-                    &out_tx,
+                    &ctrl_tx,
                     &IpcEvent::TsChat {
                         invoker_id,
                         invoker_uid,
@@ -339,9 +405,12 @@ async fn run_ts_event_pump(
                 invoker_name,
                 body,
             } => {
+                if !app_connected.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let groups = session.groups_for(invoker_id, Vec::new()).await;
                 send_event(
-                    &out_tx,
+                    &ctrl_tx,
                     &IpcEvent::TsPoke {
                         invoker_id,
                         invoker_uid,
@@ -354,19 +423,39 @@ async fn run_ts_event_pump(
             TsEvent::ClientEnter {
                 client_id,
                 nickname,
+                channel_id,
             } => {
-                send_event(
-                    &out_tx,
-                    &IpcEvent::TsClientEnter {
-                        client_id,
-                        nickname,
-                    },
-                );
+                if app_connected.load(Ordering::Relaxed) {
+                    send_event(
+                        &ctrl_tx,
+                        &IpcEvent::TsClientEnter {
+                            client_id,
+                            nickname,
+                            channel_id,
+                        },
+                    );
+                }
             }
             TsEvent::ClientLeave { client_id } => {
                 #[cfg(feature = "opus")]
                 decoder_pool.remove_speaker(client_id);
-                send_event(&out_tx, &IpcEvent::TsClientLeave { client_id });
+                if app_connected.load(Ordering::Relaxed) {
+                    send_event(&ctrl_tx, &IpcEvent::TsClientLeave { client_id });
+                }
+            }
+            TsEvent::ClientMoved {
+                client_id,
+                target_channel_id,
+            } => {
+                if app_connected.load(Ordering::Relaxed) {
+                    send_event(
+                        &ctrl_tx,
+                        &IpcEvent::TsClientMoved {
+                            client_id,
+                            target_channel_id,
+                        },
+                    );
+                }
             }
             TsEvent::VoiceData {
                 client_id,
@@ -377,22 +466,22 @@ async fn run_ts_event_pump(
                 if app_connected.load(Ordering::Relaxed)
                     && let Ok(Some(decoded)) = decoder_pool.decode_packet(client_id, codec, &opus)
                 {
-                    let _ = out_tx.send(IpcFrame::RxVoicePcm {
+                    let _ = voice_tx.try_send(IpcFrame::RxVoicePcm {
                         speaker_id: decoded.speaker_id,
                         dtx: decoded.dtx,
                         pcm_16k: decoded.pcm_16k,
                     });
                 }
                 #[cfg(not(feature = "opus"))]
-                let _ = (client_id, codec, opus);
+                let _ = (client_id, codec, opus, &voice_tx);
             }
         }
     }
 }
 
-fn send_event(tx: &mpsc::UnboundedSender<IpcFrame>, ev: &IpcEvent) {
+fn send_event(tx: &mpsc::Sender<IpcFrame>, ev: &IpcEvent) {
     if let Ok(json) = serde_json::to_string(ev) {
-        let _ = tx.send(IpcFrame::ControlJson(json));
+        let _ = tx.try_send(IpcFrame::ControlJson(json));
     }
 }
 
@@ -400,10 +489,20 @@ async fn handle_ipc_client(
     stream: UnixStream,
     engine: Arc<MediaEngine>,
     session: Option<Arc<LiveSession>>,
-    out_tx: mpsc::UnboundedSender<IpcFrame>,
-    out_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcFrame>>>,
+    tee_enabled: Arc<AtomicBool>,
+    ctrl_tx: mpsc::Sender<IpcFrame>,
+    ctrl_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<IpcFrame>>>,
+    voice_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<IpcFrame>>>,
 ) {
     let (mut reader, mut writer) = stream.into_split();
+
+    // Drain any stale frames left over before this client handshake.
+    {
+        let mut crx = ctrl_rx.lock().await;
+        while crx.try_recv().is_ok() {}
+        let mut vrx = voice_rx.lock().await;
+        while vrx.try_recv().is_ok() {}
+    }
 
     let hello = IpcEvent::Hello {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -421,8 +520,17 @@ async fn handle_ipc_client(
     }
 
     let write_task = tokio::spawn(async move {
-        let mut rx = out_rx.lock().await;
-        while let Some(frame) = rx.recv().await {
+        let mut crx = ctrl_rx.lock().await;
+        let mut vrx = voice_rx.lock().await;
+        loop {
+            let next = tokio::select! {
+                biased;
+                f = crx.recv() => f,
+                f = vrx.recv() => f,
+            };
+            let Some(frame) = next else {
+                break;
+            };
             if write_frame(&mut writer, &frame).await.is_err() {
                 break;
             }
@@ -433,11 +541,11 @@ async fn handle_ipc_client(
         match frame {
             IpcFrame::ControlJson(raw) => match serde_json::from_str::<IpcCommand>(&raw) {
                 Ok(cmd) => {
-                    dispatch_command(cmd, &engine, session.as_ref(), &out_tx).await;
+                    dispatch_command(cmd, &engine, session.as_ref(), &tee_enabled, &ctrl_tx).await;
                 }
                 Err(e) => {
                     send_event(
-                        &out_tx,
+                        &ctrl_tx,
                         &IpcEvent::Error {
                             message: format!("invalid IPC command JSON: {e}"),
                         },
@@ -453,13 +561,13 @@ async fn handle_ipc_client(
                 if let Err(e) =
                     engine.push_voice_pcm(utterance_id, sample_rate, u32::from(channels), &pcm)
                 {
-                    send_event(&out_tx, &IpcEvent::Error { message: e });
+                    send_event(&ctrl_tx, &IpcEvent::Error { message: e });
                 }
             }
             IpcFrame::TxVoiceEnd { utterance_id } => {
                 engine.finish_voice_utterance(utterance_id);
             }
-            IpcFrame::RxVoicePcm { .. } => {}
+            IpcFrame::RxVoicePcm { .. } | IpcFrame::MixPcm { .. } => {}
         }
     }
 
@@ -470,16 +578,17 @@ async fn dispatch_command(
     cmd: IpcCommand,
     engine: &Arc<MediaEngine>,
     session: Option<&Arc<LiveSession>>,
-    out_tx: &mpsc::UnboundedSender<IpcFrame>,
+    tee_enabled: &Arc<AtomicBool>,
+    ctrl_tx: &mpsc::Sender<IpcFrame>,
 ) {
     match cmd {
         IpcCommand::Ping { id } => {
-            send_event(out_tx, &IpcEvent::Pong { id });
+            send_event(ctrl_tx, &IpcEvent::Pong { id });
         }
         IpcCommand::Status { id } => {
             let snap = engine.snapshot();
             send_event(
-                out_tx,
+                ctrl_tx,
                 &IpcEvent::Status {
                     id,
                     ts_connected: session.is_some_and(|s| s.is_connected()),
@@ -507,7 +616,7 @@ async fn dispatch_command(
                 };
                 if let Err(e) = ts.send_text(t, &body).await {
                     send_event(
-                        out_tx,
+                        ctrl_tx,
                         &IpcEvent::Error {
                             message: format!("send_chat failed: {e}"),
                         },
@@ -541,7 +650,7 @@ async fn dispatch_command(
                 && let Err(e) = q.client_move(client_id, channel_id).await
             {
                 send_event(
-                    out_tx,
+                    ctrl_tx,
                     &IpcEvent::Error {
                         message: format!("move_client failed: {e}"),
                     },
@@ -553,7 +662,7 @@ async fn dispatch_command(
                 && let Err(e) = ts.kick_client(client_id, &message).await
             {
                 send_event(
-                    out_tx,
+                    ctrl_tx,
                     &IpcEvent::Error {
                         message: format!("kick_client failed: {e}"),
                     },
@@ -577,7 +686,7 @@ async fn dispatch_command(
             } else {
                 Vec::new()
             };
-            send_event(out_tx, &IpcEvent::Clients { id, clients });
+            send_event(ctrl_tx, &IpcEvent::Clients { id, clients });
         }
         IpcCommand::ListChannels { id } => {
             let channels = if let Some(ts) = session
@@ -594,11 +703,44 @@ async fn dispatch_command(
             } else {
                 Vec::new()
             };
-            send_event(out_tx, &IpcEvent::Channels { id, channels });
+            send_event(ctrl_tx, &IpcEvent::Channels { id, channels });
+        }
+        IpcCommand::ListServerGroups { id } => {
+            let groups = if let Some(ts) = session
+                && let Some(q) = ts.query()
+                && let Ok(rows) = q.server_group_list().await
+            {
+                rows.into_iter()
+                    .map(|g| ServerGroupInfo {
+                        id: g.sgid,
+                        name: g.name,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            send_event(ctrl_tx, &IpcEvent::ServerGroups { id, groups });
         }
         IpcCommand::SetAway { playing } => {
             if let Some(ts) = session {
                 let _ = ts.set_away(playing).await;
+            }
+        }
+        IpcCommand::SetHud {
+            client_description,
+            channel_id,
+            channel_topic,
+            channel_description,
+        } => {
+            if let Some(ts) = session {
+                let _ = ts
+                    .update_hud(
+                        client_description.as_deref(),
+                        channel_id,
+                        channel_topic.as_deref(),
+                        channel_description.as_deref(),
+                    )
+                    .await;
             }
         }
         IpcCommand::Play {
@@ -607,9 +749,17 @@ async fn dispatch_command(
             seek_seconds,
             audio_filter,
             max_seconds,
+            crossfade_ms,
         } => {
-            if let Err(e) = engine.play(track_id, source, seek_seconds, audio_filter, max_seconds) {
-                send_event(out_tx, &IpcEvent::Error { message: e });
+            if let Err(e) = engine.play(
+                track_id,
+                source,
+                seek_seconds,
+                audio_filter,
+                max_seconds,
+                crossfade_ms,
+            ) {
+                send_event(ctrl_tx, &IpcEvent::Error { message: e });
             }
         }
         IpcCommand::Stop => engine.stop(),
@@ -621,7 +771,7 @@ async fn dispatch_command(
         }
         IpcCommand::Seek { seconds } => {
             if let Err(e) = engine.seek(seconds) {
-                send_event(out_tx, &IpcEvent::Error { message: e });
+                send_event(ctrl_tx, &IpcEvent::Error { message: e });
             }
         }
         IpcCommand::SetVolume { volume } => engine.set_volume(volume),
@@ -630,5 +780,13 @@ async fn dispatch_command(
             duck_volume,
         } => engine.set_duck(active, duck_volume),
         IpcCommand::FlushVoice => engine.flush_voice(),
+        IpcCommand::SetIcecast { url } => {
+            if let Err(e) = engine.set_icecast(url) {
+                send_event(ctrl_tx, &IpcEvent::Error { message: e });
+            }
+        }
+        IpcCommand::SetAudioTee { enabled } => {
+            tee_enabled.store(enabled, Ordering::SeqCst);
+        }
     }
 }

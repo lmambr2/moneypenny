@@ -67,8 +67,10 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "workorder": Role.MEMBER,
     "remember": Role.MEMBER,
     "recall": Role.MEMBER,
+    "forget": Role.MEMBER,
     "kg": Role.MEMBER,
     "diary": Role.MEMBER,
+    "crew": Role.MEMBER,
     "roast": Role.MEMBER,
     "roastoptout": Role.GUEST,
     "ask": Role.MEMBER,
@@ -88,6 +90,7 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     # Analyst / intel
     "analyst": Role.ANALYST,
     "export": Role.ANALYST,
+    "op": Role.ANALYST,
     # Admin / TS moderation / blacklist
     "blacklist": Role.ADMIN,
     "follow": Role.DJ,

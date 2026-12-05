@@ -7,6 +7,7 @@ import contextlib
 import logging
 import time
 from collections import deque
+from collections.abc import AsyncIterator
 from typing import Any
 
 from moneypenny.brain import LlmClient
@@ -19,12 +20,19 @@ from moneypenny.economy import (
     EconomyService,
     calculate_refinery,
     find_ore,
+    plan_wing_composition,
     sync_ship_list_to_db,
 )
 from moneypenny.ipc_client import MediaIpcClient
-from moneypenny.music import LocalLibrary, MusicController, fetch_lyrics
+from moneypenny.music import LocalLibrary, MusicController, Track, fetch_lyrics
+from moneypenny.ops import OpsScribe, TsHudSynchronizer, pick_autofollow_target
 from moneypenny.radio import RadioDirector
-from moneypenny.rag import DoctrineStore, FileDropWatcher, export_markdown_document
+from moneypenny.rag import (
+    DoctrineStore,
+    FileDropWatcher,
+    export_markdown_document,
+    wait_for_fs_change,
+)
 from moneypenny.rights import Identity, RightsEvaluator
 from moneypenny.roast import RoastService
 from moneypenny.voice import (
@@ -74,6 +82,7 @@ class AppRuntime:
         self.db = db or Database(paths.db_path)
         self.settings: AppSettings = self.db.get_settings()
         self.events = EventHub()
+        self._speaker_names: dict[int, str] = {}
 
         self.rights = RightsEvaluator(self.settings.rights)
         self.router = CommandRouter(self.rights)
@@ -83,18 +92,21 @@ class AppRuntime:
         self.ipc.set_handlers(on_event=self._on_ipc_event, on_rx_voice=self._on_rx_voice)
 
         self.library = LocalLibrary(paths.music_dir)
-        self.music = MusicController(self.db, self.ipc, self.library)
+        self.music = MusicController(self.db, self.ipc, self.library, get_settings=lambda: self.settings)
         self.llm = LlmClient(self.settings.llm, secrets)
         self.doctrine = DoctrineStore(paths.doctrine_dir, self.db, self.rights, self.settings.rag, self.llm)
         self.economy = EconomyService(self.db, self.settings.economy, secrets)
         self.roast = RoastService(self.db, self.settings.roast, self.llm)
+        self.ops_scribe = OpsScribe()
+        self.hud = TsHudSynchronizer(self.ipc, self.db)
         self.voice: VoiceEngine = self._build_voice_engine()
         self.radio = RadioDirector(
             self.db,
             self.library,
             self.music,
             self.settings.radio,
-            speak_callback=self.voice.speak,
+            speak_callback=self._speak_current_engine,
+            llm=self.llm,
         )
         self.file_drop = FileDropWatcher(
             paths.ts_files_dir,
@@ -103,19 +115,35 @@ class AppRuntime:
             paths.music_dir,
             ship_list_filename=self.settings.economy.ship_list_filename,
             on_ship_list=lambda text: sync_ship_list_to_db(self.db, text),
+            on_screenshot=self._on_screenshot_drop,
         )
 
-        self.music.on_change(self._broadcast_player_state)
+        self.music.on_change(self._on_player_changed)
         self.music.on_idle(self.radio.on_player_idle)
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._register_all_commands()
 
+    async def _speak_current_engine(self, text: str) -> bool:
+        return await self.voice.speak(text)
+
     def _build_voice_engine(self) -> VoiceEngine:
         if self.settings.voice.mode == "duplex":
-            return DuplexVoiceEngine(self.settings.voice, self.ipc)
-        return CascadedVoiceEngine(self.settings.voice, self.ipc, self._on_voice_utterance)
+            return DuplexVoiceEngine(
+                self.settings.voice,
+                self.ipc,
+                on_tool_call=self._on_duplex_tool_call,
+                on_transcript=self._on_voice_transcript_tap,
+            )
+        return CascadedVoiceEngine(
+            self.settings.voice,
+            self.ipc,
+            self._on_voice_utterance,
+            on_transcript=self._on_voice_transcript_tap,
+        )
 
     def reload_settings(self, new_settings: AppSettings) -> int:
+        old_icecast = self.settings.radio.icecast_url
+        old_voice_mode = self.settings.voice.mode
         version = self.db.save_settings(new_settings)
         self.settings = new_settings
         self.rights.settings = new_settings.rights
@@ -125,12 +153,22 @@ class AppRuntime:
         self.roast.settings = new_settings.roast
         self.radio.settings = new_settings.radio
         self.radio.enabled = new_settings.radio.enabled
+        if hasattr(self.voice, "settings"):
+            self.voice.settings = new_settings.voice  # type: ignore[attr-defined]
+        if old_voice_mode != new_settings.voice.mode:
+            self.voice = self._build_voice_engine()
+        if old_icecast != new_settings.radio.icecast_url and self.ipc.connected:
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self.ipc.set_icecast(new_settings.radio.icecast_url))
+        self._schedule_hud_sync()
         self.events.publish("activity", {"kind": "settings", "msg": f"Settings updated (v{version})"})
         return version
 
     async def start(self) -> None:
-        self.library.scan()
+        await asyncio.to_thread(self.library.scan)
         self.ipc.start()
+        if isinstance(self.voice, DuplexVoiceEngine):
+            self.voice.start()
         if self.settings.rag.auto_watch_file_drop and self.paths.ts_files_dir:
             self._bg_tasks.append(asyncio.create_task(self._file_drop_loop(), name="file-drop"))
 
@@ -149,22 +187,86 @@ class AppRuntime:
             try:
                 items = await self.file_drop.poll_once()
                 for item in items:
+                    if item["kind"] == "audio":
+                        await asyncio.to_thread(self.library.scan)
                     self.events.publish(
                         "activity",
                         {"kind": "file_drop", "msg": f"Ingested {item['kind']}: {item['name']}"},
                     )
             except Exception as exc:
                 log.warning("file-drop poll failed: %s", exc)
-            await asyncio.sleep(15.0)
+            if self.paths.ts_files_dir:
+                await wait_for_fs_change(self.paths.ts_files_dir, timeout=15.0)
+            else:
+                await asyncio.sleep(15.0)
 
-    def _broadcast_player_state(self) -> None:
-        self.events.publish("player", self.music.snapshot())
+    async def _on_screenshot_drop(self, img_bytes: bytes, mime_type: str, filename: str) -> dict[str, Any] | None:
+        return await self.economy.ingest_terminal_screenshot(
+            img_bytes,
+            mime_type,
+            llm=self.llm,
+            source=f"ts_drop:{filename}",
+            created_by="ts_drop",
+        )
+
+    async def _on_player_changed(self) -> None:
+        snap = self.music.snapshot()
+        self.events.publish("player", snap)
+        if self.ipc.connected and self.ipc.ts_connected:
+            await self.ipc.send_cmd({"cmd": "set_away", "playing": bool(snap["playing"] and not snap["paused"])})
+        await self.hud.sync_now(
+            settings=self.settings,
+            player_snap=snap,
+            radio_status=self.radio.status(),
+            op_status=self.ops_scribe.status_summary(),
+        )
+
+    def _schedule_hud_sync(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            loop.create_task(
+                self.hud.sync_now(
+                    settings=self.settings,
+                    player_snap=self.music.snapshot(),
+                    radio_status=self.radio.status(),
+                    op_status=self.ops_scribe.status_summary(),
+                )
+            )
+
+    async def _maybe_autofollow(self) -> None:
+        if not (self.settings.auto_follow or self.settings.idle_channel.strip()):
+            return
+        if not self.ipc.connected or not self.ipc.ts_connected:
+            return
+        clients = await self.ipc.list_clients()
+        for c in clients:
+            if c.get("id") and c.get("nickname"):
+                self._speaker_names[int(c["id"])] = str(c["nickname"])
+        channels = await self.ipc.list_channels()
+        target_cid, target_name = pick_autofollow_target(
+            clients,
+            channels,
+            self_client_id=self.ipc.ts_client_id,
+            current_channel_id=self.ipc.ts_channel_id,
+            auto_follow=self.settings.auto_follow,
+            idle_channel=self.settings.idle_channel,
+        )
+        if target_cid is not None:
+            await self.ipc.join_channel(channel_id=target_cid)
+        elif target_name is not None:
+            await self.ipc.join_channel(channel_name=target_name)
 
     # ── IPC & Voice Event Handling ───────────────────────────────────────────
 
     async def _on_ipc_event(self, ev: dict[str, Any]) -> None:
         etype = ev.get("event")
-        if etype == "player_track_ended":
+        if etype == "hello":
+            if self.settings.radio.icecast_url.strip():
+                await self.ipc.set_icecast(self.settings.radio.icecast_url.strip())
+            if self.ipc.ts_connected:
+                await self._maybe_autofollow()
+                self._schedule_hud_sync()
+        elif etype == "player_track_ended":
             await self.music.handle_track_ended(str(ev.get("track_id") or ""))
         elif etype == "player_track_error":
             self.events.publish(
@@ -176,6 +278,8 @@ class AppRuntime:
             invoker_id = int(ev.get("invoker_id", 0))
             invoker_uid = str(ev.get("invoker_uid") or "")
             invoker_name = str(ev.get("invoker_name") or "Unknown")
+            if invoker_id > 0:
+                self._speaker_names[invoker_id] = invoker_name
             groups = tuple(str(g) for g in (ev.get("invoker_groups") or []))
             body = str(ev.get("body") or "").strip()
             source = "ts_poke" if etype == "ts_poke" else "ts_chat"
@@ -194,27 +298,82 @@ class AppRuntime:
                 self.events.publish("activity", {"kind": "reply", "msg": f"-> {res.reply[:160]}"})
             elif etype == "ts_chat":
                 self.roast.maybe_capture(invoker_uid, invoker_name, body)
-        elif etype in ("ts_connected", "ts_disconnected", "ts_client_enter", "ts_client_leave"):
+        elif etype == "ts_connected":
+            self.events.publish("activity", {"kind": etype, "msg": "TeamSpeak session connected"})
+            await self._maybe_autofollow()
+            self._schedule_hud_sync()
+        elif etype == "ts_client_enter":
+            cid = int(ev.get("client_id", 0))
+            nick = str(ev.get("nickname") or "")
+            if cid > 0 and nick:
+                self._speaker_names[cid] = nick
+            self.events.publish("activity", {"kind": etype, "msg": f"Client entered: {nick} (#{cid})"})
+            await self._maybe_autofollow()
+        elif etype in ("ts_client_leave", "ts_client_moved"):
+            if etype == "ts_client_leave":
+                self._speaker_names.pop(int(ev.get("client_id", 0)), None)
             self.events.publish("activity", {"kind": etype, "msg": str(ev)})
+            await self._maybe_autofollow()
+        elif etype == "ts_disconnected":
+            self.events.publish("activity", {"kind": etype, "msg": str(ev.get("reason") or "disconnected")})
 
     async def _on_rx_voice(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
         await self.voice.push_rx_pcm(speaker_id, dtx, pcm_16k)
 
-    async def _on_voice_utterance(self, speaker_id: int, payload: str) -> str | None:
-        accepted, det_cmd = voice_command_shape_ok(payload)
-        if not accepted:
-            return None
-
-        # Enrich speaker identity from live TS client list when available
+    async def _resolve_speaker_identity(self, speaker_id: int) -> Identity:
         clients = await self.ipc.list_clients()
         matched = next((c for c in clients if int(c.get("id", -1)) == speaker_id), None)
-        ident = Identity(
+        if matched and matched.get("nickname"):
+            self._speaker_names[speaker_id] = str(matched["nickname"])
+        fallback_name = self._speaker_names.get(speaker_id, f"Speaker#{speaker_id}")
+        return Identity(
             source="ts_voice",
             uid=str(matched.get("uid") or f"clid:{speaker_id}") if matched else f"clid:{speaker_id}",
-            name=str(matched.get("nickname") or f"Speaker#{speaker_id}") if matched else f"Speaker#{speaker_id}",
+            name=str(matched.get("nickname") or fallback_name) if matched else fallback_name,
             client_id=speaker_id,
             server_groups=tuple(matched.get("server_groups") or ()) if matched else (),
         )
+
+    async def _on_voice_transcript_tap(self, speaker_id: int, transcript: str) -> None:
+        """Passive zero-extra-GPU transcript tap feeding `OpsScribe` during active operations (`E1`)."""
+        if not self.ops_scribe.is_recording:
+            return
+        callsign = self._speaker_names.get(speaker_id)
+        if not callsign and self.ipc.connected:
+            ident = await self._resolve_speaker_identity(speaker_id)
+            callsign = ident.name
+        self.ops_scribe.record_voice(callsign or f"Speaker#{speaker_id}", transcript)
+        self._schedule_hud_sync()
+
+    async def _on_duplex_tool_call(self, speaker_id: int, tool_name: str, raw_args: str) -> str:
+        ident = await self._resolve_speaker_identity(speaker_id)
+        res = await self.disposer.dispose_tool_call(tool_name, raw_args, ident)
+        self.events.publish(
+            "activity",
+            {"kind": "duplex_tool", "msg": f"{ident.name} (duplex): {tool_name} {raw_args} -> {res.reply[:120]}"},
+        )
+        return res.reply
+
+    async def _on_voice_utterance(self, speaker_id: int, payload: str) -> str | None:
+        accepted, det_cmd = voice_command_shape_ok(payload, self.settings.voice.user_aliases)
+        if not accepted:
+            return None
+
+        ident = await self._resolve_speaker_identity(speaker_id)
+        if det_cmd is None and self.settings.voice.stream_tts:
+            allowed, reason = self.rights.check_command("ask", ident)
+            if not allowed:
+                await self.ipc.send_chat(reason, target="channel")
+                return reason
+            reply = await self.voice.speak_stream(self._stream_ai_turn(payload, ident, analyst=False))
+            if reply:
+                self.events.publish(
+                    "activity", {"kind": "voice", "msg": f"{ident.name} (voice): {payload} -> {reply[:120]}"}
+                )
+                await self.ipc.send_chat(reply, target="channel")
+            # Already spoken incrementally via speak_stream (`O1`)
+            return None
+
         cmd_text = det_cmd if det_cmd else f"!ask {payload}"
         res = await self.router.dispatch_text(cmd_text, ident)
         if res is None:
@@ -253,8 +412,10 @@ class AppRuntime:
         self.router.register("export", self._cmd_export)
         self.router.register("remember", self._cmd_remember)
         self.router.register("recall", self._cmd_recall)
+        self.router.register("forget", self._cmd_forget)
         self.router.register("kg", self._cmd_kg)
         self.router.register("diary", self._cmd_diary)
+        self.router.register("op", self._cmd_op)
         self.router.register("follow", self._cmd_follow)
         self.router.register("move", self._cmd_move)
         self.router.register("moveclient", self._cmd_moveclient)
@@ -268,6 +429,7 @@ class AppRuntime:
         self.router.register("trade", self._cmd_trade)
         self.router.register("ships", self._cmd_ships)
         self.router.register("hangar", self._cmd_ships)
+        self.router.register("crew", self._cmd_crew)
         self.router.register("roast", self._cmd_roast)
         self.router.register("roastoptout", self._cmd_roast_optout)
         self.router.register("voice", self._cmd_voice)
@@ -281,11 +443,13 @@ class AppRuntime:
         ts_state = "connected" if self.ipc.ts_connected else "disconnected"
         ipc_state = "linked" if self.ipc.connected else "offline"
         radio_state = "ON" if self.radio.enabled else "off"
+        op_st = self.ops_scribe.status_summary()
+        op_part = f" | Op: {op_st['name']} ({op_st['entries']})" if op_st["active"] else ""
         return CommandResult(
             True,
             f"Moneypenny v2 | IPC: {ipc_state} | TS: {ts_state} | Opus: {self.ipc.native_opus} "
             f"| Now: {now_p} | Queue: {len(self.music.queue)} | Radio: {radio_state} "
-            f"| Voice: {self.settings.voice.mode}",
+            f"| Voice: {self.settings.voice.mode} | Model: {self.settings.llm.primary_model}{op_part}",
         )
 
     async def _cmd_play(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
@@ -378,21 +542,75 @@ class AppRuntime:
                 return CommandResult(True, "No saved playlists yet. Create one with `!playlist create <name>`.")
             lines = [f"- **{p['name']}** ({p['track_count']} tracks)" for p in pls]
             return CommandResult(True, "Playlists:\n" + "\n".join(lines))
+
         sub = cmd.args[0].lower()
         if sub == "create" and len(cmd.args) >= 2:
             name = " ".join(cmd.args[1:])
             self.db.create_playlist(name, created_by=ident.name)
             return CommandResult(True, f"Created playlist `{name}`.")
+
+        if sub == "delete" and len(cmd.args) >= 2:
+            name = " ".join(cmd.args[1:])
+            if self.db.delete_playlist(name):
+                return CommandResult(True, f"Deleted playlist `{name}`.")
+            return CommandResult(False, f"Playlist `{name}` not found.")
+
+        if sub == "show" and len(cmd.args) >= 2:
+            name = " ".join(cmd.args[1:])
+            pl = self.db.get_playlist_by_name(name)
+            if not pl:
+                return CommandResult(False, f"Playlist `{name}` not found.")
+            tracks = self.db.get_playlist_tracks(int(pl["id"]))
+            if not tracks:
+                return CommandResult(True, f"Playlist `{pl['name']}` is empty.")
+            lines = [f"{int(t['position']) + 1}. {t['title']} ({t['platform']})" for t in tracks[:20]]
+            return CommandResult(True, f"Playlist **{pl['name']}**:\n" + "\n".join(lines))
+
+        if sub == "add" and len(cmd.args) >= 2:
+            pl_name = cmd.args[1]
+            pl = self.db.get_playlist_by_name(pl_name)
+            pl_id = self.db.create_playlist(pl_name, created_by=ident.name) if not pl else int(pl["id"])
+            query = " ".join(cmd.args[2:]).strip()
+            if query:
+                target_track = await self.music.resolve_query(
+                    query, requested_by=ident.name, tidal_token=self.secrets.tidal_token
+                )
+            else:
+                target_track = self.music.current
+            if target_track is None:
+                return CommandResult(
+                    False,
+                    "Specify a track (`!playlist add <playlist> <query>`) or play a track first.",
+                )
+            pos = self.db.add_playlist_track(
+                pl_id,
+                target_track.track_key,
+                target_track.title,
+                target_track.artist,
+                target_track.platform,
+                target_track.source,
+            )
+            return CommandResult(True, f"Added **{target_track.title}** to `{pl_name}` (#{pos + 1}).")
+
+        if sub in ("remove", "rm") and len(cmd.args) >= 3:
+            pl_name = cmd.args[1]
+            pl = self.db.get_playlist_by_name(pl_name)
+            if not pl:
+                return CommandResult(False, f"Playlist `{pl_name}` not found.")
+            target_ref = " ".join(cmd.args[2:])
+            if self.db.remove_playlist_track(int(pl["id"]), target_ref):
+                return CommandResult(True, f"Removed `{target_ref}` from `{pl['name']}`.")
+            return CommandResult(False, f"No matching track `{target_ref}` in `{pl['name']}`.")
+
         if sub == "play" and len(cmd.args) >= 2:
-            name = " ".join(cmd.args[1:]).lower()
-            pl = next((p for p in self.db.list_playlists() if p["name"].lower() == name), None)
+            name = " ".join(cmd.args[1:])
+            pl = self.db.get_playlist_by_name(name)
             if not pl:
                 return CommandResult(False, f"Playlist `{name}` not found.")
             tracks = self.db.get_playlist_tracks(int(pl["id"]))
             if not tracks:
                 return CommandResult(False, f"Playlist `{pl['name']}` is empty.")
-            from moneypenny.music import Track
-
+            loaded = 0
             for idx, row in enumerate(tracks):
                 t = Track(
                     track_key=row["track_key"],
@@ -402,9 +620,16 @@ class AppRuntime:
                     artist=row["artist"],
                     requested_by=ident.name,
                 )
-                await self.music.enqueue(t, play_now=(idx == 0 and self.music.current is None))
-            return CommandResult(True, f"Loaded {len(tracks)} tracks from `{pl['name']}`.")
-        return CommandResult(False, "Usage: `!playlist [list | create <name> | play <name>]`")
+                ok, _ = await self.music.enqueue(t, play_now=(idx == 0 and self.music.current is None))
+                if ok:
+                    loaded += 1
+            return CommandResult(True, f"Loaded {loaded} tracks from `{pl['name']}`.")
+
+        return CommandResult(
+            False,
+            "Usage: `!playlist [list | create <name> | show <name> | add <name> [track] | "
+            "remove <name> <pos|title> | play <name> | delete <name>]`",
+        )
 
     async def _cmd_rate(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if not self.music.current:
@@ -457,9 +682,11 @@ class AppRuntime:
             self.radio.enabled = True
             if self.music.current is None:
                 await self.radio.on_player_idle()
+            self._schedule_hud_sync()
             return CommandResult(True, f"Radio ON ({self.settings.radio.station_name}).")
         if arg in ("off", "stop"):
             self.radio.enabled = False
+            self._schedule_hud_sync()
             return CommandResult(True, "Radio OFF.")
         st = self.radio.status()
         return CommandResult(
@@ -474,12 +701,7 @@ class AppRuntime:
     async def _cmd_analyst(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         return await self._run_ai_turn(cmd.raw_args, ident, analyst=True)
 
-    async def _run_ai_turn(self, raw_prompt: str, ident: Identity, *, analyst: bool) -> CommandResult:
-        if not raw_prompt.strip():
-            return CommandResult(False, "Provide a question after `!ask` or `!analyst`.")
-        fresh = "--fresh" in raw_prompt
-        prompt = raw_prompt.replace("--fresh", "").strip()
-
+    async def _gather_ai_context(self, prompt: str, ident: Identity) -> list[str]:
         context: list[str] = []
         if self.settings.rag.enabled:
             hits = await self.doctrine.search(prompt, ident)
@@ -492,15 +714,39 @@ class AppRuntime:
         kgs = self.db.search_kg_facts(prompt, limit=3)
         if kgs:
             context.append("Org knowledge graph:\n" + "\n".join(f"- {k['subject']}: {k['fact']}" for k in kgs))
+        return context
 
+    async def _run_ai_turn(self, raw_prompt: str, ident: Identity, *, analyst: bool) -> CommandResult:
+        if not raw_prompt.strip():
+            return CommandResult(False, "Provide a question after `!ask` or `!analyst`.")
+        fresh = "--fresh" in raw_prompt
+        prompt = raw_prompt.replace("--fresh", "").strip()
+        context = await self._gather_ai_context(prompt, ident)
         reply = await self.llm.chat(
             prompt,
             session_key=f"{ident.uid or ident.name}:{'analyst' if analyst else 'chat'}",
             context_blocks=context,
             analyst=analyst,
             fresh=fresh,
+            disposer=None if analyst else self.disposer,
+            caller=ident,
         )
         return CommandResult(True, reply, speak=True)
+
+    async def _stream_ai_turn(self, raw_prompt: str, ident: Identity, *, analyst: bool) -> AsyncIterator[str]:
+        fresh = "--fresh" in raw_prompt
+        prompt = raw_prompt.replace("--fresh", "").strip()
+        context = await self._gather_ai_context(prompt, ident)
+        async for piece in self.llm.chat_stream(
+            prompt,
+            session_key=f"{ident.uid or ident.name}:{'analyst' if analyst else 'chat'}",
+            context_blocks=context,
+            analyst=analyst,
+            fresh=fresh,
+            disposer=None if analyst else self.disposer,
+            caller=ident,
+        ):
+            yield piece
 
     async def _cmd_newchat(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
         key = ident.uid or ident.name
@@ -550,8 +796,10 @@ class AppRuntime:
         if not cmd.raw_args:
             return CommandResult(False, "Usage: `!remember <fact>`")
         vecs = await self.llm.embed([cmd.raw_args])
-        self.db.add_user_memory(ident.uid or ident.name, cmd.raw_args, embedding=vecs[0] if vecs else None)
-        return CommandResult(True, "Noted and stored in your personal memory.")
+        mem_id = self.db.add_user_memory(
+            ident.uid or ident.name, cmd.raw_args, embedding=vecs[0] if vecs else None
+        )
+        return CommandResult(True, f"Noted and stored in your personal memory (#{mem_id}).")
 
     async def _cmd_recall(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         vecs = await self.llm.embed([cmd.raw_args]) if cmd.raw_args else None
@@ -563,25 +811,58 @@ class AppRuntime:
         )
         if not rows:
             return CommandResult(True, "No matching memories found.")
-        return CommandResult(True, "\n".join(f"- {r['fact']}" for r in rows))
+        return CommandResult(True, "\n".join(f"- [#{r['id']}] {r['fact']}" for r in rows))
+
+    async def _cmd_forget(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not cmd.args:
+            return CommandResult(False, "Usage: `!forget <id|query|all>` or `!forget kg <id|query>`")
+        if cmd.args[0].lower() == "kg" and len(cmd.args) >= 2:
+            allowed, reason = self.rights.check_command("analyst", ident)
+            if not allowed:
+                return CommandResult(False, reason)
+            target = " ".join(cmd.args[1:])
+            removed = self.db.delete_kg_fact(target)
+            return CommandResult(True, f"Removed {removed} KG fact(s) matching `{target}`.")
+        removed = self.db.delete_user_memory(ident.uid or ident.name, cmd.raw_args)
+        return CommandResult(True, f"Removed {removed} personal memory entry(s).")
 
     async def _cmd_kg(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if not cmd.args:
             rows = self.db.search_kg_facts("", limit=8)
             if not rows:
                 return CommandResult(True, "Knowledge graph is empty.")
-            return CommandResult(True, "\n".join(f"- **{r['subject']}**: {r['fact']}" for r in rows))
+            return CommandResult(True, "\n".join(f"- [#{r['id']}] **{r['subject']}**: {r['fact']}" for r in rows))
         if cmd.args[0].lower() == "add" and len(cmd.args) >= 3:
             subject = cmd.args[1]
-            fact = " ".join(cmd.args[2:])
+            rest = list(cmd.args[2:])
+            valid_until: str | None = None
+            valid_from: str | None = None
+            filtered_words: list[str] = []
+            for w in rest:
+                if w.startswith("until="):
+                    valid_until = w.split("=", 1)[1].strip() or None
+                elif w.startswith("from="):
+                    valid_from = w.split("=", 1)[1].strip() or None
+                else:
+                    filtered_words.append(w)
+            fact = " ".join(filtered_words).strip()
+            if not fact:
+                return CommandResult(False, "Usage: `!kg add <subject> <fact> [from=YYYY-MM-DD] [until=YYYY-MM-DD]`")
             vecs = await self.llm.embed([f"{subject}: {fact}"])
-            self.db.add_kg_fact(subject, fact, created_by_uid=ident.uid, embedding=vecs[0] if vecs else None)
-            return CommandResult(True, f"Recorded KG fact under **{subject}**.")
+            fid = self.db.add_kg_fact(
+                subject,
+                fact,
+                valid_from=valid_from,
+                valid_until=valid_until,
+                created_by_uid=ident.uid,
+                embedding=vecs[0] if vecs else None,
+            )
+            return CommandResult(True, f"Recorded KG fact #{fid} under **{subject}**.")
         vecs = await self.llm.embed([cmd.raw_args])
         rows = self.db.search_kg_facts(cmd.raw_args, query_embedding=vecs[0] if vecs else None, limit=8)
         if not rows:
             return CommandResult(True, f"No KG facts matching `{cmd.raw_args}`.")
-        return CommandResult(True, "\n".join(f"- **{r['subject']}**: {r['fact']}" for r in rows))
+        return CommandResult(True, "\n".join(f"- [#{r['id']}] **{r['subject']}**: {r['fact']}" for r in rows))
 
     async def _cmd_diary(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if not cmd.raw_args:
@@ -595,6 +876,48 @@ class AppRuntime:
             embedding=vecs[0] if vecs else None,
         )
         return CommandResult(True, "Logged entry in Ops Diary.")
+
+    async def _cmd_op(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        sub = cmd.args[0].lower() if cmd.args else "status"
+        if sub == "start":
+            name = " ".join(cmd.args[1:]).strip() or "Org Operation"
+            op = self.ops_scribe.start(name, commander=ident.name)
+            self._schedule_hud_sync()
+            return CommandResult(
+                True,
+                f"Ops Scribe ACTIVE for **{op.name}** (Commander: {op.commander}). "
+                "Recording per-speaker Whisper comms; use `!op note <text>` or `!op end`.",
+            )
+        if sub == "note" and len(cmd.args) >= 2:
+            note = " ".join(cmd.args[1:])
+            if not self.ops_scribe.add_note(ident.name, note):
+                return CommandResult(False, "No active operation. Start one first with `!op start <name>`.")
+            self._schedule_hud_sync()
+            return CommandResult(True, f"Logged op marker: {note}")
+        if sub in ("end", "stop", "finish"):
+            if not self.ops_scribe.is_recording:
+                return CommandResult(False, "No active operation is currently recording.")
+            report = await self.ops_scribe.finish_and_export(
+                llm=self.llm,
+                doctrine=self.doctrine,
+                exports_dir=self.paths.exports_dir,
+            )
+            self._schedule_hud_sync()
+            pdf_msg = f" + exported `{report['pdf']}`" if report.get("pdf") else ""
+            return CommandResult(
+                True,
+                f"Operation **{report['name']}** complete ({report['entries']} comms logged). "
+                f"Indexed AAR at `{report['doctrine_source']}` ({report['chunks']} chunks){pdf_msg}.",
+                data=report,
+            )
+        st = self.ops_scribe.status_summary()
+        if not st["active"]:
+            return CommandResult(True, "Ops Scribe idle. Start recording with `!op start <operation name>`.")
+        return CommandResult(
+            True,
+            f"Active Op: **{st['name']}** | Commander: {st['commander']} | "
+            f"Elapsed: {st['elapsed_min']} min | Logged comms: {st['entries']}",
+        )
 
     async def _cmd_follow(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
         clients = await self.ipc.list_clients()
@@ -715,6 +1038,7 @@ class AppRuntime:
             item_parts = cmd.args[:-1]
         item = " ".join(item_parts)
         wo_id = self.db.create_work_order(item, qty, [{"item": item, "qty": qty}], created_by=ident.name)
+        self._schedule_hud_sync()
         return CommandResult(True, f"Created Work Order #{wo_id}: {qty}x {item}.")
 
     async def _cmd_trade(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
@@ -740,6 +1064,17 @@ class AppRuntime:
         ]
         return CommandResult(True, "\n".join(lines))
 
+    async def _cmd_crew(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        mission = cmd.raw_args.strip() or "combat"
+        clients = await self.ipc.list_clients() if self.ipc.connected else []
+        online = [
+            str(c.get("nickname") or "")
+            for c in clients
+            if int(c.get("client_type", 0)) == 0 and int(c.get("id", 0)) != self.ipc.ts_client_id
+        ]
+        plan = plan_wing_composition(self.db, mission, online_nicknames=online)
+        return CommandResult(plan["ok"], plan["summary"], data=plan)
+
     async def _cmd_roast(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         reply = await self.roast.roast_target(cmd.raw_args)
         return CommandResult(True, reply, speak=True)
@@ -758,7 +1093,6 @@ class AppRuntime:
             updated = self.settings.model_copy(deep=True)
             updated.voice.mode = mode  # type: ignore[assignment]
             self.reload_settings(updated)
-            self.voice = self._build_voice_engine()
             return CommandResult(True, f"Voice mode set to `{mode}`.")
         diag = self.voice.diagnostics()
         return CommandResult(

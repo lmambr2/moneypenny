@@ -1,6 +1,6 @@
 # Moneypenny v2
 
-**Colonel Moneypenny** — a local-first TeamSpeak 6 music deck, autonomous harmonic radio DJ, rank-gated org doctrine AI assistant, Star Citizen economy & hangar quartermaster, voice assistant, and operator console built for x86_64 Linux servers with AMD GPUs.
+**Colonel Moneypenny** — a local-first TeamSpeak 6 music deck, autonomous harmonic radio DJ, rank-gated org doctrine AI assistant, live Ops Scribe (automated PDF AARs), Star Citizen economy/OCR/wing quartermaster, voice assistant, and zero-Node operator console built for x86_64 Linux servers with AMD GPUs.
 
 > Legacy releases are preserved permanently at git tags [`archive/rust-v1`](https://github.com/lmambr2/moneypenny/tree/archive/rust-v1) (monolithic Rust + Vue SPA) and [`archive/node-bot-final`](https://github.com/lmambr2/moneypenny/tree/archive/node-bot-final) (TypeScript).
 
@@ -12,9 +12,15 @@ Moneypenny v2 uses **strictly two languages/toolchains (Rust + Python via `uv`)*
 
 | Component | Location | Responsibility |
 |-----------|----------|----------------|
-| **`moneypenny-media`** | [`media/`](media/) (~5.5k LOC Rust) | Native TeamSpeak 6 client (`tsclient-rs`), HTTP WebQuery, per-speaker Opus decoding, real **2-bus 48 kHz stereo PCM mixer** (smooth cosine ducking + Bus B TTS/bumper/duplex mixing + Icecast tee), `ffmpeg` playback, SSRF `url_guard`, fail-open emergency `!stop`/`!pause`, and local UDS IPC. |
-| **`moneypenny-app`** | [`app/`](app/) (Python 3.12+ / `uv` / FastAPI) | Deterministic command router (`!play`, `!ask`, `!analyst`, `!refine`, `!ships`, `!radio`, `!remember`, `!kg`, `!roast`, TS ops), default-deny rank gating, single-SQLite `FTS5` + dense cosine RRF hybrid RAG/memory, in-process ONNX Silero VAD + resident `PiperVoice` TTS + Full-Duplex S2S hook, Pandoc/Typst export, official `mcp` server (`/mcp`), and zero-build **Jinja2 + HTMX/SSE + Alpine.js** Operator Console. |
-| **GPU Inference** | [`deploy/quadlets/`](deploy/quadlets/) + Host | Host `Ollama` (ROCm) or `llama-server` + `llama-swap` (KV-cache prefix reuse + embeddings/rerank), plus a single Podman Quadlet running resident Vulkan `whisper-server`. |
+| **`moneypenny-media`** | [`media/`](media/) (Rust) | Native TeamSpeak 6 client (`tsclient-rs`), HTTP WebQuery (`/1/servergrouplist` SGID expansion + Live HUD), per-speaker Opus decoding, real **2-bus 48 kHz stereo PCM mixer** (dual-deck 2 s cosine crossfades + EBU R128 `loudnorm` + 120 ms smooth ducking + Bus B TTS/bumper/duplex mixing + Icecast publisher + live browser PCM tee), `yt-dlp -> ffmpeg` streaming, SSRF `url_guard`, fail-open emergency `!stop`/`!pause`, and priority-split UDS IPC. |
+| **`moneypenny-app`** | [`app/`](app/) (Python 3.12+ / `uv` / FastAPI) | Deterministic command router (`!play`, `!playlist`, `!ask`, `!analyst`, `!op`, `!refine`, `!trade`, `!ships`, `!crew`, `!radio`, `!remember`, `!forget`, `!kg`, `!roast`, TS ops), `BrainDisposer` OpenAI tool-calling, default-deny rank gating, single-SQLite `FTS5` + `Float16VectorCache` RRF hybrid RAG/memory, 512-sample ONNX Silero VAD + streaming `PiperVoice` TTS + WebSocket `DuplexVoiceEngine`, Vision OCR Terminal Pricer, Pandoc/Typst PDF export, 30-tool `/mcp` server, and zero-build **Jinja2 + HTMX/SSE + Alpine.js** Operator Console with live `/api/audio/stream` monitoring. |
+| **GPU Inference** | [`deploy/quadlets/`](deploy/quadlets/) + Host | Host `Ollama` (ROCm) or `llama-server` + `llama-swap` (`num_ctx=65536`, `cache_prompt`, `BAAI/bge-large-en-v1.5` embeddings, `/rerank`, vision OCR), plus a single Podman Quadlet running resident Vulkan `whisper-server` (`ggml-large-v3-turbo.bin`). |
+
+Operator Guides:
+- [AMD GPU, Models & Deployment (`rgbmasheen`)](docs/deploy-amd.md)
+- [TeamSpeak 6 Permissions, Rights & Live HUD](docs/teamspeak-and-rights.md)
+- [Doctrine RAG, Ops Scribe & Voice Pipeline](docs/rag-and-voice.md)
+- [Star Citizen Economy, Vision OCR, Wing Planner & MCP](docs/economy-and-mcp.md)
 
 ---
 
@@ -23,17 +29,7 @@ Moneypenny v2 uses **strictly two languages/toolchains (Rust + Python via `uv`)*
 Prerequisites: Rust toolchain + `libopus-dev` + `pkg-config` + `ffmpeg`, and Python 3.12+ with [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# 1. Build & test the Rust media appliance
-cargo clippy --manifest-path media/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path media/Cargo.toml
-cargo build --manifest-path media/Cargo.toml
-
-# 2. Sync & test the Python application server (includes live Rust <-> Python UDS IPC test)
-uv sync --project app --extra dev
-uv run --project app ruff check app/src app/tests
-uv run --project app pytest -v app/tests
-
-# Or run everything in one command:
+# Run full lint, unit tests, live Rust <-> Python UDS IPC test, and shell validation:
 ./scripts/ci-validate.sh
 ```
 
@@ -55,8 +51,6 @@ Visit `http://127.0.0.1:3000` to complete first-run admin setup (or run `uv run 
 
 ## Migrating Existing v1 Production Data
 
-Moneypenny v2 includes a non-destructive, idempotent migration CLI that reads your v1 SQLite database read-only, copies users (automatically upgrading legacy bcrypt hashes to Argon2id on next login), play history, ratings/tags, playlists, blacklist, memories, KG facts, hangars, work orders, and roast quotes, translates non-secret settings from `config.json`, and prints a checklist of secrets to move to `secrets.env`:
-
 ```bash
 uv run --project app moneypenny migrate-v1 \
   --from-db /path/to/old/bot/data/moneypenny.db \
@@ -69,7 +63,8 @@ uv run --project app moneypenny migrate-v1 \
 ## Production Deploy (`rgbmasheen` — User `systemd` + Podman Quadlet)
 
 1. Copy [`deploy/systemd/moneypenny.env.example`](deploy/systemd/moneypenny.env.example) to `~/.config/moneypenny/secrets.env` (`chmod 0600`) and populate secrets (`TS6_*`, optional `LLM_API_KEY`, `UEX_API_KEY`, `MCP_TOKEN`).
-2. Deploy and verify:
+2. Download voice weights (`./scripts/download-whisper-ggml.sh`, `./scripts/download-piper-voice.sh`, `./scripts/download-silero-vad.sh`).
+3. Deploy and verify:
 
 ```bash
 ./deploy/deploy-server.sh              # pull -> cargo build --release -> uv sync -> restart -> verify

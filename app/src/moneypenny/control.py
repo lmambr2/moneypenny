@@ -111,16 +111,19 @@ LLM_PROPOSABLE_COMMANDS: set[str] = {
     "vol",
     "queue",
     "np",
+    "playlist",
     "radio",
     "follow",
     "remember",
     "recall",
+    "forget",
     "kg",
     "mine",
     "refine",
     "craft",
     "trade",
     "ships",
+    "crew",
     "doctrine",
 }
 
@@ -130,6 +133,36 @@ class BrainDisposer:
 
     def __init__(self, router: CommandRouter) -> None:
         self.router = router
+
+    def openai_tools(self) -> list[dict[str, Any]]:
+        """Compact single-tool OpenAI schema minimizing prompt tokens and preserving KV prefix cache."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "execute_bot_command",
+                    "description": (
+                        "Execute a deterministic Moneypenny transport, radio, memory, doctrine, "
+                        "or Star Citizen economy command on behalf of the caller when requested."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "enum": sorted(LLM_PROPOSABLE_COMMANDS),
+                                "description": "Canonical command verb (without leading !).",
+                            },
+                            "args": {
+                                "type": "string",
+                                "description": "Arguments for the command (e.g. 'synthwave' or 'quantanium 32 dinyx').",
+                            },
+                        },
+                        "required": ["command"],
+                    },
+                },
+            }
+        ]
 
     async def dispose_tool_call(self, tool_name: str, raw_args: str, identity: Identity) -> CommandResult:
         canonical = ALIASES.get(tool_name.strip().lower(), tool_name.strip().lower())

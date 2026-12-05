@@ -21,8 +21,10 @@ from argon2.exceptions import VerifyMismatchError
 
 from moneypenny.config import AppSettings
 from moneypenny.db.hybrid import (
+    Float16VectorCache,
     HybridHit,
     cosine_top_k,
+    is_temporally_valid,
     pack_vector,
     rrf_merge,
     sanitize_fts_query,
@@ -63,6 +65,8 @@ class Database:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._doctrine_vec_cache = Float16VectorCache()
+        self._kg_vec_cache = Float16VectorCache()
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -325,6 +329,14 @@ class Database:
             self._conn.commit()
             return pos
 
+    def get_playlist_by_name(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, name, description, created_by, created_at FROM playlists WHERE name = ? COLLATE NOCASE",
+                (name.strip(),),
+            ).fetchone()
+        return dict(row) if row else None
+
     def get_playlist_tracks(self, playlist_id: int) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -337,6 +349,53 @@ class Database:
                 (playlist_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def remove_playlist_track(self, playlist_id: int, position_or_query: str) -> bool:
+        q = position_or_query.strip()
+        if not q:
+            return False
+        with self._lock:
+            if q.isdigit():
+                # 1-based user index or 0-based position fallback
+                idx = int(q)
+                cur = self._conn.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ? AND position = ?",
+                    (playlist_id, idx - 1 if idx >= 1 else 0),
+                )
+                if cur.rowcount == 0:
+                    cur = self._conn.execute(
+                        "DELETE FROM playlist_tracks WHERE playlist_id = ? AND position = ?",
+                        (playlist_id, idx),
+                    )
+            else:
+                like = f"%{q}%"
+                cur = self._conn.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ? AND (track_key = ? OR title LIKE ?)",
+                    (playlist_id, q, like),
+                )
+            if cur.rowcount == 0:
+                return False
+            # Resequence positions cleanly 0..N-1
+            rem = self._conn.execute(
+                "SELECT track_key, title, artist, platform, source FROM playlist_tracks "
+                "WHERE playlist_id = ? ORDER BY position ASC",
+                (playlist_id,),
+            ).fetchall()
+            self._conn.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,))
+            for pos, r in enumerate(rem):
+                self._conn.execute(
+                    "INSERT INTO playlist_tracks(playlist_id, position, track_key, title, artist, platform, source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (playlist_id, pos, r["track_key"], r["title"], r["artist"], r["platform"], r["source"]),
+                )
+            self._conn.commit()
+            return True
+
+    def delete_playlist(self, name: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM playlists WHERE name = ? COLLATE NOCASE", (name.strip(),))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def rate_track(self, track_key: str, rater: str, stars: int) -> tuple[float, int]:
         stars = max(1, min(5, int(stars)))
@@ -556,12 +615,14 @@ class Database:
                         dim,
                     ),
                 )
+            self._doctrine_vec_cache.invalidate()
             self._conn.commit()
             return len(chunks)
 
     def delete_doctrine_doc(self, source: str) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM doctrine_docs WHERE source = ?", (source,))
+            self._doctrine_vec_cache.invalidate()
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -591,15 +652,17 @@ class Database:
         query_embedding: list[float] | None = None,
         top_k: int = 6,
         rrf_k: int = 60,
+        ref_date: str | None = None,
     ) -> list[HybridHit]:
-        """Rank-gated hybrid FTS5 BM25 + dense cosine search with RRF merge.
+        """Rank-gated hybrid FTS5 BM25 + float16 dense cosine search with RRF merge.
 
-        Security invariant: chunks outside `allowed_classifications` are filtered
-        in SQL BEFORE BM25 or cosine scoring, so restricted text can never leak.
+        Security invariant: chunks outside `allowed_classifications` (and expired `valid_until`)
+        are filtered BEFORE BM25 or cosine scoring, so restricted or stale text never leaks.
         """
         if not allowed_classifications:
             return []
-        allowed_json = json.dumps(sorted(c.lower() for c in allowed_classifications))
+        allowed_set = {c.lower() for c in allowed_classifications}
+        allowed_json = json.dumps(sorted(allowed_set))
 
         fts_q = sanitize_fts_query(query)
         bm25_ids: list[int] = []
@@ -621,25 +684,34 @@ class Database:
                     (fts_q, allowed_json, top_k * 4),
                 ).fetchall()
                 for r in rows:
+                    if not is_temporally_valid(None, r["valid_until"], ref_date):
+                        continue
                     rid = int(r["id"])
                     bm25_ids.append(rid)
                     payloads[rid] = dict(r)
 
             vec_ids: list[int] = []
             if query_embedding is not None:
-                vec_rows = self._conn.execute(
-                    """
-                    SELECT id, embedding, embed_dim
-                    FROM doctrine_chunks
-                    WHERE classification IN (SELECT value FROM json_each(?))
-                      AND embed_dim > 0
-                    """,
-                    (allowed_json,),
-                ).fetchall()
-                ranked = cosine_top_k(
+                if not self._doctrine_vec_cache.built:
+                    all_vrows = self._conn.execute(
+                        "SELECT id, embedding, embed_dim, classification, valid_until "
+                        "FROM doctrine_chunks WHERE embed_dim > 0"
+                    ).fetchall()
+                    self._doctrine_vec_cache.build(
+                        [
+                            (
+                                int(r["id"]),
+                                r["embedding"],
+                                int(r["embed_dim"]),
+                                (str(r["classification"]).lower(), r["valid_until"]),
+                            )
+                            for r in all_vrows
+                        ]
+                    )
+                ranked = self._doctrine_vec_cache.top_k(
                     query_embedding,
-                    [(int(r["id"]), r["embedding"], int(r["embed_dim"])) for r in vec_rows],
                     top_k * 4,
+                    predicate=lambda m: m[0] in allowed_set and is_temporally_valid(None, m[1], ref_date),
                 )
                 vec_ids = [rid for rid, _ in ranked]
                 missing = [rid for rid in vec_ids if rid not in payloads]
@@ -649,11 +721,13 @@ class Database:
                         SELECT id, source, chunk_index, heading, classification, tags, valid_until, content
                         FROM doctrine_chunks
                         WHERE id IN (SELECT value FROM json_each(?))
+                          AND classification IN (SELECT value FROM json_each(?))
                         """,
-                        (json.dumps(missing),),
+                        (json.dumps(missing), allowed_json),
                     ).fetchall()
                     for r in mrows:
-                        payloads[int(r["id"])] = dict(r)
+                        if is_temporally_valid(None, r["valid_until"], ref_date):
+                            payloads[int(r["id"])] = dict(r)
 
         return rrf_merge(bm25_ids, vec_ids, payloads, rrf_k=rrf_k, limit=top_k)
 
@@ -668,6 +742,26 @@ class Database:
             )
             self._conn.commit()
             return int(cur.lastrowid)
+
+    def delete_user_memory(self, user_uid: str, id_or_query: str) -> int:
+        q = id_or_query.strip()
+        if not q:
+            return 0
+        with self._lock:
+            if q.lower() == "all":
+                cur = self._conn.execute("DELETE FROM user_memory WHERE user_uid = ?", (user_uid,))
+            elif q.isdigit():
+                cur = self._conn.execute(
+                    "DELETE FROM user_memory WHERE user_uid = ? AND id = ?",
+                    (user_uid, int(q)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM user_memory WHERE user_uid = ? AND fact LIKE ?",
+                    (user_uid, f"%{q}%"),
+                )
+            self._conn.commit()
+            return int(cur.rowcount)
 
     def search_user_memory(
         self,
@@ -760,8 +854,27 @@ class Database:
                     _now_ts(),
                 ),
             )
+            self._kg_vec_cache.invalidate()
             self._conn.commit()
             return int(cur.lastrowid)
+
+    def delete_kg_fact(self, id_or_query: str) -> int:
+        q = id_or_query.strip()
+        if not q:
+            return 0
+        with self._lock:
+            if q.isdigit():
+                cur = self._conn.execute("DELETE FROM kg_facts WHERE id = ?", (int(q),))
+            else:
+                like = f"%{q}%"
+                cur = self._conn.execute(
+                    "DELETE FROM kg_facts WHERE subject LIKE ? OR fact LIKE ?",
+                    (like, like),
+                )
+            if cur.rowcount > 0:
+                self._kg_vec_cache.invalidate()
+            self._conn.commit()
+            return int(cur.rowcount)
 
     def search_kg_facts(
         self,
@@ -769,6 +882,8 @@ class Database:
         *,
         query_embedding: list[float] | None = None,
         limit: int = 10,
+        include_expired: bool = False,
+        ref_date: str | None = None,
     ) -> list[dict[str, Any]]:
         fts_q = sanitize_fts_query(query)
         with self._lock:
@@ -776,9 +891,14 @@ class Database:
                 rows = self._conn.execute(
                     "SELECT id, subject, fact, valid_from, valid_until, diary, created_by_uid, created_at "
                     "FROM kg_facts ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
+                    (limit * 2,),
                 ).fetchall()
-                return [dict(r) for r in rows]
+                filtered = [
+                    dict(r)
+                    for r in rows
+                    if include_expired or is_temporally_valid(r["valid_from"], r["valid_until"], ref_date)
+                ]
+                return filtered[:limit]
 
             bm25_ids: list[int] = []
             payloads: dict[int, dict[str, Any]] = {}
@@ -792,21 +912,39 @@ class Database:
                     ORDER BY bm25(kg_facts_fts)
                     LIMIT ?
                     """,
-                    (fts_q, limit * 3),
+                    (fts_q, limit * 4),
                 ).fetchall()
                 for r in rows:
+                    if not include_expired and not is_temporally_valid(r["valid_from"], r["valid_until"], ref_date):
+                        continue
                     bm25_ids.append(int(r["id"]))
                     payloads[int(r["id"])] = dict(r)
 
             vec_ids: list[int] = []
             if query_embedding is not None:
-                vrows = self._conn.execute(
-                    "SELECT id, embedding, embed_dim FROM kg_facts WHERE embed_dim > 0"
-                ).fetchall()
-                ranked = cosine_top_k(
+                if not self._kg_vec_cache.built:
+                    vrows = self._conn.execute(
+                        "SELECT id, embedding, embed_dim, valid_from, valid_until FROM kg_facts WHERE embed_dim > 0"
+                    ).fetchall()
+                    self._kg_vec_cache.build(
+                        [
+                            (
+                                int(r["id"]),
+                                r["embedding"],
+                                int(r["embed_dim"]),
+                                (r["valid_from"], r["valid_until"]),
+                            )
+                            for r in vrows
+                        ]
+                    )
+                ranked = self._kg_vec_cache.top_k(
                     query_embedding,
-                    [(int(r["id"]), r["embedding"], int(r["embed_dim"])) for r in vrows],
-                    limit * 3,
+                    limit * 4,
+                    predicate=(
+                        None
+                        if include_expired
+                        else (lambda m: is_temporally_valid(m[0], m[1], ref_date))
+                    ),
                 )
                 vec_ids = [rid for rid, _ in ranked]
                 missing = [rid for rid in vec_ids if rid not in payloads]
@@ -816,7 +954,8 @@ class Database:
                         "FROM kg_facts WHERE id IN (SELECT value FROM json_each(?))",
                         (json.dumps(missing),),
                     ).fetchall():
-                        payloads[int(r["id"])] = dict(r)
+                        if include_expired or is_temporally_valid(r["valid_from"], r["valid_until"], ref_date):
+                            payloads[int(r["id"])] = dict(r)
 
         hits = rrf_merge(bm25_ids, vec_ids, payloads, limit=limit)
         return [h.payload for h in hits]
@@ -954,7 +1093,13 @@ class Database:
             self._conn.commit()
 
     def add_roast_quote(
-        self, user_uid: str, user_name: str, text: str, score: int | None = None, reason: str | None = None
+        self,
+        user_uid: str,
+        user_name: str,
+        text: str,
+        score: int | None = None,
+        reason: str | None = None,
+        max_per_user: int | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
@@ -962,8 +1107,88 @@ class Database:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (user_uid, user_name, text, _now_ts(), score, reason),
             )
+            rowid = int(cur.lastrowid)
+            if max_per_user is not None and max_per_user > 0 and user_uid:
+                self._conn.execute(
+                    """
+                    DELETE FROM roast_quotes
+                    WHERE user_uid = ?
+                      AND id NOT IN (
+                          SELECT id FROM roast_quotes WHERE user_uid = ? ORDER BY id DESC LIMIT ?
+                      )
+                    """,
+                    (user_uid, user_uid, int(max_per_user)),
+                )
+            self._conn.commit()
+            return rowid
+
+    def insert_terminal_snapshot(
+        self,
+        *,
+        source: str,
+        terminal_name: str,
+        snap_type: str = "commodity",
+        prices: list[dict[str, Any]],
+        game_version: str = "4.1",
+        environment: str = "LIVE",
+        id_terminal: int = 0,
+        screenshot_sha256: str | None = None,
+        created_by: str | None = None,
+    ) -> int:
+        now = _now_ts()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO economy_terminal_snapshots(
+                    source, game_version, environment, id_terminal, terminal_name, type,
+                    prices_json, screenshot_sha256, captured_at, received_at, status, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source,
+                    game_version,
+                    environment,
+                    id_terminal,
+                    terminal_name.strip() or "Unknown Terminal",
+                    snap_type,
+                    json.dumps(prices),
+                    screenshot_sha256,
+                    now,
+                    now,
+                    "active",
+                    created_by,
+                ),
+            )
             self._conn.commit()
             return int(cur.lastrowid)
+
+    def list_terminal_snapshots(self, commodity: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, source, game_version, environment, terminal_name, type,
+                       prices_json, screenshot_sha256, captured_at, created_by
+                FROM economy_terminal_snapshots
+                WHERE status = 'active'
+                ORDER BY captured_at DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, limit * 3 if commodity else limit),),
+            ).fetchall()
+        q = commodity.strip().lower() if commodity else ""
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            prices = json.loads(d.pop("prices_json") or "[]")
+            if q:
+                prices = [p for p in prices if q in str(p.get("commodity", "")).lower()]
+                if not prices:
+                    continue
+            d["prices"] = prices
+            out.append(d)
+            if len(out) >= limit:
+                break
+        return out
 
     def get_roast_quotes(self, user_query: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:

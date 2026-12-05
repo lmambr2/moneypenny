@@ -74,4 +74,4 @@ case "$RECOMMEND" in
     echo "Could not read VRAM. Leave 31B OFF unless you know the card (e.g. 32GB)."
     ;;
 esac
-echo "Docs: docs/remote-llm.md · docs/gpu-amd.md"
+echo "Docs: docs/deploy-amd.md"

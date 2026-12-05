@@ -2,8 +2,9 @@
 {% block title %}Settings — Moneypenny v2{% endblock %}
 {% block content %}
 <div x-data="{ tab: 'runtime' }">
-  <div class="row" style="margin-bottom:1rem">
-    <button @click="tab = 'runtime'" :class="tab === 'runtime' ? 'primary' : ''">Runtime &amp; AI</button>
+  <div class="row" style="margin-bottom:1rem;flex-wrap:wrap">
+    <button @click="tab = 'runtime'" :class="tab === 'runtime' ? 'primary' : ''">Runtime, AI &amp; Audio</button>
+    <button @click="tab = 'rights'" :class="tab === 'rights' ? 'primary' : ''">Rights &amp; TS Groups</button>
     <button @click="tab = 'secrets'" :class="tab === 'secrets' ? 'primary' : ''">Secrets (systemd)</button>
     {% if is_admin %}<button @click="tab = 'users'" :class="tab === 'users' ? 'primary' : ''">Console Users</button>{% endif %}
   </div>
@@ -14,6 +15,9 @@
     <h2>Typed Runtime Settings (SQLite · Hot-Reload)</h2>
     {% if not is_admin %}<p class="muted">Read-only view (admin role required to modify settings).</p>{% endif %}
     <form hx-post="/actions/settings/save" hx-target="#settings-flash" class="stack">
+      <input type="hidden" name="_checkboxes_present" value="1">
+
+      <h3>Presence &amp; TeamSpeak HUD</h3>
       <div class="grid">
         <div>
           <label>Bot Nickname</label>
@@ -23,6 +27,18 @@
           <label>Default Volume (0–100)</label>
           <input name="default_volume" type="number" min="0" max="100" value="{{ cfg.default_volume | int }}">
         </div>
+        <div>
+          <label>Idle Channel Name (blank to stay put)</label>
+          <input name="idle_channel" value="{{ cfg.idle_channel }}">
+        </div>
+        <div>
+          <label>HUD Channel ID (0 = client description only)</label>
+          <input name="hud_channel_id" type="number" min="0" value="{{ cfg.hud.hud_channel_id }}">
+        </div>
+      </div>
+
+      <h3>LLM, Vision &amp; Embeddings</h3>
+      <div class="grid">
         <div>
           <label>LLM Backend</label>
           <select name="llm_backend">
@@ -44,6 +60,14 @@
           <input name="llm_analyst_model" value="{{ cfg.llm.analyst_model }}">
         </div>
         <div>
+          <label>Vision OCR URL (blank = Primary URL)</label>
+          <input name="llm_vision_url" value="{{ cfg.llm.vision_url }}">
+        </div>
+        <div>
+          <label>Vision OCR Model (blank = Primary Model)</label>
+          <input name="llm_vision_model" value="{{ cfg.llm.vision_model }}">
+        </div>
+        <div>
           <label>Embeddings URL (/v1)</label>
           <input name="llm_embedding_url" value="{{ cfg.llm.embedding_url }}">
         </div>
@@ -52,9 +76,30 @@
           <input name="llm_embedding_model" value="{{ cfg.llm.embedding_model }}">
         </div>
         <div>
-          <label>Optional Rerank URL (llama-server /rerank)</label>
+          <label>Optional Rerank URL (/rerank)</label>
           <input name="llm_rerank_url" value="{{ cfg.llm.rerank_url }}">
         </div>
+        <div>
+          <label>Chat Max Tokens</label>
+          <input name="llm_max_tokens" type="number" min="64" max="65536" value="{{ cfg.llm.max_tokens }}">
+        </div>
+        <div>
+          <label>Analyst Max Tokens</label>
+          <input name="llm_analyst_max_tokens" type="number" min="256" max="65536" value="{{ cfg.llm.analyst_max_tokens }}">
+        </div>
+        <div>
+          <label>Context Window (num_ctx)</label>
+          <input name="llm_num_ctx" type="number" min="2048" max="262144" value="{{ cfg.llm.num_ctx }}">
+        </div>
+      </div>
+
+      <div>
+        <label>Persona System Prompt</label>
+        <textarea name="llm_persona_prompt" rows="3">{{ cfg.llm.persona_prompt }}</textarea>
+      </div>
+
+      <h3>Voice Pipeline &amp; User Aliases</h3>
+      <div class="grid">
         <div>
           <label>Voice Pipeline Mode</label>
           <select name="voice_mode">
@@ -68,12 +113,44 @@
           <input name="voice_whisper_url" value="{{ cfg.voice.whisper_url }}">
         </div>
         <div>
+          <label>Duplex WebSocket URL</label>
+          <input name="voice_duplex_ws_url" value="{{ cfg.voice.duplex_ws_url }}">
+        </div>
+        <div>
           <label>Voice Duck Volume (%)</label>
           <input name="voice_duck_volume" type="number" min="0" max="100" value="{{ cfg.voice.duck_volume | int }}">
         </div>
         <div>
+          <label>Max Utterance Duration (sec)</label>
+          <input name="voice_max_utterance_sec" type="number" min="5" max="180" step="1" value="{{ cfg.voice.max_utterance_sec | int }}">
+        </div>
+      </div>
+      <div>
+        <label>Operator Voice Macros (one <code>phrase = !command</code> per line; never hardcoded)</label>
+        <textarea name="voice_user_aliases" rows="2" placeholder="red alert = !op start Red Alert">{{ aliases_text }}</textarea>
+      </div>
+
+      <h3>Music Mastering, Genre Filter &amp; Radio</h3>
+      <div class="grid">
+        <div>
+          <label>Blocked Genres (comma-separated, blank to clear)</label>
+          <input name="music_blocked_genres" value="{{ cfg.music.blocked_genres | join(', ') }}">
+        </div>
+        <div>
+          <label>Bus A Crossfade (ms, 0–5000)</label>
+          <input name="music_crossfade_ms" type="number" min="0" max="5000" value="{{ cfg.music.crossfade_ms }}">
+        </div>
+        <div>
+          <label>Allowed Private Stream Hosts (comma-separated)</label>
+          <input name="music_allowed_stream_hosts" value="{{ cfg.music.allowed_stream_hosts | join(', ') }}">
+        </div>
+        <div>
           <label>Radio Station Name</label>
           <input name="radio_station_name" value="{{ cfg.radio.station_name }}">
+        </div>
+        <div>
+          <label>Icecast Output URL (e.g. icecast://source:pass@host:8000/ops.ogg)</label>
+          <input name="radio_icecast_url" value="{{ cfg.radio.icecast_url }}">
         </div>
         <div>
           <label>Radio Genre Filter (comma-separated, blank to clear)</label>
@@ -97,17 +174,79 @@
         </div>
       </div>
 
-      <div class="row" style="gap:1.25rem;margin-top:0.5rem">
+      <h3>Roast Style</h3>
+      <div class="grid">
+        <div>
+          <label>Max Stored Quotes per User</label>
+          <input name="roast_max_quotes_per_user" type="number" min="10" max="1000" value="{{ cfg.roast.max_quotes_per_user }}">
+        </div>
+      </div>
+      <div>
+        <label>Roast Style Prompt</label>
+        <textarea name="roast_style_prompt" rows="2">{{ cfg.roast.style_prompt }}</textarea>
+      </div>
+
+      <div class="row" style="gap:1.1rem;margin-top:0.5rem;flex-wrap:wrap">
+        <label class="row"><input type="checkbox" name="auto_follow" {{ 'checked' if cfg.auto_follow else '' }} style="width:auto"> Auto-Follow Crowd</label>
+        <label class="row"><input type="checkbox" name="hud_enabled" {{ 'checked' if cfg.hud.enabled else '' }} style="width:auto"> Live TS HUD</label>
+        <label class="row"><input type="checkbox" name="hud_update_client_description" {{ 'checked' if cfg.hud.update_client_description else '' }} style="width:auto"> HUD Client Desc</label>
         <label class="row"><input type="checkbox" name="llm_enabled" {{ 'checked' if cfg.llm.enabled else '' }} style="width:auto"> LLM Enabled</label>
         <label class="row"><input type="checkbox" name="llm_analyst_enabled" {{ 'checked' if cfg.llm.analyst_enabled else '' }} style="width:auto"> 31B Analyst</label>
         <label class="row"><input type="checkbox" name="llm_cache_prompt" {{ 'checked' if cfg.llm.cache_prompt else '' }} style="width:auto"> KV Prefix Cache</label>
+        <label class="row"><input type="checkbox" name="llm_enable_tool_calling" {{ 'checked' if cfg.llm.enable_tool_calling else '' }} style="width:auto"> LLM Tool-Calling</label>
+        <label class="row"><input type="checkbox" name="voice_stream_tts" {{ 'checked' if cfg.voice.stream_tts else '' }} style="width:auto"> Streaming TTS</label>
+        <label class="row"><input type="checkbox" name="music_loudnorm" {{ 'checked' if cfg.music.loudnorm else '' }} style="width:auto"> EBU R128 Loudnorm</label>
+        <label class="row"><input type="checkbox" name="music_allow_lan_streams" {{ 'checked' if cfg.music.allow_lan_streams else '' }} style="width:auto"> Allow LAN Streams</label>
         <label class="row"><input type="checkbox" name="radio_harmonic_mixing" {{ 'checked' if cfg.radio.harmonic_mixing else '' }} style="width:auto"> Harmonic Radio</label>
+        <label class="row"><input type="checkbox" name="radio_llm_bumpers" {{ 'checked' if cfg.radio.llm_bumpers else '' }} style="width:auto"> LLM DJ Bumpers</label>
         <label class="row"><input type="checkbox" name="roast_enabled" {{ 'checked' if cfg.roast.enabled else '' }} style="width:auto"> Roast</label>
         <label class="row"><input type="checkbox" name="mcp_enabled" {{ 'checked' if cfg.mcp.enabled else '' }} style="width:auto"> MCP (/mcp)</label>
       </div>
 
       {% if is_admin %}
       <button type="submit" class="primary" style="width:fit-content">Save &amp; Hot-Reload</button>
+      {% endif %}
+    </form>
+  </div>
+
+  <div x-show="tab === 'rights'" class="card">
+    <h2>Default-Deny Rights &amp; TeamSpeak Server Groups</h2>
+    <p class="muted">Map TeamSpeak 6 server group names (or numeric SGIDs) to Moneypenny's rank hierarchy: <code>guest &lt; member &lt; dj &lt; analyst &lt; admin</code>.</p>
+    {% if ts_server_groups %}
+    <div style="margin-bottom:0.75rem">
+      <span class="muted">Live TS6 Server Groups:</span>
+      {% for g in ts_server_groups %}
+      <span class="badge">{{ g.name }} (#{{ g.id }})</span>
+      {% endfor %}
+    </div>
+    {% endif %}
+    <form hx-post="/actions/settings/save" hx-target="#settings-flash" class="stack">
+      <input type="hidden" name="_rights_present" value="1">
+      <div class="grid">
+        <div>
+          <label>Admin UIDs (comma-separated TS UIDs)</label>
+          <input name="admin_uids" value="{{ cfg.rights.admin_uids | join(', ') }}">
+        </div>
+        <div>
+          <label>Admin Server Groups</label>
+          <input name="admin_server_groups" value="{{ cfg.rights.admin_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>Analyst Server Groups</label>
+          <input name="analyst_server_groups" value="{{ cfg.rights.analyst_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>DJ Server Groups</label>
+          <input name="dj_server_groups" value="{{ cfg.rights.dj_server_groups | join(', ') }}">
+        </div>
+        <div>
+          <label>Member Server Groups</label>
+          <input name="member_server_groups" value="{{ cfg.rights.member_server_groups | join(', ') }}">
+        </div>
+      </div>
+      <label class="row"><input type="checkbox" name="rights_default_deny" {{ 'checked' if cfg.rights.default_deny else '' }} style="width:auto"> Enforce Default-Deny Rank Gating</label>
+      {% if is_admin %}
+      <button type="submit" class="primary" style="width:fit-content">Save Rights Policy</button>
       {% endif %}
     </form>
   </div>

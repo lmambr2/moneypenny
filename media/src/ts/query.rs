@@ -65,6 +65,7 @@ pub struct QueryClient {
     api_key: String,
     http: reqwest::Client,
     cooldown: QueryCooldown,
+    group_cache: std::sync::Arc<Mutex<(i64, std::collections::HashMap<String, String>)>>,
 }
 
 impl QueryClient {
@@ -83,6 +84,7 @@ impl QueryClient {
             api_key: api_key.into(),
             http,
             cooldown: QueryCooldown::new(QUERY_COOLDOWN_MS),
+            group_cache: std::sync::Arc::new(Mutex::new((0, std::collections::HashMap::new()))),
         })
     }
 
@@ -116,6 +118,29 @@ impl QueryClient {
         let (status, text) = self.post_json("/1/clientupdate?sid=1", body).await?;
         if !(200..300).contains(&status) {
             return Err(format!("clientupdate status={status} body={text}"));
+        }
+        Ok(())
+    }
+
+    pub async fn channel_edit(
+        &self,
+        cid: u64,
+        topic: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<(), String> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("cid".into(), Value::from(cid));
+        if let Some(t) = topic {
+            obj.insert("channel_topic".into(), Value::from(t));
+        }
+        if let Some(d) = description {
+            obj.insert("channel_description".into(), Value::from(d));
+        }
+        let (status, text) = self
+            .post_json("/1/channeledit?sid=1", &Value::Object(obj))
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("channeledit status={status} body={text}"));
         }
         Ok(())
     }
@@ -172,6 +197,43 @@ impl QueryClient {
             .and_then(|s| s.parse().ok())
             .unwrap_or(10080);
         Self::new(host, port, key).ok()
+    }
+
+    pub async fn server_group_list(&self) -> Result<Vec<QueryServerGroup>, String> {
+        let (status, body) = self.get("/1/servergrouplist").await?;
+        if status != 200 {
+            return Err(format!("servergrouplist status={status}"));
+        }
+        let parsed = parse_server_group_list(&body);
+        if !parsed.is_empty() {
+            let mut cache = self.group_cache.lock().expect("group_cache");
+            cache.0 = now_ms() + 5 * 60_000;
+            cache.1 = parsed
+                .iter()
+                .map(|g| (g.sgid.clone(), g.name.clone()))
+                .collect();
+        }
+        Ok(parsed)
+    }
+
+    pub async fn server_group_map(&self) -> std::collections::HashMap<String, String> {
+        let now = now_ms();
+        {
+            let cache = self.group_cache.lock().expect("group_cache");
+            if cache.0 > now && !cache.1.is_empty() {
+                return cache.1.clone();
+            }
+        }
+        let _ = self.server_group_list().await;
+        self.group_cache.lock().expect("group_cache").1.clone()
+    }
+
+    pub async fn expand_group_tokens(&self, raw: &[String]) -> Vec<String> {
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let map = self.server_group_map().await;
+        expand_tokens_with_map(raw, &map)
     }
 
     pub async fn server_group_client_ids(&self, sgid: i64) -> Result<Vec<i64>, String> {
@@ -269,6 +331,7 @@ impl QueryClient {
             .or_else(|| v.as_array())
             .cloned()
             .unwrap_or_default();
+        let group_map = self.server_group_map().await;
         Ok(rows
             .iter()
             .filter_map(|row| {
@@ -309,7 +372,7 @@ impl QueryClient {
                     .and_then(|n| n.as_str())
                     .unwrap_or("")
                     .to_string();
-                let server_groups = row
+                let raw_groups: Vec<String> = row
                     .get("client_servergroups")
                     .and_then(|n| n.as_str())
                     .map(|s| {
@@ -319,6 +382,7 @@ impl QueryClient {
                             .collect()
                     })
                     .unwrap_or_default();
+                let server_groups = expand_tokens_with_map(&raw_groups, &group_map);
                 Some(crate::ts::PresenceClient {
                     id,
                     channel_id,
@@ -345,11 +409,14 @@ impl QueryClient {
 
     pub async fn groups_for_clid(&self, clid: i32) -> Vec<String> {
         match self.client_list_groups().await {
-            Ok(rows) => rows
-                .into_iter()
-                .find(|r| r.clid == clid)
-                .map(|r| r.server_groups)
-                .unwrap_or_default(),
+            Ok(rows) => {
+                let raw = rows
+                    .into_iter()
+                    .find(|r| r.clid == clid)
+                    .map(|r| r.server_groups)
+                    .unwrap_or_default();
+                self.expand_group_tokens(&raw).await
+            }
             Err(e) => {
                 tracing::warn!(error = %e, clid, "HTTP Query groups failed");
                 Vec::new()
@@ -371,6 +438,93 @@ pub struct QueryClientRow {
 pub struct QueryChannel {
     pub cid: u64,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryServerGroup {
+    pub sgid: String,
+    pub name: String,
+}
+
+pub fn expand_tokens_with_map(
+    raw: &[String],
+    map: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(raw.len() * 2);
+    for token in raw {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+        if let Some(name) = map.get(t)
+            && !name.is_empty()
+            && !out.iter().any(|x| x == name)
+        {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+pub fn parse_server_group_list(body: &str) -> Vec<QueryServerGroup> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return body
+            .split('|')
+            .filter_map(|chunk| {
+                let mut sgid = String::new();
+                let mut name = String::new();
+                for part in chunk.split_whitespace() {
+                    if let Some((k, val)) = part.split_once('=') {
+                        match k {
+                            "sgid" => sgid = val.to_string(),
+                            "name" => name = val.replace("\\s", " "),
+                            _ => {}
+                        }
+                    }
+                }
+                if sgid.is_empty() || name.is_empty() {
+                    None
+                } else {
+                    Some(QueryServerGroup { sgid, name })
+                }
+            })
+            .collect();
+    };
+    let arr = if let Some(a) = v.as_array() {
+        a.clone()
+    } else if let Some(a) = v.get("body").and_then(|b| b.as_array()) {
+        a.clone()
+    } else if let Some(a) = v.get("data").and_then(|b| b.as_array()) {
+        a.clone()
+    } else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|row| {
+            let sgid = row
+                .get("sgid")
+                .and_then(|x| {
+                    x.as_str()
+                        .map(str::to_string)
+                        .or_else(|| x.as_i64().map(|n| n.to_string()))
+                })?
+                .trim()
+                .to_string();
+            let name = row
+                .get("name")
+                .and_then(|x| x.as_str())?
+                .trim()
+                .to_string();
+            if sgid.is_empty() || name.is_empty() {
+                None
+            } else {
+                Some(QueryServerGroup { sgid, name })
+            }
+        })
+        .collect()
 }
 
 /// Client database ids from a servergroupclientlist body.
@@ -607,6 +761,29 @@ mod tests {
         assert_eq!(rows[0].nickname, "grafcv");
         assert_eq!(rows[0].server_groups, ["6", "7"]);
         assert_eq!(rows[0].cid, 1);
+    }
+
+    #[test]
+    fn server_group_list_parses_and_expands_numeric_ids() {
+        let body = r#"{"body":[{"sgid":"6","name":"Server Admin"},{"sgid":9,"name":"Member"}]}"#;
+        let groups = parse_server_group_list(body);
+        assert_eq!(
+            groups,
+            vec![
+                QueryServerGroup {
+                    sgid: "6".into(),
+                    name: "Server Admin".into()
+                },
+                QueryServerGroup {
+                    sgid: "9".into(),
+                    name: "Member".into()
+                },
+            ]
+        );
+        let map: std::collections::HashMap<String, String> =
+            groups.into_iter().map(|g| (g.sgid, g.name)).collect();
+        let expanded = expand_tokens_with_map(&["6".into(), "9".into()], &map);
+        assert_eq!(expanded, vec!["6", "Server Admin", "9", "Member"]);
     }
 
     #[test]

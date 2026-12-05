@@ -181,12 +181,73 @@ pub fn build_ffmpeg_args(
     args
 }
 
+/// Strict hostname + video-id check for canonical YouTube watch URLs piped via `yt-dlp`.
+pub fn is_youtube_watch_url(input: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(input.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    let Some(host) = u.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let valid_id = |id: &str| {
+        (6..=20).contains(&id.len())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    match host.as_str() {
+        "youtube.com" | "www.youtube.com" | "music.youtube.com" | "m.youtube.com" => {
+            if u.path() == "/watch" {
+                return u
+                    .query_pairs()
+                    .any(|(k, v)| k == "v" && valid_id(v.as_ref()));
+            }
+            if let Some(id) = u.path().strip_prefix("/shorts/") {
+                return valid_id(id.trim_matches('/'));
+            }
+            false
+        }
+        "youtu.be" => valid_id(u.path().trim_matches('/')),
+        _ => false,
+    }
+}
+
 /// Decode a yt-dlp stdout pipe. `-ss` is after `-i` because a pipe cannot seek.
-pub fn build_ffmpeg_pipe_args(seek_seconds: f64) -> Vec<String> {
-    let mut args = vec!["-nostdin".into(), "-i".into(), "pipe:0".into()];
+pub fn build_ffmpeg_pipe_args(
+    seek_seconds: f64,
+    audio_filter: Option<&str>,
+    max_seconds: Option<f64>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
     if seek_seconds > 0.0 {
         args.push("-ss".into());
         args.push(seek_seconds.to_string());
+    }
+    if let Some(max) = max_seconds
+        && max.is_finite()
+        && max > 0.0
+    {
+        args.push("-t".into());
+        args.push((max.floor() as i64).to_string());
+    }
+    if let Some(af) = audio_filter {
+        let af = af.trim();
+        if !af.is_empty()
+            && af.len() < 2000
+            && !af.chars().any(|c| c == '\n' || c == '\r' || c == '\0')
+        {
+            args.push("-af".into());
+            args.push(af.to_string());
+        }
     }
     args.extend(
         [
@@ -234,18 +295,35 @@ mod tests {
 
     #[test]
     fn pipe_does_not_open_the_cdn_url() {
-        let a = build_ffmpeg_pipe_args(12.0);
+        let a = build_ffmpeg_pipe_args(12.0, Some("loudnorm=I=-16:TP=-1.5:LRA=11"), Some(60.0));
         assert!(a.windows(2).any(|w| w == ["-i", "pipe:0"]));
         let i = a.iter().position(|s| s == "pipe:0").unwrap();
         let ss = a.iter().position(|s| s == "-ss").unwrap();
         assert!(ss > i);
+        assert!(a.windows(2).any(|w| w == ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]));
         assert!(
             !a.iter()
                 .any(|s| s.contains("reconnect") || s.contains("http"))
         );
         assert!(
-            !build_ffmpeg_pipe_args(0.0).iter().any(|s| s == "-ss")
+            !build_ffmpeg_pipe_args(0.0, None, None)
+                .iter()
+                .any(|s| s == "-ss")
         );
+    }
+
+    #[test]
+    fn youtube_watch_url_validator_strict() {
+        assert!(is_youtube_watch_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(is_youtube_watch_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(!is_youtube_watch_url(
+            "https://evil-youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(!is_youtube_watch_url(
+            "https://www.youtube.com/watch?v=--exec=rm"
+        ));
     }
 
     #[test]

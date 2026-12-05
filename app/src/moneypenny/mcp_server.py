@@ -17,22 +17,33 @@ from moneypenny.config import McpSettings, Secrets
 from moneypenny.control import CommandRouter
 from moneypenny.rights import Identity, Role
 
-HIGH_IMPACT_TOOLS: set[str] = {"kick", "moveall", "blacklist", "stop"}
+HIGH_IMPACT_TOOLS: set[str] = {"kick", "moveall", "blacklist"}
 
 MCP_TOOLS: list[Tool] = [
     Tool(
         name="status",
-        description="Get Moneypenny media, TeamSpeak, playback, and voice diagnostics.",
+        description="Get Moneypenny media, TeamSpeak, playback, radio, op, and voice diagnostics.",
         inputSchema={"type": "object", "properties": {}},
     ),
     Tool(
         name="play",
-        description="Play or queue a local track, YouTube query, or public audio stream.",
-        inputSchema={
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"],
-        },
+        description="Immediately play a local track, YouTube query, or audio stream.",
+        inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    ),
+    Tool(
+        name="add",
+        description="Append a track, YouTube query, or stream to the music queue.",
+        inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    ),
+    Tool(
+        name="pause",
+        description="Pause active music playback.",
+        inputSchema={"type": "object", "properties": {}},
+    ),
+    Tool(
+        name="resume",
+        description="Resume paused music playback.",
+        inputSchema={"type": "object", "properties": {}},
     ),
     Tool(
         name="skip",
@@ -41,20 +52,75 @@ MCP_TOOLS: list[Tool] = [
     ),
     Tool(
         name="stop",
-        description="Stop playback and clear the music queue (HIGH IMPACT — requires confirmed=true).",
-        inputSchema={
-            "type": "object",
-            "properties": {"confirmed": {"type": "boolean"}},
-        },
+        description="Stop playback and clear the music queue.",
+        inputSchema={"type": "object", "properties": {}},
+    ),
+    Tool(
+        name="vol",
+        description="Get or set playback volume percentage (0-100).",
+        inputSchema={"type": "object", "properties": {"volume": {"type": "number"}}},
+    ),
+    Tool(
+        name="queue",
+        description="View the upcoming music queue.",
+        inputSchema={"type": "object", "properties": {}},
+    ),
+    Tool(
+        name="np",
+        description="Show the currently playing track.",
+        inputSchema={"type": "object", "properties": {}},
+    ),
+    Tool(
+        name="playlist",
+        description=(
+            "Manage playlists ('list', 'create <name>', 'play <name>', 'add <name> [query]', 'remove <name> <pos>')."
+        ),
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}},
+    ),
+    Tool(
+        name="radio",
+        description="Control autonomous Radio Director ('on', 'off', 'status').",
+        inputSchema={"type": "object", "properties": {"state": {"type": "string"}}},
+    ),
+    Tool(
+        name="ask",
+        description="Ask Colonel Moneypenny a question grounded in doctrine, memory, and org KG.",
+        inputSchema={"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]},
+    ),
+    Tool(
+        name="analyst",
+        description="Run a 31B Analyst intelligence query grounded in rank-gated doctrine.",
+        inputSchema={"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]},
     ),
     Tool(
         name="doctrine",
         description="Search the rank-gated org doctrine knowledge base.",
-        inputSchema={
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"],
-        },
+        inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    ),
+    Tool(
+        name="remember",
+        description="Store a persistent fact in caller memory.",
+        inputSchema={"type": "object", "properties": {"fact": {"type": "string"}}, "required": ["fact"]},
+    ),
+    Tool(
+        name="recall",
+        description="Search caller personal memory.",
+        inputSchema={"type": "object", "properties": {"query": {"type": "string"}}},
+    ),
+    Tool(
+        name="forget",
+        description="Delete a personal memory or KG entry ('kg <id|query>' or '<id|query|all>').",
+        inputSchema={"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
+    ),
+    Tool(
+        name="kg",
+        description="Query or add org Temporal Knowledge Graph facts ('add <subject> <fact>' or '<search>').",
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}},
+    ),
+    Tool(
+        name="mine",
+        description="Look up Star Citizen mining ore baseline values across the 38-ore catalog.",
+        inputSchema={"type": "object", "properties": {"ore": {"type": "string"}}},
     ),
     Tool(
         name="refine",
@@ -70,11 +136,47 @@ MCP_TOOLS: list[Tool] = [
         },
     ),
     Tool(
+        name="workorder",
+        description="List or create org crafting/supply work orders ('list' or '<item> <qty>').",
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}},
+    ),
+    Tool(
+        name="trade",
+        description="Look up Star Citizen commodity prices from terminal OCR snapshots & UEX.",
+        inputSchema={"type": "object", "properties": {"commodity": {"type": "string"}}, "required": ["commodity"]},
+    ),
+    Tool(
         name="ships",
         description="Query the org hangar roster for a member or ship.",
+        inputSchema={"type": "object", "properties": {"query": {"type": "string"}}},
+    ),
+    Tool(
+        name="crew",
+        description="Recommend a wing composition matching online pilots' ships to a mission profile.",
+        inputSchema={"type": "object", "properties": {"mission": {"type": "string"}}},
+    ),
+    Tool(
+        name="op",
+        description="Manage live Ops Scribe ('start <name>', 'note <text>', 'status', 'end').",
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}, "required": ["args"]},
+    ),
+    Tool(
+        name="roast",
+        description="Deliver a quote-backed roast of an org member.",
+        inputSchema={"type": "object", "properties": {"target": {"type": "string"}}},
+    ),
+    Tool(
+        name="blacklist",
+        description="Blacklist and skip the active track (HIGH IMPACT — requires confirmed=true).",
+        inputSchema={"type": "object", "properties": {"reason": {"type": "string"}, "confirmed": {"type": "boolean"}}},
+    ),
+    Tool(
+        name="moveall",
+        description="Move all connected TeamSpeak users to a channel ID (HIGH IMPACT — requires confirmed=true).",
         inputSchema={
             "type": "object",
-            "properties": {"query": {"type": "string"}},
+            "properties": {"channel_id": {"type": "integer"}, "confirmed": {"type": "boolean"}},
+            "required": ["channel_id"],
         },
     ),
     Tool(
@@ -82,10 +184,7 @@ MCP_TOOLS: list[Tool] = [
         description="Kick a TeamSpeak client (HIGH IMPACT — requires confirmed=true).",
         inputSchema={
             "type": "object",
-            "properties": {
-                "target": {"type": "string"},
-                "confirmed": {"type": "boolean"},
-            },
+            "properties": {"target": {"type": "string"}, "confirmed": {"type": "boolean"}},
             "required": ["target"],
         },
     ),
@@ -201,17 +300,36 @@ def build_mcp_router(
 
 
 def _tool_to_command(name: str, args: dict[str, Any]) -> str:
-    if name == "play":
-        return f"!play {args.get('query', '')}".strip()
-    if name == "doctrine":
-        return f"!doctrine {args.get('query', '')}".strip()
+    single_arg_map = {
+        "play": "query",
+        "add": "query",
+        "doctrine": "query",
+        "ships": "query",
+        "recall": "query",
+        "vol": "volume",
+        "playlist": "args",
+        "kg": "args",
+        "workorder": "args",
+        "op": "args",
+        "radio": "state",
+        "ask": "prompt",
+        "analyst": "prompt",
+        "remember": "fact",
+        "forget": "target",
+        "mine": "ore",
+        "trade": "commodity",
+        "crew": "mission",
+        "roast": "target",
+        "blacklist": "reason",
+        "moveall": "channel_id",
+        "kick": "target",
+    }
     if name == "refine":
         ore = args.get("ore", "")
         scu = args.get("scu", 1)
         method = args.get("method", "dinyx")
         return f"!refine {ore} {scu} {method}".strip()
-    if name == "ships":
-        return f"!ships {args.get('query', '')}".strip()
-    if name == "kick":
-        return f"!kick {args.get('target', '')}".strip()
+    if name in single_arg_map:
+        val = args.get(single_arg_map[name], "")
+        return f"!{name} {val}".strip()
     return f"!{name}"

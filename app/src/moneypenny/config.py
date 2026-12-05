@@ -97,13 +97,18 @@ class LlmSettings(BaseModel):
     analyst_enabled: bool = False
     analyst_url: str = "http://127.0.0.1:11434/v1"
     analyst_model: str = "gemma-4-31b-it"
+    vision_url: str = ""
+    vision_model: str = ""
     embedding_url: str = "http://127.0.0.1:11434/v1"
-    embedding_model: str = "nomic-embed-text"
+    embedding_model: str = "BAAI/bge-large-en-v1.5"
     rerank_url: str = ""
     rerank_model: str = ""
     cache_prompt: bool = True
+    enable_tool_calling: bool = True
     temperature: float = Field(default=0.4, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=768, ge=64, le=8192)
+    max_tokens: int = Field(default=4096, ge=64, le=65536)
+    analyst_max_tokens: int = Field(default=16384, ge=256, le=65536)
+    num_ctx: int = Field(default=65536, ge=2048, le=262144)
     history_ttl_hours: float = Field(default=4.0, ge=0.25, le=72.0)
     persona_prompt: str = (
         "You are Colonel Moneypenny, a sharp, composed, disciplined British military "
@@ -130,8 +135,21 @@ class VoiceSettings(BaseModel):
     duplex_ws_url: str = "ws://127.0.0.1:8999/v1/duplex"
     vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
     silence_ms: int = Field(default=650, ge=200, le=3000)
+    max_utterance_sec: float = Field(default=45.0, ge=5.0, le=180.0)
     duck_volume: float = Field(default=15.0, ge=0.0, le=100.0)
     reply_in_voice: bool = True
+    stream_tts: bool = True
+    user_aliases: dict[str, str] = Field(default_factory=dict)
+
+
+class MusicSettings(BaseModel):
+    blocked_genres: list[str] = Field(
+        default_factory=lambda: ["rap", "hip hop", "r&b", "trap", "drill", "reggaeton"]
+    )
+    loudnorm: bool = True
+    crossfade_ms: int = Field(default=2000, ge=0, le=5000)
+    allow_lan_streams: bool = False
+    allowed_stream_hosts: list[str] = Field(default_factory=list)
 
 
 class RadioSettings(BaseModel):
@@ -147,6 +165,14 @@ class RadioSettings(BaseModel):
     bpm_min: float | None = Field(default=None, ge=30.0, le=300.0)
     bpm_max: float | None = Field(default=None, ge=30.0, le=300.0)
     bumper_topics: list[str] = Field(default_factory=list)
+    llm_bumpers: bool = True
+
+
+class HudSettings(BaseModel):
+    enabled: bool = True
+    update_client_description: bool = True
+    hud_channel_id: int = Field(default=0, ge=0)
+    min_interval_sec: float = Field(default=10.0, ge=2.0, le=300.0)
 
 
 class RightsRule(BaseModel):
@@ -186,6 +212,10 @@ class RoastSettings(BaseModel):
     enabled: bool = True
     capture_quotes: bool = True
     max_quotes_per_user: int = Field(default=100, ge=10, le=1000)
+    style_prompt: str = (
+        "Deliver a sharp, dry, 2-sentence military-officer roast referencing one of "
+        "their actual TeamSpeak quotes below."
+    )
 
 
 class McpSettings(BaseModel):
@@ -198,10 +228,12 @@ class AppSettings(BaseModel):
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
     auto_follow: bool = False
     idle_channel: str = ""
+    music: MusicSettings = Field(default_factory=MusicSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
     rag: RagSettings = Field(default_factory=RagSettings)
     voice: VoiceSettings = Field(default_factory=VoiceSettings)
     radio: RadioSettings = Field(default_factory=RadioSettings)
+    hud: HudSettings = Field(default_factory=HudSettings)
     rights: RightsSettings = Field(default_factory=RightsSettings)
     economy: EconomySettings = Field(default_factory=EconomySettings)
     roast: RoastSettings = Field(default_factory=RoastSettings)
