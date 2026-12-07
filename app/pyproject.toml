@@ -10,11 +10,11 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
     "argon2-cffi>=23.1.0",
-    "bcrypt>=4.2.0",
+    "bcrypt>=4.3.0",
     "fastapi>=0.115.0",
     "httpx>=0.28.0",
     "jinja2>=3.1.5",
-    "mcp>=1.6.0",
+    "mcp>=1.30.0",
     "mutagen>=1.47.0",
     "numpy>=2.1.0",
     "pydantic>=2.10.0",
@@ -33,8 +33,8 @@ streams = [
     "yt-dlp>=2025.1.15",
 ]
 dev = [
-    "pytest>=8.3.0",
-    "pytest-asyncio>=0.25.0",
+    "pytest>=8.4.2",
+    "pytest-asyncio>=0.26.0",
     "ruff>=0.9.0",
 ]
 
