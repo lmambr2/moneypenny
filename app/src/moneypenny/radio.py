@@ -89,12 +89,14 @@ class RadioDirector:
         music: MusicController,
         settings: RadioSettings,
         speak_callback: Any | None = None,
+        llm: Any | None = None,
     ) -> None:
         self.db = db
         self.library = library
         self.music = music
         self.settings = settings
         self.speak_callback = speak_callback
+        self.llm = llm
         self.enabled: bool = settings.enabled
         self.tracks_since_bumper: int = 0
         self._recent_keys: deque[str] = deque(maxlen=25)
@@ -108,11 +110,16 @@ class RadioDirector:
             "harmonic_mixing": self.settings.harmonic_mixing,
             "bumper_every_n_tracks": self.settings.bumper_every_n_tracks,
             "tracks_since_bumper": self.tracks_since_bumper,
+            "icecast_url": self.settings.icecast_url,
             "library_count": len(self.library.tracks),
         }
 
     def pick_next_track(self) -> Track | None:
-        pool = [t for t in self.library.tracks if not self.db.is_blacklisted(t.track_key)]
+        pool = [
+            t
+            for t in self.library.tracks
+            if not self.db.is_blacklisted(t.track_key) and self.music.check_genre_allowed(t)[0]
+        ]
         if not pool:
             return None
 
@@ -180,13 +187,37 @@ class RadioDirector:
         self.tracks_since_bumper += 1
         if self.tracks_since_bumper >= self.settings.bumper_every_n_tracks and self.speak_callback is not None:
             self.tracks_since_bumper = 0
-            bumper = self._compose_bumper(nxt)
+            bumper = await self.compose_bumper(nxt)
             await self.speak_callback(bumper)
 
         await self.music.enqueue(nxt, play_now=True)
         return nxt
 
-    def _compose_bumper(self, upcoming: Track) -> str:
+    async def compose_bumper(self, upcoming: Track) -> str:
+        fallback = self._compose_bumper_static(upcoming)
+        if not self.settings.llm_bumpers or self.llm is None or not getattr(self.llm.settings, "enabled", False):
+            return fallback
+        topics = [t.strip() for t in self.settings.bumper_topics if t.strip()]
+        kg_rows = self.db.search_kg_facts("", limit=3)
+        notes: list[str] = []
+        if topics:
+            notes.append("Station topics: " + ", ".join(topics))
+        if kg_rows:
+            notes.append("Recent org updates: " + "; ".join(f"{r['subject']}: {r['fact']}" for r in kg_rows))
+        if not notes:
+            return fallback
+        station = self.settings.station_name or "Moneypenny Ops Radio"
+        track_desc = f"{upcoming.title} by {upcoming.artist}" if upcoming.artist else upcoming.title
+        prompt = (
+            f"Write a punchy 2-sentence radio DJ station bumper for '{station}' introducing "
+            f"upcoming track '{track_desc}', weaving in one brief detail from:\n" + "\n".join(notes)
+        )
+        reply = await self.llm.chat(prompt, session_key="radio:bumper", fresh=True)
+        if reply and not reply.startswith("Unable to reach LLM") and not reply.startswith("AI assistant is disabled"):
+            return reply
+        return fallback
+
+    def _compose_bumper_static(self, upcoming: Track) -> str:
         station = self.settings.station_name or "Moneypenny Ops Radio"
         if upcoming.artist:
             return f"You're tuned to {station}. Up next: {upcoming.title} by {upcoming.artist}."

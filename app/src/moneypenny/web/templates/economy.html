@@ -31,7 +31,19 @@
   </div>
 
   <div class="card">
-    <h2>Active Work Orders</h2>
+    <h2>Wing Composition Planner (<code>!crew</code>)</h2>
+    <p class="muted">Matches online TeamSpeak pilots (or org roster fallback) against synced hangar hulls.</p>
+    <form hx-post="/actions/economy/crew" hx-target="#crew-out" class="row" style="margin-bottom:0.75rem">
+      <select name="mission" style="flex:1">
+        {% for m in ['combat', 'mining', 'salvage', 'cargo', 'bounty', 'stealth', 'medical'] %}
+        <option value="{{ m }}">{{ m | capitalize }} Wing</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="primary">Plan Wing</button>
+    </form>
+    <div id="crew-out"></div>
+
+    <h3 style="margin-top:1rem">Active Work Orders</h3>
     <table>
       <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>Requested By</th></tr></thead>
       <tbody>
@@ -48,6 +60,33 @@
       </tbody>
     </table>
   </div>
+</div>
+
+<div class="card">
+  <h2>Vision OCR Terminal Pricer</h2>
+  <p class="muted">Upload a Star Citizen commodity or refinery terminal screenshot (or drop it in TeamSpeak files) to index live prices for <code>!trade</code>.</p>
+  <form hx-post="/actions/economy/ocr-terminal" hx-encoding="multipart/form-data" hx-target="#ocr-out" class="row" style="margin-bottom:0.75rem">
+    <input type="file" name="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" required style="flex:1">
+    <button type="submit" class="primary">Extract Terminal Prices</button>
+  </form>
+  <div id="ocr-out"></div>
+
+  {% if terminal_snapshots %}
+  <h3 style="margin-top:0.75rem">Captured Terminal Snapshots</h3>
+  <table>
+    <thead><tr><th>Terminal</th><th>Type</th><th>Commodities</th><th>Captured</th></tr></thead>
+    <tbody>
+      {% for s in terminal_snapshots %}
+      <tr>
+        <td><strong>{{ s.terminal_name }}</strong></td>
+        <td><span class="badge">{{ s.snap_type }}</span></td>
+        <td>{{ s.prices | length }}</td>
+        <td class="mono muted">{{ s.captured_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
 </div>
 
 <div class="card">

@@ -24,8 +24,8 @@ pub use reconnect::{ReconnectDriver, ReconnectScheduler, reconnect_delay_ms};
 pub use live::{LiveSession, TsConnectConfig};
 #[cfg(feature = "tsclient-rs")]
 pub use query::{
-    QueryChannel, QueryClient, QueryClientRow, parse_channel_list, parse_client_list,
-    parse_member_db_ids,
+    QueryChannel, QueryClient, QueryClientRow, QueryServerGroup, parse_channel_list,
+    parse_client_list, parse_member_db_ids, parse_server_group_list,
 };
 
 use tokio::sync::broadcast;
@@ -183,9 +183,14 @@ pub enum TsEvent {
     ClientEnter {
         client_id: i32,
         nickname: String,
+        channel_id: u64,
     },
     ClientLeave {
         client_id: i32,
+    },
+    ClientMoved {
+        client_id: i32,
+        target_channel_id: u64,
     },
 }
 

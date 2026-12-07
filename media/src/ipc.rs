@@ -17,6 +17,7 @@ pub const FRAME_CONTROL_JSON: u8 = 0x01;
 pub const FRAME_RX_VOICE_PCM: u8 = 0x02;
 pub const FRAME_TX_VOICE_PCM: u8 = 0x03;
 pub const FRAME_TX_VOICE_END: u8 = 0x04;
+pub const FRAME_MIX_PCM: u8 = 0x05;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB hard cap
 
@@ -36,6 +37,9 @@ pub enum IpcFrame {
     },
     TxVoiceEnd {
         utterance_id: u32,
+    },
+    MixPcm {
+        pcm_48k: Vec<u8>,
     },
 }
 
@@ -72,8 +76,17 @@ pub enum IpcCommand {
     ListChannels {
         id: Option<String>,
     },
+    ListServerGroups {
+        id: Option<String>,
+    },
     SetAway {
         playing: bool,
+    },
+    SetHud {
+        client_description: Option<String>,
+        channel_id: Option<u64>,
+        channel_topic: Option<String>,
+        channel_description: Option<String>,
     },
     Play {
         track_id: String,
@@ -82,6 +95,8 @@ pub enum IpcCommand {
         seek_seconds: f64,
         audio_filter: Option<String>,
         max_seconds: Option<f64>,
+        #[serde(default)]
+        crossfade_ms: u32,
     },
     Stop,
     Pause,
@@ -97,6 +112,12 @@ pub enum IpcCommand {
         duck_volume: Option<f64>,
     },
     FlushVoice,
+    SetIcecast {
+        url: Option<String>,
+    },
+    SetAudioTee {
+        enabled: bool,
+    },
 }
 
 /// Control events sent from `moneypenny-media` (Rust) to `moneypenny-app` (Python).
@@ -129,6 +150,10 @@ pub enum IpcEvent {
         id: Option<String>,
         channels: Vec<ChannelInfo>,
     },
+    ServerGroups {
+        id: Option<String>,
+        groups: Vec<ServerGroupInfo>,
+    },
     TsConnected,
     TsDisconnected {
         reason: String,
@@ -150,9 +175,15 @@ pub enum IpcEvent {
     TsClientEnter {
         client_id: i32,
         nickname: String,
+        #[serde(default)]
+        channel_id: u64,
     },
     TsClientLeave {
         client_id: i32,
+    },
+    TsClientMoved {
+        client_id: i32,
+        target_channel_id: u64,
     },
     PlayerTrackStarted {
         track_id: String,
@@ -188,6 +219,12 @@ pub struct ChannelInfo {
     pub parent_id: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerGroupInfo {
+    pub id: String,
+    pub name: String,
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &IpcFrame,
@@ -221,6 +258,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         IpcFrame::TxVoiceEnd { utterance_id } => {
             (FRAME_TX_VOICE_END, utterance_id.to_be_bytes().to_vec())
         }
+        IpcFrame::MixPcm { pcm_48k } => (FRAME_MIX_PCM, pcm_48k.clone()),
     };
 
     if payload.len() + 1 > MAX_FRAME_BYTES {
@@ -306,6 +344,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
             let utterance_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             Ok(Some(IpcFrame::TxVoiceEnd { utterance_id }))
         }
+        FRAME_MIX_PCM => Ok(Some(IpcFrame::MixPcm {
+            pcm_48k: payload.to_vec(),
+        })),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("unknown IPC frame kind: {other}"),
@@ -336,6 +377,9 @@ mod tests {
                 pcm: vec![10, 20, 30, 40],
             },
             IpcFrame::TxVoiceEnd { utterance_id: 99 },
+            IpcFrame::MixPcm {
+                pcm_48k: vec![5, 6, 7, 8],
+            },
         ];
 
         for f in &frames {

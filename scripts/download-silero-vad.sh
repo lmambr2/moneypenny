@@ -48,4 +48,4 @@ fi
 mv "$MODEL_PATH.tmp" "$MODEL_PATH"
 echo "OK: $MODEL_PATH ($(wc -c <"$MODEL_PATH") bytes)"
 echo
-echo "Enable with:  voice.vadBackend=silero  voice.vadModelPath=$MODEL_PATH"
+echo "Enable with voice.silero_vad_path=$MODEL_PATH in Moneypenny v2 Settings."

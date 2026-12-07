@@ -231,8 +231,162 @@ def sync_ship_list_to_db(db: Database, markdown_text: str) -> dict[str, int]:
     return {"owners": owners, "ships": ships}
 
 
+# ── Fleet Readiness & !crew Wing Planner (`E2`) ──────────────────────────────
+
+_SHIP_ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "mining": ("prospector", "mole", "arrastra", "orion", "golem", "roc"),
+    "salvage": ("vulture", "reclaimer", "fortune"),
+    "cargo": (
+        "c2",
+        "hercules",
+        "caterpillar",
+        "hull",
+        "ironclad",
+        "raft",
+        "freelancer max",
+        "starlancer max",
+        "zeus cl",
+        "taurus",
+    ),
+    "medical": ("cutlass red", "apollo", "c8r", "pisces", "endeavor", "terrpin medic", "nursa"),
+    "interdiction": ("mantis", "cutlass blue", "guardian qi", "antares", "scorpius antares"),
+    "stealth": ("eclipse", "sabre", "prowler", "ghost", "firebird", "razor ex"),
+    "gunship": (
+        "hammerhead",
+        "redeemer",
+        "perseus",
+        "polaris",
+        "idris",
+        "carrack",
+        "corsair",
+        "constellation",
+        "retaliator",
+        "paladin",
+        "starlancer tac",
+    ),
+    "combat": (
+        "gladius",
+        "arrow",
+        "f7",
+        "hornet",
+        "f8c",
+        "lightning",
+        "vanguard",
+        "ares",
+        "ion",
+        "inferno",
+        "scorpius",
+        "hurricane",
+        "buccaneer",
+        "defender",
+        "fury",
+        "guardian",
+    ),
+}
+
+_MISSION_PROFILES: dict[str, list[tuple[str, int]]] = {
+    "mining": [("mining", 2), ("cargo", 1), ("combat", 1)],
+    "salvage": [("salvage", 2), ("cargo", 1), ("combat", 1)],
+    "cargo": [("cargo", 2), ("combat", 2), ("interdiction", 1)],
+    "hauling": [("cargo", 2), ("combat", 2)],
+    "bounty": [("combat", 2), ("interdiction", 1), ("gunship", 1)],
+    "stealth": [("stealth", 3), ("interdiction", 1)],
+    "medical": [("medical", 2), ("combat", 2)],
+    "combat": [("gunship", 1), ("combat", 3), ("interdiction", 1), ("medical", 1)],
+}
+
+
+def classify_ship_role(ship_name: str, notes: str | None = None) -> str:
+    hay = f"{ship_name} {notes or ''}".lower()
+    for role, keywords in _SHIP_ROLE_KEYWORDS.items():
+        if any(kw in hay for kw in keywords):
+            return role
+    return "multirole"
+
+
+def plan_wing_composition(
+    db: Database,
+    mission: str,
+    online_nicknames: list[str] | None = None,
+) -> dict[str, Any]:
+    """Match online TeamSpeak pilots (or full org roster if none online) to an optimal SC wing."""
+    fleet = db.list_fleet()
+    if not fleet:
+        return {
+            "ok": False,
+            "mission": mission,
+            "assignments": [],
+            "summary": "No org ships synced yet (`Ship_List.md`).",
+        }
+
+    online_lower = {n.strip().lower() for n in (online_nicknames or []) if n.strip()}
+    online_fleet = [
+        r
+        for r in fleet
+        if str(r["owner_name"]).strip().lower() in online_lower
+        or str(r["owner_key"]).lower() in online_lower
+    ]
+    using_online = bool(online_fleet)
+    pool = online_fleet if using_online else fleet
+
+    m_key = next((k for k in _MISSION_PROFILES if k in mission.lower()), "combat")
+    wanted = _MISSION_PROFILES[m_key]
+
+    assigned_owners: set[str] = set()
+    assignments: list[dict[str, str]] = []
+
+    for req_role, slots in wanted:
+        filled = 0
+        for row in pool:
+            if filled >= slots:
+                break
+            owner = str(row["owner_name"])
+            if owner in assigned_owners:
+                continue
+            role = classify_ship_role(str(row["ship_name"]), row.get("notes"))
+            if role == req_role:
+                assigned_owners.add(owner)
+                assignments.append({"pilot": owner, "ship": str(row["ship_name"]), "role": req_role})
+                filled += 1
+
+    # Fill remaining available pilots with their flagship/first hull
+    for row in pool:
+        if len(assignments) >= 6:
+            break
+        owner = str(row["owner_name"])
+        if owner in assigned_owners:
+            continue
+        assigned_owners.add(owner)
+        role = classify_ship_role(str(row["ship_name"]), row.get("notes"))
+        assignments.append({"pilot": owner, "ship": str(row["ship_name"]), "role": role})
+
+    scope_label = "online TeamSpeak pilots" if using_online else "org roster (no matched TS pilots online)"
+    lines = [f"- **{a['pilot']}** -> {a['ship']} *({a['role']})*" for a in assignments]
+    summary = (
+        f"Wing plan for **{mission or m_key}** ({scope_label}):\n" + "\n".join(lines)
+        if lines
+        else f"No candidate ships available for `{mission}`."
+    )
+    return {
+        "ok": bool(assignments),
+        "mission": mission or m_key,
+        "profile": m_key,
+        "online_matched": using_online,
+        "assignments": assignments,
+        "summary": summary,
+    }
+
+
+TERMINAL_OCR_PROMPT = (
+    "Extract Star Citizen commodity or refinery terminal pricing from this screenshot as strict JSON: "
+    '{"terminal_name": "<station/terminal>", "type": "commodity", "game_version": "4.1", '
+    '"prices": [{"commodity": "<name>", "price_buy": <number_or_null>, '
+    '"price_sell": <number_or_null>, "scu_stock": <number_or_null>}]}'
+)
+
+
 class EconomyService:
-    """Unified Star Citizen Economy service backed by SQLite cache + official APIs."""
+    """Unified Star Citizen Economy service backed by SQLite snapshots, TTL cache, and official APIs."""
 
     def __init__(self, db: Database, settings: EconomySettings, secrets: Secrets) -> None:
         self.db = db
@@ -240,7 +394,78 @@ class EconomyService:
         self.secrets = secrets
         self._client = httpx.AsyncClient(timeout=12.0)
 
+    async def ingest_terminal_screenshot(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        *,
+        llm: Any,
+        source: str = "vision_ocr",
+        created_by: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Extract live terminal prices from a screenshot via multimodal LLM (`E2`)."""
+        import hashlib
+
+        extracted = await llm.vision_extract_json(image_bytes, mime_type, TERMINAL_OCR_PROMPT)
+        if not extracted:
+            return None
+        raw_prices = extracted.get("prices")
+        if not isinstance(raw_prices, list) or not raw_prices:
+            return None
+        clean_prices: list[dict[str, Any]] = []
+        for item in raw_prices[:60]:
+            if not isinstance(item, dict):
+                continue
+            cname = str(item.get("commodity") or item.get("name") or "").strip()
+            if not cname:
+                continue
+            clean_prices.append(
+                {
+                    "commodity": cname,
+                    "price_buy": item.get("price_buy"),
+                    "price_sell": item.get("price_sell"),
+                    "scu_stock": item.get("scu_stock"),
+                }
+            )
+        if not clean_prices:
+            return None
+        terminal_name = str(extracted.get("terminal_name") or "Captured Terminal").strip()
+        snap_type = str(extracted.get("type") or "commodity").strip().lower()
+        game_ver = str(extracted.get("game_version") or "4.1").strip()
+        sha = hashlib.sha256(image_bytes).hexdigest()
+        snap_id = self.db.insert_terminal_snapshot(
+            source=source,
+            terminal_name=terminal_name,
+            snap_type=snap_type,
+            prices=clean_prices,
+            game_version=game_ver,
+            screenshot_sha256=sha,
+            created_by=created_by,
+        )
+        return {
+            "id": snap_id,
+            "terminal_name": terminal_name,
+            "count": len(clean_prices),
+            "prices": clean_prices,
+        }
+
     async def lookup_trade_commodity(self, commodity: str) -> dict[str, Any]:
+        # 1. Check fresh org-captured terminal OCR snapshots first!
+        snaps = self.db.list_terminal_snapshots(commodity, limit=5)
+        snap_rows: list[dict[str, Any]] = []
+        for s in snaps:
+            for p in s.get("prices", []):
+                snap_rows.append(
+                    {
+                        "terminal_name": f"{s['terminal_name']} (OCR)",
+                        "price_buy": p.get("price_buy"),
+                        "price_sell": p.get("price_sell"),
+                        "scu_stock": p.get("scu_stock"),
+                    }
+                )
+        if snap_rows:
+            return {"source": "terminal_ocr", "commodity": commodity, "prices": snap_rows[:10]}
+
         key = f"uex_commodity:{commodity.strip().lower()}"
         cached = self.db.cache_get("uex", key)
         if cached is not None:

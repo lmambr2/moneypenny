@@ -1,9 +1,14 @@
 <div id="player-card" class="card">
   <div class="row between">
     <h2>Now Playing</h2>
-    <span class="badge {{ 'ok' if player.playing and not player.paused else 'warn' }}">
-      {% if player.playing %}{{ 'PAUSED' if player.paused else 'PLAYING' }}{% else %}IDLE{% endif %}
-    </span>
+    <div class="row">
+      {% if player.duck_volume is defined and player.duck_volume < 99 %}
+      <span class="badge warn">DUCK {{ player.duck_volume | int }}%</span>
+      {% endif %}
+      <span class="badge {{ 'ok' if player.playing and not player.paused else 'warn' }}">
+        {% if player.playing %}{{ 'PAUSED' if player.paused else 'PLAYING' }}{% else %}IDLE{% endif %}
+      </span>
+    </div>
   </div>
   {% if flash %}
   <div class="flash {{ 'error' if flash_err else '' }}">{{ flash }}</div>

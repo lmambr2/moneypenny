@@ -65,12 +65,22 @@ pub struct LiveSession {
     /// Held so `tx.send` never fails with "no receivers" before the bot loop subscribes.
     _keep: broadcast::Receiver<TsEvent>,
     client: Mutex<Option<Arc<Client>>>,
-    client_id: AtomicI32,
-    channel_id: AtomicU64,
-    connected: AtomicBool,
+    client_id: Arc<AtomicI32>,
+    channel_id: Arc<AtomicU64>,
+    connected: Arc<AtomicBool>,
     config: TsConnectConfig,
     query: Option<QueryClient>,
     closing: AtomicBool,
+}
+
+fn clear_connection_atomics(
+    connected: &AtomicBool,
+    client_id: &AtomicI32,
+    channel_id: &AtomicU64,
+) {
+    connected.store(false, Ordering::SeqCst);
+    client_id.store(0, Ordering::SeqCst);
+    channel_id.store(0, Ordering::SeqCst);
 }
 
 impl LiveSession {
@@ -81,9 +91,9 @@ impl LiveSession {
             tx,
             _keep: keep,
             client: Mutex::new(None),
-            client_id: AtomicI32::new(0),
-            channel_id: AtomicU64::new(0),
-            connected: AtomicBool::new(false),
+            client_id: Arc::new(AtomicI32::new(0)),
+            channel_id: Arc::new(AtomicU64::new(0)),
+            connected: Arc::new(AtomicBool::new(false)),
             config,
             query,
             closing: AtomicBool::new(false),
@@ -96,6 +106,9 @@ impl LiveSession {
 
     pub async fn groups_for(&self, clid: i32, fallback: Vec<String>) -> Vec<String> {
         if !fallback.is_empty() {
+            if let Some(q) = &self.query {
+                return q.expand_group_tokens(&fallback).await;
+            }
             return fallback;
         }
         if let Some(q) = &self.query {
@@ -120,12 +133,14 @@ impl LiveSession {
         let mut client = Client::new(identity, addr, self.config.nick.clone(), opts);
 
         let tx = self.tx.clone();
-        let connected = Arc::new(AtomicBool::new(false));
+        let handshake_connected = Arc::new(AtomicBool::new(false));
         {
-            let c = Arc::clone(&connected);
+            let hc = Arc::clone(&handshake_connected);
+            let session_connected = Arc::clone(&self.connected);
             let tx = tx.clone();
             client.on_connected(Arc::new(move || {
-                c.store(true, Ordering::SeqCst);
+                hc.store(true, Ordering::SeqCst);
+                session_connected.store(true, Ordering::SeqCst);
                 let _ = tx.send(TsEvent::Connected);
             }));
         }
@@ -164,6 +179,43 @@ impl LiveSession {
         }
         {
             let tx = tx.clone();
+            client.on_client_enter(Arc::new(move |ev| {
+                if let EventMap::ClientEnter(c) = ev {
+                    let _ = tx.send(TsEvent::ClientEnter {
+                        client_id: c.id,
+                        nickname: c.nickname,
+                        channel_id: c.channel_id,
+                    });
+                }
+            }));
+        }
+        {
+            let tx = tx.clone();
+            client.on_client_leave(Arc::new(move |ev| {
+                if let EventMap::ClientLeave(l) = ev {
+                    let _ = tx.send(TsEvent::ClientLeave { client_id: l.id });
+                }
+            }));
+        }
+        {
+            let tx = tx.clone();
+            let self_clid = Arc::clone(&self.client_id);
+            let self_cid = Arc::clone(&self.channel_id);
+            client.on_client_moved(Arc::new(move |ev| {
+                if let EventMap::ClientMoved(m) = ev {
+                    let own = self_clid.load(Ordering::SeqCst);
+                    if own > 0 && m.id == own && m.target_channel_id > 0 {
+                        self_cid.store(m.target_channel_id, Ordering::SeqCst);
+                    }
+                    let _ = tx.send(TsEvent::ClientMoved {
+                        client_id: m.id,
+                        target_channel_id: m.target_channel_id,
+                    });
+                }
+            }));
+        }
+        {
+            let tx = tx.clone();
             client.on_voice_data(Arc::new(move |ev| {
                 if let EventMap::VoiceData(v) = ev {
                     let _ = tx.send(TsEvent::VoiceData {
@@ -176,7 +228,11 @@ impl LiveSession {
         }
         {
             let tx = tx.clone();
+            let session_connected = Arc::clone(&self.connected);
+            let self_clid = Arc::clone(&self.client_id);
+            let self_cid = Arc::clone(&self.channel_id);
             client.on_disconnected(Arc::new(move |ev| {
+                clear_connection_atomics(&session_connected, &self_clid, &self_cid);
                 let reason = format!("{ev:?}");
                 let _ = tx.send(TsEvent::Disconnected { reason });
             }));
@@ -192,11 +248,13 @@ impl LiveSession {
             Err(_) => tracing::warn!("wait_connected timed out"),
         }
         let clid = client.client_id();
-        if clid == 0 && !connected.load(Ordering::SeqCst) {
+        if clid == 0 && !handshake_connected.load(Ordering::SeqCst) {
+            clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
             return Err(TsError::Message(
                 "connect did not reach connected state".into(),
             ));
         }
+        let _ = client.exec_command("channelsubscribeall", 3000).await;
         self.client_id.store(clid, Ordering::SeqCst);
         self.channel_id.store(client.channel_id(), Ordering::SeqCst);
         self.connected.store(true, Ordering::SeqCst);
@@ -212,9 +270,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
-        self.connected.store(false, Ordering::SeqCst);
-        self.client_id.store(0, Ordering::SeqCst);
-        self.channel_id.store(0, Ordering::SeqCst);
+        clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
         self.connect().await
     }
 
@@ -223,7 +279,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
-        self.connected.store(false, Ordering::SeqCst);
+        clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
     }
 
     pub fn client_id(&self) -> i32 {
@@ -242,6 +298,60 @@ impl LiveSession {
         self.client.lock().await.as_ref().cloned()
     }
 
+    pub async fn update_hud(
+        &self,
+        client_description: Option<&str>,
+        channel_id: Option<u64>,
+        channel_topic: Option<&str>,
+        channel_description: Option<&str>,
+    ) -> Result<()> {
+        if let Some(desc) = client_description {
+            let truncated: String = desc.chars().take(200).collect();
+            if let Some(c) = self.client_arc().await {
+                let esc = tsclient_rs::escape(&truncated).0;
+                let cmd = format!("clientupdate client_description={esc}");
+                if c.exec_command(&cmd, 3000).await.is_err()
+                    && let Some(q) = self.query()
+                {
+                    let _ = q
+                        .client_update(&serde_json::json!({ "client_description": truncated }))
+                        .await;
+                }
+            } else if let Some(q) = self.query() {
+                let _ = q
+                    .client_update(&serde_json::json!({ "client_description": truncated }))
+                    .await;
+            }
+        }
+        if let Some(cid) = channel_id.filter(|&id| id > 0)
+            && (channel_topic.is_some() || channel_description.is_some())
+        {
+            if let Some(q) = self.query()
+                && q.channel_edit(cid, channel_topic, channel_description)
+                    .await
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            if let Some(c) = self.client_arc().await {
+                let mut parts = vec![format!("channeledit cid={cid}")];
+                if let Some(t) = channel_topic {
+                    let short_t: String = t.chars().take(80).collect();
+                    parts.push(format!("channel_topic={}", tsclient_rs::escape(&short_t).0));
+                }
+                if let Some(d) = channel_description {
+                    let short_d: String = d.chars().take(4000).collect();
+                    parts.push(format!(
+                        "channel_description={}",
+                        tsclient_rs::escape(&short_d).0
+                    ));
+                }
+                let _ = c.exec_command(&parts.join(" "), 3000).await;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn list_clients_result(&self) -> Result<Vec<PresenceClient>> {
         let Some(c) = self.client_arc().await else {
             return Err(TsError::NotConnected);
@@ -254,7 +364,20 @@ impl LiveSession {
             }
         }
         match c.exec_command_with_response("clientlist -cid", 4000).await {
-            Ok(rows) => Ok(rows.into_iter().filter_map(row_to_presence).collect()),
+            Ok(rows) => {
+                let mut list: Vec<PresenceClient> =
+                    rows.into_iter().filter_map(row_to_presence).collect();
+                if let Some(query) = self.query() {
+                    let map = query.server_group_map().await;
+                    if !map.is_empty() {
+                        for row in &mut list {
+                            row.server_groups =
+                                crate::ts::query::expand_tokens_with_map(&row.server_groups, &map);
+                        }
+                    }
+                }
+                Ok(list)
+            }
             Err(e) => {
                 tracing::debug!(error = %e, "clientlist failed");
                 Err(TsError::Message(e.to_string()))
@@ -555,4 +678,33 @@ fn row_to_presence(row: std::collections::HashMap<String, String>) -> Option<Pre
         uid,
         server_groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_clears_live_session_atomics() {
+        let session = LiveSession::new(TsConnectConfig {
+            host: "127.0.0.1".into(),
+            port: 9987,
+            nick: "Moneypenny".into(),
+            server_password: None,
+            default_channel: None,
+            identity_path: PathBuf::from("/tmp/mp-test-id.txt"),
+            query_host: "127.0.0.1".into(),
+            query_port: 10080,
+            api_key: String::new(),
+        });
+        session.connected.store(true, Ordering::SeqCst);
+        session.client_id.store(42, Ordering::SeqCst);
+        session.channel_id.store(7, Ordering::SeqCst);
+        assert!(session.is_connected());
+
+        clear_connection_atomics(&session.connected, &session.client_id, &session.channel_id);
+        assert!(!session.is_connected());
+        assert_eq!(session.client_id(), 0);
+        assert_eq!(session.channel_id(), 0);
+    }
 }

@@ -128,8 +128,12 @@ def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
     async def fake_stop(_c, _i):
         return CommandResult(True, "stopped")
 
+    async def fake_kick(_c, _i):
+        return CommandResult(True, "kicked target")
+
     router.register("status", fake_status)
     router.register("stop", fake_stop)
+    router.register("kick", fake_kick)
 
     app = FastAPI()
     app.include_router(build_mcp_router(lambda: settings, secrets, router))
@@ -142,13 +146,37 @@ def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
     hdrs = {"Authorization": "Bearer super-secret-mcp-token"}
     r_list = client.post("/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert r_list.status_code == 200
-    assert any(t["name"] == "refine" for t in r_list.json()["result"]["tools"])
+    tools = r_list.json()["result"]["tools"]
+    assert len(tools) == 30
+    assert {
+        "refine",
+        "crew",
+        "op",
+        "playlist",
+        "forget",
+        "kick",
+        "stop",
+    }.issubset({t["name"] for t in tools})
 
-    # High-impact tool without confirmed=true -> NEEDS_CONFIRMATION
-    r_unconf = client.post(
+    # Transport `stop` MUST execute immediately in one call without confirmation (S4 fix)
+    r_stop = client.post(
         "/mcp",
         headers=hdrs,
         json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "stop", "arguments": {}}},
+    )
+    assert r_stop.json()["result"]["isError"] is False
+    assert r_stop.json()["result"]["content"][0]["text"] == "stopped"
+
+    # Destructive moderation (`kick`) without confirmed=true -> NEEDS_CONFIRMATION
+    r_unconf = client.post(
+        "/mcp",
+        headers=hdrs,
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "kick", "arguments": {"nickname": "Rowdy"}},
+        },
     )
     assert r_unconf.json()["result"]["isError"] is True
     assert "NEEDS_CONFIRMATION" in r_unconf.json()["result"]["content"][0]["text"]
@@ -159,13 +187,13 @@ def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
         headers=hdrs,
         json={
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": 4,
             "method": "tools/call",
-            "params": {"name": "stop", "arguments": {"confirmed": True}},
+            "params": {"name": "kick", "arguments": {"nickname": "Rowdy", "confirmed": True}},
         },
     )
     assert r_conf.json()["result"]["isError"] is False
-    assert r_conf.json()["result"]["content"][0]["text"] == "stopped"
+    assert r_conf.json()["result"]["content"][0]["text"] == "kicked target"
 
 
 @pytest.mark.asyncio
