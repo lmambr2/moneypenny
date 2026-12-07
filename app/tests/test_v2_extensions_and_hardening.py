@@ -519,7 +519,8 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
             await writer.drain()
             await asyncio.sleep(0.2)
         except (asyncio.IncompleteReadError, ConnectionResetError):
-            pass
+            # Expected when DuplexVoiceEngine closes the test WebSocket on teardown
+            return
         finally:
             writer.close()
 

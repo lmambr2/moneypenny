@@ -295,8 +295,9 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                         proc.stdin.write(pcm)
                         await proc.stdin.drain()
                         sent += 1
-                except Exception:  # noqa: S110
-                    pass
+                except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+                    # Normal teardown when the browser disconnects or ffmpeg terminates
+                    return
                 finally:
                     if proc.stdin is not None:
                         with contextlib.suppress(Exception):
