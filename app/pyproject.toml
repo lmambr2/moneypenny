@@ -6,36 +6,36 @@ build-backend = "hatchling.build"
 name = "moneypenny"
 version = "2.0.0"
 description = "Moneypenny v2 — TeamSpeak AI, Music, Radio, Rank-Gated RAG, Economy & Voice Console"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.15"
 license = { text = "MIT" }
 dependencies = [
-    "argon2-cffi>=23.1.0",
-    "bcrypt>=4.2.0",
-    "fastapi>=0.115.0",
-    "httpx>=0.28.0",
-    "jinja2>=3.1.5",
-    "mcp>=1.6.0",
-    "mutagen>=1.47.0",
-    "numpy>=2.1.0",
-    "pydantic>=2.10.0",
-    "python-multipart>=0.0.20",
+    "argon2-cffi>=25.1.0",
+    "bcrypt>=5.1.0",
+    "fastapi>=0.165.2",
+    "httpx>=0.29.0",
+    "jinja2>=3.1.6",
+    "mcp>=2.3.0",
+    "mutagen>=1.48.1",
+    "numpy>=2.5.5",
+    "pydantic>=2.14.4",
+    "python-multipart>=0.0.34",
     "pyyaml>=6.0.2",
-    "uvicorn>=0.34.0",
+    "uvicorn>=0.55.0",
 ]
 
 [project.optional-dependencies]
 voice = [
-    "onnxruntime>=1.20.0",
-    "piper-tts>=1.2.0",
+    "onnxruntime>=1.32.0",
+    "piper-tts>=1.9.0",
 ]
 streams = [
-    "tidalapi>=0.8.0",
-    "yt-dlp>=2025.1.15",
+    "tidalapi>=0.8.11",
+    "yt-dlp>=2026.12.6",
 ]
 dev = [
-    "pytest>=8.3.0",
-    "pytest-asyncio>=0.25.0",
-    "ruff>=0.9.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
 ]
 
 [project.scripts]

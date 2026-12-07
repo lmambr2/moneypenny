@@ -5,6 +5,7 @@
     "helpers:pinGitHubActionDigests"
   ],
   "baseBranchPatterns": ["master"],
+  "ignorePaths": ["media/vendor/**"],
   "labels": ["dependencies"],
   "dependencyDashboard": true,
   "prCreation": "immediate",
@@ -12,15 +13,22 @@
   "prConcurrentLimit": 5,
   "schedule": ["before 6am on monday"],
   "rangeStrategy": "bump",
+  "constraints": {
+    "python": "3.12"
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on monday"]
+  },
   "packageRules": [
     {
       "matchManagers": ["cargo"],
-      "matchFileNames": ["media/Cargo.toml"],
+      "matchFileNames": ["media/**"],
       "groupName": "rust media dependencies"
     },
     {
-      "matchManagers": ["pep621"],
-      "matchFileNames": ["app/pyproject.toml"],
+      "matchManagers": ["pep621", "uv"],
+      "matchFileNames": ["app/**"],
       "groupName": "python app dependencies"
     },
     {
