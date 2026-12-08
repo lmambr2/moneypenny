@@ -254,6 +254,11 @@ class RuntimePaths:
     exports_dir: Path
     ts_files_dir: Path | None
     media_socket: Path
+    skills_dir: Path | None = None
+
+    @property
+    def effective_skills_dir(self) -> Path:
+        return self.skills_dir if self.skills_dir is not None else (self.data_dir / "skills")
 
     @classmethod
     def from_env(cls) -> RuntimePaths:
@@ -261,6 +266,7 @@ class RuntimePaths:
         music_dir = Path(os.environ.get("MUSIC_DIR", "./music")).resolve()
         doctrine_dir = Path(os.environ.get("DOCTRINE_DIR", str(data_dir / "doctrine"))).resolve()
         exports_dir = Path(os.environ.get("EXPORTS_DIR", str(data_dir / "exports"))).resolve()
+        skills_dir = Path(os.environ.get("SKILLS_DIR", str(data_dir / "skills"))).resolve()
         ts_files_raw = os.environ.get("TS6_FILES_DIR", "").strip()
         ts_files_dir = Path(ts_files_raw).resolve() if ts_files_raw else None
         import tempfile
@@ -276,4 +282,5 @@ class RuntimePaths:
             exports_dir=exports_dir,
             ts_files_dir=ts_files_dir,
             media_socket=media_socket,
+            skills_dir=skills_dir,
         )

@@ -1,4 +1,4 @@
-# Podman Quadlet for resident Vulkan whisper-server on rgbmasheen.
+# Podman Quadlet for resident Vulkan whisper-server on `bigboi` workstation.
 # Install to: ~/.config/containers/systemd/whisper-server.container
 # Then run:   systemctl --user daemon-reload && systemctl --user restart whisper-server.service
 
@@ -12,7 +12,7 @@ ContainerName=moneypenny-whisper-server
 PublishPort=127.0.0.1:9000:9000
 # Preserve host render/video supplementary groups in rootless Podman for Vulkan access
 GroupAdd=keep-groups
-# Pass compute GPU ONLY (renderD129 on rgbmasheen; never the display card renderD128)
+# Pass compute GPU ONLY (renderD129 on bigboi workstation; never the display card renderD128)
 AddDevice=/dev/dri/renderD129:/dev/dri/renderD129
 Volume=/media/storage/moneypenny/models/whisper-cpp:/models:ro
 Exec=--host 0.0.0.0 --port 9000 --model /models/ggml-large-v3-turbo.bin --threads 4

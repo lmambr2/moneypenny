@@ -1,5 +1,7 @@
 ---
 name: hangar-dj
+aliases: [hdj]
+min_role: dj
 tools: [play_music, select_tracks, queue, skip, now_playing]
 maxSteps: 3
 ---

@@ -35,6 +35,7 @@ from moneypenny.rag import (
 )
 from moneypenny.rights import Identity, RightsEvaluator, Role
 from moneypenny.roast import RoastService
+from moneypenny.skills import OperatorSkill, SkillRegistry
 from moneypenny.voice import (
     CascadedVoiceEngine,
     DuplexVoiceEngine,
@@ -87,6 +88,7 @@ class AppRuntime:
         self.rights = RightsEvaluator(self.settings.rights)
         self.router = CommandRouter(self.rights)
         self.disposer = BrainDisposer(self.router)
+        self.skills = SkillRegistry(paths.effective_skills_dir)
 
         self.ipc = ipc or MediaIpcClient(paths.media_socket)
         self.ipc.set_handlers(on_event=self._on_ipc_event, on_rx_voice=self._on_rx_voice)
@@ -122,6 +124,9 @@ class AppRuntime:
         self.music.on_idle(self.radio.on_player_idle)
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._register_all_commands()
+        self.skills.update_reserved_commands(set(self.router.registered_commands))
+        self.skills.reload()
+        self.router.set_skill_dispatcher(self._dispatch_skill_command)
 
     async def _speak_via_active_voice(self, text: str) -> bool:
         return await self.voice.speak(text)
@@ -373,6 +378,8 @@ class AppRuntime:
         accepted, det_cmd = voice_command_shape_ok(payload, self.settings.voice.user_aliases)
         if not accepted:
             return None
+        if det_cmd is None:
+            det_cmd = self.skills.match_voice_utterance(payload)
 
         ident = await self._resolve_speaker_identity(speaker_id)
         if det_cmd is None and self.settings.voice.stream_tts:
@@ -422,6 +429,7 @@ class AppRuntime:
         self.router.register("radio", self._cmd_radio)
         self.router.register("ask", self._cmd_ask)
         self.router.register("analyst", self._cmd_analyst)
+        self.router.register("skills", self._cmd_skills)
         self.router.register("newchat", self._cmd_newchat)
         self.router.register("doctrine", self._cmd_doctrine)
         self.router.register("export", self._cmd_export)
@@ -449,9 +457,13 @@ class AppRuntime:
         self.router.register("roastoptout", self._cmd_roast_optout)
         self.router.register("voice", self._cmd_voice)
 
-    async def _cmd_help(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+    async def _cmd_help(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
         cmds = ", ".join(f"!{c}" for c in self.router.registered_commands)
-        return CommandResult(True, f"Moneypenny v2 commands: {cmds}")
+        visible_skills = self.skills.list_for_role(self.rights.effective_role(ident))
+        skills_part = (
+            " | Operator skills: " + ", ".join(f"!{s.name}" for s in visible_skills) if visible_skills else ""
+        )
+        return CommandResult(True, f"Moneypenny v2 commands: {cmds}{skills_part}")
 
     async def _cmd_status(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         now_p = self.music.current.title if self.music.current else "Idle"
@@ -460,11 +472,12 @@ class AppRuntime:
         radio_state = "ON" if self.radio.enabled else "off"
         op_st = self.ops_scribe.status_summary()
         op_part = f" | Op: {op_st['name']} ({op_st['entries']})" if op_st["active"] else ""
+        skills_part = f" | Skills: {self.skills.count}" if self.skills.count else ""
         return CommandResult(
             True,
             f"Moneypenny v2 | IPC: {ipc_state} | TS: {ts_state} | Opus: {self.ipc.native_opus} "
             f"| Now: {now_p} | Queue: {len(self.music.queue)} | Radio: {radio_state} "
-            f"| Voice: {self.settings.voice.mode} | Model: {self.settings.llm.primary_model}{op_part}",
+            f"| Voice: {self.settings.voice.mode} | Model: {self.settings.llm.primary_model}{skills_part}{op_part}",
         )
 
     async def _cmd_play(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
@@ -716,13 +729,105 @@ class AppRuntime:
             f"| Library: {st['library_count']} tracks | Harmonic: {st['harmonic_mixing']}",
         )
 
+    async def _cmd_skills(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        sub = cmd.args[0].lower() if cmd.args else "list"
+        if sub == "reload":
+            if self.rights.effective_role(ident) < Role.ADMIN:
+                return CommandResult(False, "Denied: `!skills reload` requires role `admin`.")
+            report = self.skills.reload()
+            self.events.publish(
+                "activity",
+                {"kind": "skills", "msg": f"Reloaded {len(report.loaded)} operator skill(s)"},
+            )
+            names = ", ".join(f"!{s.name}" for s in report.loaded) or "none"
+            dropped_part = f" | Dropped: {', '.join(report.dropped)}" if report.dropped else ""
+            return CommandResult(
+                True,
+                f"Reloaded {len(report.loaded)} operator skill(s) ({names}){dropped_part}.",
+            )
+
+        if sub == "show" and len(cmd.args) >= 2:
+            skill = self.skills.get(cmd.args[1])
+            if skill is None:
+                return CommandResult(False, f"Skill `{cmd.args[1]}` not found.")
+            allowed, reason = self.rights.check_command(skill.name, ident, default_role=skill.min_role)
+            if not allowed:
+                return CommandResult(False, reason)
+            tools_desc = (
+                ", ".join(sorted(skill.allowed_commands))
+                if skill.allowed_commands is not None
+                else "all safe tools"
+            )
+            aliases_desc = ", ".join(f"!{a}" for a in skill.aliases) if skill.aliases else "none"
+            preview = skill.body[:600] + ("..." if len(skill.body) > 600 else "")
+            return CommandResult(
+                True,
+                f"**!{skill.name}** (`{skill.filename}`) | Role: `{skill.min_role.name.lower()}` "
+                f"| Aliases: {aliases_desc} | Tools: {tools_desc} | maxSteps: {skill.max_steps}\n{preview}",
+            )
+
+        visible = self.skills.list_for_role(self.rights.effective_role(ident))
+        if not visible:
+            return CommandResult(
+                True,
+                f"No operator skills loaded from `{self.skills.skills_dir}`. "
+                "Place `.md` files there and run `!skills reload`.",
+            )
+        lines = []
+        for s in visible:
+            alias_part = f" ({', '.join(f'!{a}' for a in s.aliases)})" if s.aliases else ""
+            lines.append(f"- `!{s.name}`{alias_part} [{s.min_role.name.lower()}]: {s.description}")
+        return CommandResult(True, "Operator skills:\n" + "\n".join(lines))
+
+    async def _dispatch_skill_command(self, cmd: ParsedCommand, ident: Identity) -> CommandResult | None:
+        skill = self.skills.get(cmd.name)
+        if skill is None:
+            return None
+        allowed, reason = self.rights.check_command(skill.name, ident, default_role=skill.min_role)
+        if not allowed:
+            return CommandResult(False, reason)
+        return await self._run_skill_turn(skill, cmd.raw_args, ident)
+
+    async def _run_skill_turn(self, skill: OperatorSkill, raw_args: str, ident: Identity) -> CommandResult:
+        fresh = "--fresh" in raw_args
+        cleaned_args = raw_args.replace("--fresh", "").strip()
+        prompt = cleaned_args or f"Execute the operator skill `!{skill.name}` according to its instructions."
+        rag_query = f"{skill.name.replace('-', ' ')} {cleaned_args}".strip()
+        context = await self._gather_ai_context(rag_query, ident, include_packed_skills=False)
+        context.insert(
+            0,
+            f"[Active Operator Skill: !{skill.name}]\n"
+            f"Follow these operator skill instructions strictly:\n\n{skill.body}",
+        )
+        scoped_disposer = (
+            None
+            if skill.analyst
+            else self.disposer.scoped(allowed_commands=skill.allowed_commands, max_calls=skill.max_steps)
+        )
+        reply = await self.llm.chat(
+            prompt,
+            session_key=f"{ident.uid or ident.name}:skill:{skill.name}",
+            context_blocks=context,
+            analyst=skill.analyst,
+            fresh=fresh,
+            disposer=scoped_disposer,
+            caller=ident,
+        )
+        return CommandResult(True, reply, speak=True)
+
     async def _cmd_ask(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         return await self._run_ai_turn(cmd.raw_args, ident, analyst=False)
 
     async def _cmd_analyst(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         return await self._run_ai_turn(cmd.raw_args, ident, analyst=True)
 
-    async def _gather_ai_context(self, prompt: str, ident: Identity) -> list[str]:
+    async def _gather_ai_context(
+        self,
+        prompt: str,
+        ident: Identity,
+        *,
+        include_packed_skills: bool = True,
+    ) -> list[str]:
         context: list[str] = []
         if self.settings.rag.enabled:
             hits = await self.doctrine.search(prompt, ident)
@@ -735,6 +840,10 @@ class AppRuntime:
         kgs = self.db.search_kg_facts(prompt, limit=3)
         if kgs:
             context.append("Org knowledge graph:\n" + "\n".join(f"- {k['subject']}: {k['fact']}" for k in kgs))
+        if include_packed_skills:
+            packed = self.skills.packed_prompt_block(self.rights.effective_role(ident))
+            if packed:
+                context.append(packed)
         return context
 
     async def _run_ai_turn(self, raw_prompt: str, ident: Identity, *, analyst: bool) -> CommandResult:
@@ -773,6 +882,8 @@ class AppRuntime:
         key = ident.uid or ident.name
         self.llm.memory.reset(f"{key}:chat")
         self.llm.memory.reset(f"{key}:analyst")
+        for skill in self.skills.list_all():
+            self.llm.memory.reset(f"{key}:skill:{skill.name}")
         return CommandResult(True, "Conversation history cleared.")
 
     async def _cmd_doctrine(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:

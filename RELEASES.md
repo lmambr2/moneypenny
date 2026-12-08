@@ -1,6 +1,6 @@
 # Moneypenny v2 — Releases & Deployment Artifacts
 
-Moneypenny v2 deploys directly from git onto x86_64 Linux servers (`rgbmasheen`) using two hardened user `systemd` units and one rootless Podman Quadlet. There are zero Node/npm build steps and zero `docker-compose` / `podman-compose` overlays.
+Moneypenny v2 deploys directly from git onto the `bigboi` x86_64 Linux workstation using two hardened user `systemd` units and one rootless Podman Quadlet. There are zero Node/npm build steps and zero `docker-compose` / `podman-compose` overlays.
 
 > Legacy releases remain archived permanently at git tags `archive/rust-v1` and `archive/node-bot-final`.
 
@@ -16,7 +16,7 @@ Moneypenny v2 deploys directly from git onto x86_64 Linux servers (`rgbmasheen`)
 
 Excluded from version control and backups of public trees:
 - `~/.config/moneypenny/secrets.env` (`0600` runtime secrets)
-- `data/moneypenny.db` (SQLite database) and `data/doctrine/` (private org corpus)
+- `data/moneypenny.db` (SQLite database), `data/doctrine/` (private org corpus), and `data/skills/` (private operator skills)
 - Model weights (`models/whisper-cpp/ggml-large-v3-turbo.bin`, Piper `.onnx`, Silero VAD `.onnx`)
 
 ---
@@ -37,7 +37,7 @@ This verifies:
 
 ---
 
-## Deploying a Release (`rgbmasheen`)
+## Deploying a Release (`bigboi`)
 
 ```bash
 ./deploy/deploy-server.sh              # pull -> build release -> uv sync -> daemon-reload & restart -> verify
