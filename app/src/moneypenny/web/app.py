@@ -957,6 +957,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             updated.voice.mode = str(form.get("voice_mode"))  # type: ignore[assignment]
         if "voice_whisper_url" in form and str(form.get("voice_whisper_url")).strip():
             updated.voice.whisper_url = str(form.get("voice_whisper_url")).strip()
+        if "voice_whisper_model" in form:
+            updated.voice.whisper_model = str(form.get("voice_whisper_model") or "").strip()
         if "voice_duplex_ws_url" in form and str(form.get("voice_duplex_ws_url")).strip():
             updated.voice.duplex_ws_url = str(form.get("voice_duplex_ws_url")).strip()
         if "voice_duck_volume" in form and str(form.get("voice_duck_volume")).strip():

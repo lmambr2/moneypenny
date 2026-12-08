@@ -14,10 +14,10 @@ Moneypenny v2 uses **strictly two languages/toolchains (Rust + Python via `uv`)*
 |-----------|----------|----------------|
 | **`moneypenny-media`** | [`media/`](media/) (Rust) | Native TeamSpeak 6 client (`tsclient-rs`), HTTP WebQuery (`/1/servergrouplist` SGID expansion + Live HUD), per-speaker Opus decoding, real **2-bus 48 kHz stereo PCM mixer** (dual-deck 2 s cosine crossfades + EBU R128 `loudnorm` + 120 ms smooth ducking + Bus B TTS/bumper/duplex mixing + Icecast publisher + live browser PCM tee), `yt-dlp -> ffmpeg` streaming, SSRF `url_guard`, fail-open emergency `!stop`/`!pause`, and priority-split UDS IPC. |
 | **`moneypenny-app`** | [`app/`](app/) (Python 3.12+ / `uv` / FastAPI) | Deterministic command router (`!play`, `!playlist`, `!ask`, `!analyst`, `!op`, `!refine`, `!trade`, `!ships`, `!crew`, `!radio`, `!remember`, `!forget`, `!kg`, `!roast`, TS ops), `BrainDisposer` OpenAI tool-calling, default-deny rank gating, single-SQLite `FTS5` + `Float16VectorCache` RRF hybrid RAG/memory, 512-sample ONNX Silero VAD + streaming `PiperVoice` TTS + WebSocket `DuplexVoiceEngine`, Vision OCR Terminal Pricer, Pandoc/Typst PDF export, 30-tool `/mcp` server, and zero-build **Jinja2 + HTMX/SSE + Alpine.js** Operator Console with live `/api/audio/stream` monitoring. |
-| **GPU Inference** | [`deploy/quadlets/`](deploy/quadlets/) + Host | Host `Ollama` (ROCm) or `llama-server` + `llama-swap` (`num_ctx=65536`, `cache_prompt`, `BAAI/bge-large-en-v1.5` embeddings, `/rerank`, vision OCR), plus a single Podman Quadlet running resident Vulkan `whisper-server` (`ggml-large-v3-turbo.bin`). |
+| **GPU Inference** | Host + [`deploy/`](deploy/) | Host `Ollama` (ROCm) or `llama-server` + `llama-swap` (`num_ctx=65536`, `cache_prompt`, `BAAI/bge-large-en-v1.5` embeddings, `/rerank`, vision OCR), plus resident STT (`whisper.cpp` `/inference` via native `moneypenny-whisper.service`, Docker/Podman container, or any OpenAI `/v1/audio/transcriptions` server). |
 
 Operator Guides:
-- [AMD GPU, Models & Deployment (`bigboi` Workstation)](docs/deploy-amd.md)
+- [GPU Inference & Workstation Deployment](docs/deploy-amd.md)
 - [TeamSpeak 6 Permissions, Rights & Live HUD](docs/teamspeak-and-rights.md)
 - [Doctrine RAG, Ops Scribe & Voice Pipeline](docs/rag-and-voice.md)
 - [Star Citizen Economy, Vision OCR, Wing Planner & MCP](docs/economy-and-mcp.md)
@@ -60,16 +60,17 @@ uv run --project app moneypenny migrate-v1 \
 
 ---
 
-## Workstation Deploy (`bigboi` — User `systemd` + Podman Quadlet)
+## Workstation Deploy (`bigboi` — User `systemd`)
 
-1. Copy [`deploy/systemd/moneypenny.env.example`](deploy/systemd/moneypenny.env.example) to `~/.config/moneypenny/secrets.env` (`chmod 0600`) and populate secrets (`TS6_*`, optional `LLM_API_KEY`, `UEX_API_KEY`, `MCP_TOKEN`).
-2. Download voice weights (`./scripts/download-whisper-ggml.sh`, `./scripts/download-piper-voice.sh`, `./scripts/download-silero-vad.sh`).
-3. Deploy and verify locally on `bigboi`:
+1. Copy [`deploy/systemd/moneypenny.env.example`](deploy/systemd/moneypenny.env.example) to `~/.config/moneypenny/secrets.env` (`chmod 0600`) and populate secrets (`TS6_*`, optional `LLM_API_KEY`, `STT_API_KEY`, `UEX_API_KEY`, `MCP_TOKEN`).
+2. Download voice weights (`./scripts/download-whisper-ggml.sh`, `./scripts/download-piper-voice.sh`, `./scripts/download-silero-vad.sh`) or point `voice.whisper_url` at any OpenAI `/v1` or `whisper.cpp` STT endpoint.
+3. Deploy and verify locally on `bigboi` (existing `~/.config/systemd/user/*.service` files and drop-ins are preserved unless `--install-units` is passed):
 
 ```bash
-./deploy/deploy-server.sh              # pull -> cargo build --release -> uv sync -> restart -> verify
-./deploy/deploy-server.sh --build-stt  # also build the Vulkan whisper-server Quadlet image
-./deploy/deploy-server.sh --verify     # post-deploy health, loopback, IPC, Opus, TS & STT checks
+./deploy/deploy-server.sh                    # pull -> build -> sync -> restart media + app -> verify
+./deploy/deploy-server.sh --app-only         # skip Rust build & restart moneypenny-app only
+./deploy/deploy-server.sh --with-native-stt  # also build & install native moneypenny-whisper.service
+./deploy/deploy-server.sh --verify           # post-deploy health, loopback, IPC, Opus, TS & STT checks
 ```
 
 ---

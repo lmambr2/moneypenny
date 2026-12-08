@@ -1,14 +1,19 @@
+# Machine-specific mounts or extra After= units (e.g. RequiresMountsFor=...,
+# After=mp-strata-qwen36.service) belong in:
+#   ~/.config/systemd/user/moneypenny-app.service.d/override.conf
+# deploy-server.sh preserves existing ~/.config/systemd/user/*.service files unless --install-units is passed.
+
 [Unit]
 Description=Moneypenny v2 Application Server & Operator Console
-After=network-online.target moneypenny-media.service whisper-server.service
-Wants=moneypenny-media.service whisper-server.service
+After=network-online.target moneypenny-media.service moneypenny-whisper.service whisper-server.service
+Wants=moneypenny-media.service
 
 [Service]
 Type=simple
 WorkingDirectory=/media/storage/moneypenny
 EnvironmentFile=%h/.config/moneypenny/secrets.env
 Environment=MEDIA_SOCKET_PATH=%t/moneypenny/media.sock
-ExecStart=/usr/bin/env uv run --project /media/storage/moneypenny/app --frozen moneypenny serve --host 127.0.0.1 --port 3000
+ExecStart=/media/storage/moneypenny/app/.venv/bin/moneypenny serve --host 127.0.0.1 --port 3000
 Restart=always
 RestartSec=3
 UMask=0077

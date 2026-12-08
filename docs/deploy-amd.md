@@ -1,15 +1,23 @@
-# AMD GPU Inference & Deployment Guide (`bigboi` Workstation)
+# GPU Inference & Deployment Guide (`bigboi` & Linux Workstations)
 
-Moneypenny v2 runs locally on the `bigboi` x86_64 Linux workstation with an AMD GPU using **two local user `systemd` services** (`moneypenny-media.service`, `moneypenny-app.service`), **host GPU LLM serving** (`Ollama` ROCm or `llama-server` + `llama-swap`), and **one rootless Podman Quadlet** (`whisper-server.container`).
+Moneypenny v2 runs with **two hardened user `systemd` services** (`moneypenny-media.service`, `moneypenny-app.service`), **host GPU LLM serving** (`Ollama` or `llama-server` + `llama-swap`), and **any OpenAI `/v1/audio/transcriptions` or `whisper.cpp` `/inference` STT server**.
 
 ---
 
-## 1. GPU Isolation (`renderD129` vs. `renderD128`)
+## 1. Speech-to-Text (STT) Backend Options
 
-On dual-GPU workstations where `renderD128` drives display output and `renderD129` is the discrete AMD compute card:
-- Always pass **only** `AddDevice=/dev/dri/renderD129:/dev/dri/renderD129` in `deploy/quadlets/whisper-server.container`.
-- Keep `GroupAdd=keep-groups` enabled in `whisper-server.container` so rootless Podman retains your user's `render` and `video` supplementary group memberships (required to open `/dev/dri/renderD129`).
-- Never append `:Z` SELinux relabeling to host model bind mounts (`Volume=/media/storage/moneypenny/models/whisper-cpp:/models:ro`).
+Pick whichever STT runtime fits your host (`voice.whisper_url`, default `http://127.0.0.1:9000`):
+
+- **Option A — Native Host `whisper-server` (Zero Containers):**
+  Build `whisper-server` directly for CUDA, Vulkan, or CPU using `./scripts/build-whisper-server.sh`, or let the deploy script build and enable `moneypenny-whisper.service`:
+  ```bash
+  ./deploy/deploy-server.sh --with-native-stt
+  ```
+- **Option B — Container (`Docker` or `Podman Quadlet`):**
+  Build once from `deploy/quadlets/whisper-server.Containerfile` and run under Docker or Podman (`./deploy/deploy-server.sh --with-quadlet-stt` installs the Podman Quadlet if port `9000` is free).
+  On dual-GPU AMD hosts where `renderD128` is display output and `renderD129` is the discrete compute card, pass **only** `/dev/dri/renderD129` with `GroupAdd=keep-groups` and no `:Z` SELinux label.
+- **Option C — Existing OpenAI `/v1` Audio Endpoint:**
+  Point `voice.whisper_url` at any OpenAI-compatible server (e.g. `http://127.0.0.1:8000/v1`), optionally set `voice.whisper_model`, and place an API key in `STT_API_KEY` inside `~/.config/moneypenny/secrets.env` if required.
 
 Check detected GPU & VRAM headroom anytime with:
 ```bash
@@ -26,7 +34,7 @@ Check detected GPU & VRAM headroom anytime with:
 | **Primary Chat + Tool Calling + Vision OCR** | `hf.co/unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL` | Host `Ollama` (`127.0.0.1:11434/v1`) or `llama-server` (`num_ctx=65536`) |
 | **Deep Analyst (`!analyst`)** | `gemma-4-31b-it` | Host `Ollama` / `llama-swap` (`analyst_max_tokens=16384`) |
 | **Dense Embeddings (RAG / Memory / KG)** | `BAAI/bge-large-en-v1.5` | `/v1/embeddings` |
-| **Speech-to-Text (STT)** | `ggml-large-v3-turbo.bin` | `whisper-server` Vulkan Quadlet (`127.0.0.1:9000`) |
+| **Speech-to-Text (STT)** | `ggml-large-v3-turbo.bin` | Native `moneypenny-whisper.service`, Docker/Podman, or `/v1/audio/transcriptions` |
 | **Text-to-Speech (TTS)** | `en_GB-cori-medium.onnx` | Resident in-process `PiperVoice` (CPU, ~30 ms synthesis) |
 | **Voice Activity Detection** | `silero_vad.onnx` (v5) | Resident in-process ONNX Runtime (`512`-sample frames) |
 
@@ -39,8 +47,12 @@ Fetch voice weights with:
 
 ---
 
-## 3. Secrets & Service Lifecycle (`bigboi`)
+## 3. Secrets, Drop-Ins & Service Lifecycle (`bigboi`)
 
 1. Copy `deploy/systemd/moneypenny.env.example` to `~/.config/moneypenny/secrets.env` (`chmod 0600`).
-2. On `bigboi`, run `./deploy/deploy-server.sh --build-stt` on initial install (and `./deploy/deploy-server.sh` on subsequent local updates). Set `DEPLOY_PATH` if your checkout lives outside the script directory.
-3. Open the loopback-bound Operator Console locally at `http://127.0.0.1:3000` (or forward via SSH from another machine: `ssh -L 3000:127.0.0.1:3000 bigboi`).
+2. Put host-specific `systemd` settings (such as `RequiresMountsFor=/Solemnace/WOPR/Media/Music` or `After=mp-strata-qwen36.service`) into drop-in files like `~/.config/systemd/user/moneypenny-app.service.d/override.conf` and `~/.config/systemd/user/moneypenny-media.service.d/override.conf`.
+3. Deploy cleanly:
+   - `./deploy/deploy-server.sh` — builds Rust/Python and restarts `moneypenny-media` + `moneypenny-app` **without** overwriting existing `~/.config/systemd/user/*.service` files or installing containers.
+   - `./deploy/deploy-server.sh --app-only` — syncs Python only and restarts `moneypenny-app.service`.
+   - `./deploy/deploy-server.sh --install-units` — overwrites base unit files from `deploy/systemd/*.service` templates (drop-ins remain untouched).
+4. Open the loopback-bound Operator Console locally at `http://127.0.0.1:3000` (or forward via SSH from another machine: `ssh -L 3000:127.0.0.1:3000 bigboi`).

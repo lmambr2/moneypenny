@@ -109,8 +109,12 @@
           </select>
         </div>
         <div>
-          <label>Whisper Server URL (Quadlet)</label>
+          <label>STT / Whisper URL (/inference or /v1)</label>
           <input name="voice_whisper_url" value="{{ cfg.voice.whisper_url }}">
+        </div>
+        <div>
+          <label>STT Model (optional, OpenAI /v1)</label>
+          <input name="voice_whisper_model" value="{{ cfg.voice.whisper_model }}" placeholder="whisper-1">
         </div>
         <div>
           <label>Duplex WebSocket URL</label>

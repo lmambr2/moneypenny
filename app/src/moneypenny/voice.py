@@ -265,37 +265,95 @@ class ResidentPiperTts:
 
 
 class WhisperServerClient:
-    """Persistent HTTP client for resident GPU `whisper-server` (`/inference`)."""
+    """Persistent HTTP client supporting `whisper.cpp` (`/inference`) & OpenAI `/v1/audio/transcriptions`."""
 
-    def __init__(self, base_url: str) -> None:
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str, *, model: str = "", api_key: str = "") -> None:
+        self.base_url = base_url.strip().rstrip("/")
+        self.model = model.strip()
+        self.api_key = api_key.strip()
+        self._resolved_mode: str | None = None
         self._client = httpx.AsyncClient(timeout=20.0)
+
+    def _headers(self) -> dict[str, str]:
+        if self.api_key:
+            return {"Authorization": f"Bearer {self.api_key}"}
+        return {}
+
+    def _endpoint_for_mode(self, mode: str) -> str:
+        if mode == "openai":
+            if self.base_url.endswith("/audio/transcriptions"):
+                return self.base_url
+            if self.base_url.endswith("/v1"):
+                return f"{self.base_url}/audio/transcriptions"
+            if self.base_url.endswith("/inference"):
+                return f"{self.base_url[: -len('/inference')]}/v1/audio/transcriptions"
+            return f"{self.base_url}/v1/audio/transcriptions"
+        if self.base_url.endswith("/inference"):
+            return self.base_url
+        return f"{self.base_url}/inference"
+
+    def _initial_mode(self) -> str:
+        if self._resolved_mode is not None:
+            return self._resolved_mode
+        if self.base_url.endswith(("/v1", "/v1/audio/transcriptions", "/audio/transcriptions")):
+            return "openai"
+        if self.base_url.endswith("/inference"):
+            return "whisper_cpp"
+        return "auto"
+
+    async def _post_mode(self, mode: str, wav_bytes: bytes) -> httpx.Response:
+        url = self._endpoint_for_mode(mode)
+        data: dict[str, str] = {"response_format": "json", "temperature": "0.0"}
+        if mode == "openai":
+            data["model"] = self.model or "whisper-1"
+        return await self._client.post(
+            url,
+            headers=self._headers(),
+            files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
+            data=data,
+        )
 
     async def transcribe(self, pcm_16k: bytes) -> str:
         if not pcm_16k or not self.base_url:
             return ""
         wav_bytes = pcm16_to_wav_bytes(pcm_16k, 16000)
+        mode = self._initial_mode()
         try:
-            res = await self._client.post(
-                f"{self.base_url}/inference",
-                files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
-                data={"response_format": "json", "temperature": "0.0"},
-            )
+            if mode == "auto":
+                res = await self._post_mode("whisper_cpp", wav_bytes)
+                if res.status_code in (404, 405):
+                    res = await self._post_mode("openai", wav_bytes)
+                    if res.status_code == 200:
+                        self._resolved_mode = "openai"
+                elif res.status_code == 200:
+                    self._resolved_mode = "whisper_cpp"
+            else:
+                res = await self._post_mode(mode, wav_bytes)
             if res.status_code != 200:
-                log.warning("whisper-server status=%d", res.status_code)
+                log.warning("STT status=%d from %s", res.status_code, self.base_url)
                 return ""
             data = res.json()
             return str(data.get("text") or "").strip()
         except Exception as exc:
-            log.warning("whisper-server request failed: %s", exc)
+            log.warning("STT request failed: %s", exc)
             return ""
 
     async def health(self) -> dict[str, Any]:
         if not self.base_url:
             return {"ok": False, "url": ""}
+        origin = self.base_url
+        for suffix in ("/v1/audio/transcriptions", "/audio/transcriptions", "/inference", "/v1"):
+            if origin.endswith(suffix):
+                origin = origin[: -len(suffix)]
+                break
+        v1_url = self.base_url if self.base_url.endswith("/v1") else f"{origin}/v1"
+        headers = self._headers()
         try:
-            res = await self._client.get(f"{self.base_url}/health", timeout=3.0)
-            return {"ok": res.status_code == 200, "status": res.status_code, "url": self.base_url}
+            res = await self._client.get(f"{origin}/health", headers=headers, timeout=3.0)
+            if res.status_code == 200:
+                return {"ok": True, "status": 200, "url": self.base_url}
+            res2 = await self._client.get(f"{v1_url}/models", headers=headers, timeout=3.0)
+            return {"ok": res2.status_code == 200, "status": res2.status_code, "url": self.base_url}
         except Exception as exc:
             return {"ok": False, "error": str(exc), "url": self.base_url}
 
@@ -348,13 +406,18 @@ class CascadedVoiceEngine:
         on_utterance: UtteranceHandler,
         *,
         on_transcript: TranscriptTap | None = None,
+        stt_api_key: str = "",
     ) -> None:
         self.settings = settings
         self.ipc = ipc
         self.on_utterance = on_utterance
         self.on_transcript = on_transcript
         self.vad = SpeechDetector(settings.silero_vad_path, settings.vad_threshold)
-        self.stt = WhisperServerClient(settings.whisper_url)
+        self.stt = WhisperServerClient(
+            settings.whisper_url,
+            model=settings.whisper_model,
+            api_key=stt_api_key,
+        )
         self.tts = ResidentPiperTts(settings.piper_model_path)
         self._buffers: dict[int, _SpeakerBuffer] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -473,6 +536,7 @@ class CascadedVoiceEngine:
             "piper_loaded": self.tts.loaded,
             "piper_sample_rate": self.tts.sample_rate,
             "whisper_url": self.settings.whisper_url,
+            "whisper_model": self.settings.whisper_model,
             "max_utterance_sec": self.settings.max_utterance_sec,
             "stream_tts": self.settings.stream_tts,
             "wake_words": self.settings.wake_words,

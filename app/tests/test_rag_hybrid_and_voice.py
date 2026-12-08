@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 
-from moneypenny.config import RagSettings, RightsSettings
+from moneypenny.config import RagSettings, RightsSettings, Secrets
 from moneypenny.db.store import Database
 from moneypenny.rag import DoctrineStore, FileDropWatcher, safe_doctrine_name
 from moneypenny.rights import Identity, RightsEvaluator, Role
-from moneypenny.voice import extract_wake_payload, voice_command_shape_ok
+from moneypenny.voice import WhisperServerClient, extract_wake_payload, voice_command_shape_ok
 
 
 @pytest.mark.asyncio
@@ -118,3 +119,90 @@ def test_voice_wake_and_false_positive_guards() -> None:
     assert voice_command_shape_ok("play synthwave classics") == (True, "!play synthwave classics")
     assert voice_command_shape_ok("volume 45") == (True, "!vol 45")
     assert voice_command_shape_ok("what is the quantanium yield") == (True, None)
+
+
+@pytest.mark.asyncio
+async def test_whisper_client_supports_whisper_cpp_and_openai_v1_transcriptions() -> None:
+    # Backwards-compatible 10-arg positional construction of Secrets remains intact
+    legacy_secrets = Secrets("", "", "", "", "", "", "", "", "", "s")
+    assert legacy_secrets.stt_api_key == ""
+
+    sample_pcm = b"\x00\x01" * 1600
+
+    # Case A: whisper.cpp /inference endpoint
+    paths_a: list[str] = []
+
+    async def handler_a(request: httpx.Request) -> httpx.Response:
+        paths_a.append(request.url.path)
+        if request.url.path == "/inference":
+            return httpx.Response(200, json={"text": "  Moneypenny skip  "})
+        return httpx.Response(404)
+
+    client_a = WhisperServerClient("http://stt.local:9000")
+    await client_a._client.aclose()
+    client_a._client = httpx.AsyncClient(transport=httpx.MockTransport(handler_a))
+    try:
+        assert await client_a.transcribe(sample_pcm) == "Moneypenny skip"
+        assert client_a._resolved_mode == "whisper_cpp"
+        assert paths_a == ["/inference"]
+    finally:
+        await client_a.close()
+
+    # Case B: explicit OpenAI /v1 URL with model + API key + /health -> /v1/models fallback
+    seen_b: list[tuple[str, str, str, str]] = []
+
+    async def handler_b(request: httpx.Request) -> httpx.Response:
+        body_text = request.content.decode("utf-8", errors="ignore")
+        seen_b.append(
+            (
+                request.method,
+                request.url.path,
+                request.headers.get("authorization", ""),
+                body_text,
+            )
+        )
+        if request.method == "POST" and request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": "deploy bigboi"})
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "Systran/faster-whisper-large-v3"}]})
+        return httpx.Response(404)
+
+    client_b = WhisperServerClient(
+        "http://stt.local:8000/v1",
+        model="Systran/faster-whisper-large-v3",
+        api_key="sk-stt",
+    )
+    await client_b._client.aclose()
+    client_b._client = httpx.AsyncClient(transport=httpx.MockTransport(handler_b))
+    try:
+        assert await client_b.transcribe(sample_pcm) == "deploy bigboi"
+        assert seen_b[0][1] == "/v1/audio/transcriptions"
+        assert seen_b[0][2] == "Bearer sk-stt"
+        assert "Systran/faster-whisper-large-v3" in seen_b[0][3]
+        h = await client_b.health()
+        assert h["ok"] is True
+        assert [row[1] for row in seen_b[1:]] == ["/health", "/v1/models"]
+    finally:
+        await client_b.close()
+
+    # Case C: bare host falls back 404 /inference -> 200 /v1/audio/transcriptions and caches mode
+    calls_c: list[str] = []
+
+    async def handler_c(request: httpx.Request) -> httpx.Response:
+        calls_c.append(request.url.path)
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": "cached openai route"})
+        return httpx.Response(404)
+
+    client_c = WhisperServerClient("http://stt.local:9000")
+    await client_c._client.aclose()
+    client_c._client = httpx.AsyncClient(transport=httpx.MockTransport(handler_c))
+    try:
+        assert await client_c.transcribe(sample_pcm) == "cached openai route"
+        assert client_c._resolved_mode == "openai"
+        assert calls_c == ["/inference", "/v1/audio/transcriptions"]
+        calls_c.clear()
+        assert await client_c.transcribe(sample_pcm) == "cached openai route"
+        assert calls_c == ["/v1/audio/transcriptions"]
+    finally:
+        await client_c.close()

@@ -144,6 +144,7 @@ class AppRuntime:
             self.ipc,
             self._on_voice_utterance,
             on_transcript=self._on_voice_transcript_tap,
+            stt_api_key=self.secrets.stt_api_key,
         )
 
     def reload_settings(self, new_settings: AppSettings) -> int:
@@ -162,6 +163,7 @@ class AppRuntime:
         voice_rebuild_keys = (
             "mode",
             "whisper_url",
+            "whisper_model",
             "piper_model_path",
             "silero_vad_path",
             "duplex_ws_url",

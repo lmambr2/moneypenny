@@ -34,6 +34,7 @@ def _make_runtime(tmp_path: Path) -> AppRuntime:
         spotify_client_secret="",
         mcp_token="SUPER_SECRET_MCP_TOKEN",
         session_secret="test-session-secret",
+        stt_api_key="SUPER_SECRET_STT_KEY",
     )
     return AppRuntime(paths, secrets)
 
@@ -103,6 +104,7 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
             "SUPER_SECRET_WEBQUERY_KEY",
             "SUPER_SECRET_LLM_KEY",
             "SUPER_SECRET_MCP_TOKEN",
+            "SUPER_SECRET_STT_KEY",
         ):
             assert leaked not in resp.text
 

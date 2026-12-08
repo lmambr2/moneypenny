@@ -43,6 +43,7 @@ class Secrets:
     spotify_client_secret: str
     mcp_token: str
     session_secret: str
+    stt_api_key: str = ""
 
     @classmethod
     def from_env(cls, data_dir: Path | None = None) -> Secrets:
@@ -75,6 +76,7 @@ class Secrets:
             spotify_client_secret=_read_secret("SPOTIFY_CLIENT_SECRET"),
             mcp_token=_read_secret("MCP_TOKEN"),
             session_secret=session_secret,
+            stt_api_key=_read_secret("STT_API_KEY"),
         )
 
     def status_summary(self) -> dict[str, bool]:
@@ -89,6 +91,7 @@ class Secrets:
             "spotify_credentials": bool(self.spotify_client_id and self.spotify_client_secret),
             "mcp_token": bool(self.mcp_token),
             "session_secret": bool(self.session_secret),
+            "stt_api_key": bool(self.stt_api_key),
         }
 
 
@@ -135,6 +138,7 @@ class VoiceSettings(BaseModel):
     mode: Literal["off", "cascaded", "duplex"] = "cascaded"
     wake_words: list[str] = Field(default_factory=lambda: ["moneypenny", "penny", "colonel"])
     whisper_url: str = "http://127.0.0.1:9000"
+    whisper_model: str = ""
     piper_model_path: str = "/opt/moneypenny/models/piper/en_GB-cori-medium.onnx"
     silero_vad_path: str = "/opt/moneypenny/models/silero/silero_vad.onnx"
     duplex_ws_url: str = "ws://127.0.0.1:8999/v1/duplex"

@@ -1,0 +1,26 @@
+# Native host `whisper-server` user systemd unit (zero containers).
+# Build binary first with: ./scripts/build-whisper-server.sh
+# Machine-specific overrides (model path, device selection, extra flags) belong in:
+#   ~/.config/systemd/user/moneypenny-whisper.service.d/override.conf
+
+[Unit]
+Description=Moneypenny v2 Native Resident Whisper STT Server
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/media/storage/moneypenny
+EnvironmentFile=-%h/.config/moneypenny/secrets.env
+Environment=WHISPER_HOST=127.0.0.1
+Environment=WHISPER_PORT=9000
+Environment=WHISPER_THREADS=4
+Environment=WHISPER_MODEL=/media/storage/moneypenny/models/whisper-cpp/ggml-large-v3-turbo.bin
+ExecStart=%h/.local/share/moneypenny/whisper.cpp/build/bin/whisper-server --host ${WHISPER_HOST} --port ${WHISPER_PORT} --model ${WHISPER_MODEL} --threads ${WHISPER_THREADS}
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

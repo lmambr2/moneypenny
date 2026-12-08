@@ -1,3 +1,7 @@
+# Machine-specific mounts (e.g. RequiresMountsFor=/path/to/music) belong in:
+#   ~/.config/systemd/user/moneypenny-media.service.d/override.conf
+# deploy-server.sh preserves existing ~/.config/systemd/user/*.service files unless --install-units is passed.
+
 [Unit]
 Description=Moneypenny v2 Rust Media & TeamSpeak 6 Appliance
 After=network-online.target
