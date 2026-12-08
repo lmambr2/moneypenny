@@ -131,11 +131,10 @@ def _parse_skill_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     body = m.group(2).strip()
     try:
         loaded = yaml.safe_load(fm_block)
-        if isinstance(loaded, dict):
-            return loaded, body
     except yaml.YAMLError:
-        # Malformed YAML frontmatter falls back to simple key: value line parsing below.
         loaded = None
+    if isinstance(loaded, dict):
+        return loaded, body
     # Line-by-line fallback matching v1 `skills.rs` parser for simple `key: value` frontmatter
     fallback: dict[str, Any] = {}
     for line in fm_block.splitlines():
