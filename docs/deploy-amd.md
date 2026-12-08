@@ -1,12 +1,12 @@
-# AMD GPU Inference & Deployment Guide (`rgbmasheen`)
+# AMD GPU Inference & Deployment Guide (`bigboi` Workstation)
 
-Moneypenny v2 runs on x86_64 Linux with an AMD GPU (e.g., Radeon PRO R9700 32 GB) using **two user `systemd` services** (`moneypenny-media.service`, `moneypenny-app.service`), **host GPU LLM serving** (`Ollama` ROCm or `llama-server` + `llama-swap`), and **one rootless Podman Quadlet** (`whisper-server.container`).
+Moneypenny v2 runs locally on the `bigboi` x86_64 Linux workstation with an AMD GPU using **two local user `systemd` services** (`moneypenny-media.service`, `moneypenny-app.service`), **host GPU LLM serving** (`Ollama` ROCm or `llama-server` + `llama-swap`), and **one rootless Podman Quadlet** (`whisper-server.container`).
 
 ---
 
 ## 1. GPU Isolation (`renderD129` vs. `renderD128`)
 
-On dual-GPU workstations/servers where `renderD128` drives display output and `renderD129` is the discrete AMD compute card:
+On dual-GPU workstations where `renderD128` drives display output and `renderD129` is the discrete AMD compute card:
 - Always pass **only** `AddDevice=/dev/dri/renderD129:/dev/dri/renderD129` in `deploy/quadlets/whisper-server.container`.
 - Keep `GroupAdd=keep-groups` enabled in `whisper-server.container` so rootless Podman retains your user's `render` and `video` supplementary group memberships (required to open `/dev/dri/renderD129`).
 - Never append `:Z` SELinux relabeling to host model bind mounts (`Volume=/media/storage/moneypenny/models/whisper-cpp:/models:ro`).
@@ -39,11 +39,8 @@ Fetch voice weights with:
 
 ---
 
-## 3. Secrets & Service Lifecycle
+## 3. Secrets & Service Lifecycle (`bigboi`)
 
 1. Copy `deploy/systemd/moneypenny.env.example` to `~/.config/moneypenny/secrets.env` (`chmod 0600`).
-2. Run `./deploy/deploy-server.sh --build-stt` on initial install (and `./deploy/deploy-server.sh` on subsequent updates).
-3. Access the loopback-bound Operator Console (`127.0.0.1:3000`) via SSH tunnel or Tailscale Serve:
-   ```bash
-   ssh -L 3000:127.0.0.1:3000 allie@rgbmasheen
-   ```
+2. On `bigboi`, run `./deploy/deploy-server.sh --build-stt` on initial install (and `./deploy/deploy-server.sh` on subsequent local updates). Set `DEPLOY_PATH` if your checkout lives outside the script directory.
+3. Open the loopback-bound Operator Console locally at `http://127.0.0.1:3000` (or forward via SSH from another machine: `ssh -L 3000:127.0.0.1:3000 bigboi`).

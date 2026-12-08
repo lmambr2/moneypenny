@@ -17,7 +17,7 @@ Moneypenny v2 uses **strictly two languages/toolchains (Rust + Python via `uv`)*
 | **GPU Inference** | [`deploy/quadlets/`](deploy/quadlets/) + Host | Host `Ollama` (ROCm) or `llama-server` + `llama-swap` (`num_ctx=65536`, `cache_prompt`, `BAAI/bge-large-en-v1.5` embeddings, `/rerank`, vision OCR), plus a single Podman Quadlet running resident Vulkan `whisper-server` (`ggml-large-v3-turbo.bin`). |
 
 Operator Guides:
-- [AMD GPU, Models & Deployment (`rgbmasheen`)](docs/deploy-amd.md)
+- [AMD GPU, Models & Deployment (`bigboi` Workstation)](docs/deploy-amd.md)
 - [TeamSpeak 6 Permissions, Rights & Live HUD](docs/teamspeak-and-rights.md)
 - [Doctrine RAG, Ops Scribe & Voice Pipeline](docs/rag-and-voice.md)
 - [Star Citizen Economy, Vision OCR, Wing Planner & MCP](docs/economy-and-mcp.md)
@@ -60,11 +60,11 @@ uv run --project app moneypenny migrate-v1 \
 
 ---
 
-## Production Deploy (`rgbmasheen` — User `systemd` + Podman Quadlet)
+## Workstation Deploy (`bigboi` — User `systemd` + Podman Quadlet)
 
 1. Copy [`deploy/systemd/moneypenny.env.example`](deploy/systemd/moneypenny.env.example) to `~/.config/moneypenny/secrets.env` (`chmod 0600`) and populate secrets (`TS6_*`, optional `LLM_API_KEY`, `UEX_API_KEY`, `MCP_TOKEN`).
 2. Download voice weights (`./scripts/download-whisper-ggml.sh`, `./scripts/download-piper-voice.sh`, `./scripts/download-silero-vad.sh`).
-3. Deploy and verify:
+3. Deploy and verify locally on `bigboi`:
 
 ```bash
 ./deploy/deploy-server.sh              # pull -> cargo build --release -> uv sync -> restart -> verify

@@ -50,6 +50,7 @@ class CommandResult:
 
 
 CommandHandler = Callable[[ParsedCommand, Identity], Awaitable[CommandResult]]
+SkillCommandDispatcher = Callable[[ParsedCommand, Identity], Awaitable[CommandResult | None]]
 
 
 def parse_command(text: str) -> ParsedCommand | None:
@@ -75,9 +76,14 @@ class CommandRouter:
     def __init__(self, rights: RightsEvaluator) -> None:
         self.rights = rights
         self._handlers: dict[str, CommandHandler] = {}
+        self._skill_dispatcher: SkillCommandDispatcher | None = None
 
     def register(self, name: str, handler: CommandHandler) -> None:
         self._handlers[name.lower()] = handler
+
+    def set_skill_dispatcher(self, dispatcher: SkillCommandDispatcher | None) -> None:
+        """Register dynamic `!<skill-name>` dispatcher evaluated only after built-in commands."""
+        self._skill_dispatcher = dispatcher
 
     @property
     def registered_commands(self) -> list[str]:
@@ -90,13 +96,23 @@ class CommandRouter:
         return await self.dispatch(parsed, identity)
 
     async def dispatch(self, cmd: ParsedCommand, identity: Identity) -> CommandResult:
+        # Built-in deterministic handlers ALWAYS take precedence over dynamic skills.
+        handler = self._handlers.get(cmd.name)
+        if handler is not None:
+            allowed, reason = self.rights.check_command(cmd.name, identity)
+            if not allowed:
+                return CommandResult(ok=False, reply=reason)
+            return await handler(cmd, identity)
+
+        if self._skill_dispatcher is not None:
+            skill_res = await self._skill_dispatcher(cmd, identity)
+            if skill_res is not None:
+                return skill_res
+
         allowed, reason = self.rights.check_command(cmd.name, identity)
         if not allowed:
             return CommandResult(ok=False, reply=reason)
-        handler = self._handlers.get(cmd.name)
-        if handler is None:
-            return CommandResult(ok=False, reply=f"Unknown command `!{cmd.name}`. Try `!help`.")
-        return await handler(cmd, identity)
+        return CommandResult(ok=False, reply=f"Unknown command `!{cmd.name}`. Try `!help`.")
 
 
 # Safe subset of commands an LLM is permitted to propose via tool calls.
@@ -131,11 +147,37 @@ LLM_PROPOSABLE_COMMANDS: set[str] = {
 class BrainDisposer:
     """Enforces: LLM proposes, deterministic router + rights evaluator disposes."""
 
-    def __init__(self, router: CommandRouter) -> None:
+    def __init__(
+        self,
+        router: CommandRouter,
+        *,
+        allowed_commands: frozenset[str] | None = None,
+        max_calls: int = 4,
+    ) -> None:
         self.router = router
+        self._allowed_commands = allowed_commands
+        self.max_calls = max(1, min(8, int(max_calls)))
+
+    @property
+    def effective_commands(self) -> frozenset[str]:
+        if self._allowed_commands is None:
+            return frozenset(LLM_PROPOSABLE_COMMANDS)
+        return self._allowed_commands & LLM_PROPOSABLE_COMMANDS
+
+    def scoped(
+        self,
+        *,
+        allowed_commands: frozenset[str] | None,
+        max_calls: int = 4,
+    ) -> BrainDisposer:
+        """Return a turn-scoped disposer intersecting `allowed_commands` with safe proposable commands."""
+        return BrainDisposer(self.router, allowed_commands=allowed_commands, max_calls=max_calls)
 
     def openai_tools(self) -> list[dict[str, Any]]:
         """Compact single-tool OpenAI schema minimizing prompt tokens and preserving KV prefix cache."""
+        allowed = sorted(self.effective_commands)
+        if not allowed:
+            return []
         return [
             {
                 "type": "function",
@@ -150,7 +192,7 @@ class BrainDisposer:
                         "properties": {
                             "command": {
                                 "type": "string",
-                                "enum": sorted(LLM_PROPOSABLE_COMMANDS),
+                                "enum": allowed,
                                 "description": "Canonical command verb (without leading !).",
                             },
                             "args": {
@@ -170,6 +212,11 @@ class BrainDisposer:
             return CommandResult(
                 ok=False,
                 reply=f"LLM tool proposal rejected: `{canonical}` requires direct operator command.",
+            )
+        if self._allowed_commands is not None and canonical not in self.effective_commands:
+            return CommandResult(
+                ok=False,
+                reply=f"LLM tool proposal rejected: `{canonical}` is not permitted by active skill.",
             )
         try:
             args = shlex.split(raw_args) if raw_args.strip() else []

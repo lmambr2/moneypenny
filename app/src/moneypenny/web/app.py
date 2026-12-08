@@ -207,6 +207,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 "native": runtime.ipc.native_opus,
                 "voice_mode": runtime.settings.voice.mode,
                 "llm_model": runtime.settings.llm.primary_model,
+                "skills_loaded": runtime.skills.count,
             }
         )
 
@@ -1069,6 +1070,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         media_status = await runtime.ipc.get_status() if runtime.ipc.connected else None
         llm_health = await runtime.llm.health()
         voice_diag = runtime.voice.diagnostics()
+        skills_diag = runtime.skills.diagnostics()
         return _TEMPLATES.TemplateResponse(
             request,
             "diagnostics.html",
@@ -1079,8 +1081,29 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 media_status=media_status,
                 llm_health=llm_health,
                 voice_diag=voice_diag,
+                skills_diag=skills_diag,
                 secrets_status=runtime.secrets.status_summary(),
             ),
+        )
+
+    @app.post("/actions/skills/reload", response_class=HTMLResponse)
+    async def action_skills_reload(sess: dict[str, Any] = Depends(_require_admin_csrf)) -> HTMLResponse:
+        report = runtime.skills.reload()
+        runtime.events.publish(
+            "activity",
+            {
+                "kind": "skills",
+                "msg": f"{sess['username']} reloaded {len(report.loaded)} operator skill(s)",
+            },
+        )
+        dropped_note = (
+            f" — dropped: {html.escape(', '.join(report.dropped), quote=True)}"
+            if report.dropped
+            else ""
+        )
+        return HTMLResponse(
+            f'<div class="flash">Reloaded {len(report.loaded)} operator skill(s) '
+            f"({len(report.dropped)} dropped){dropped_note}.</div>"
         )
 
     return app

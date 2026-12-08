@@ -76,6 +76,7 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "ask": Role.MEMBER,
     "newchat": Role.MEMBER,
     "doctrine": Role.MEMBER,
+    "skills": Role.MEMBER,
     # Music / DJ transport
     "play": Role.DJ,
     "add": Role.DJ,
@@ -140,7 +141,13 @@ class RightsEvaluator:
             role = max(role, Role.MEMBER)
         return role
 
-    def check_command(self, command: str, identity: Identity) -> tuple[bool, str]:
+    def check_command(
+        self,
+        command: str,
+        identity: Identity,
+        *,
+        default_role: Role | None = None,
+    ) -> tuple[bool, str]:
         cmd = command.strip().lower().lstrip("!")
         eff = self.effective_role(identity)
 
@@ -155,7 +162,7 @@ class RightsEvaluator:
                 return True, "allowed by role override"
             return False, f"Denied: `!{cmd}` requires role `{override.min_role}`."
 
-        min_role = DEFAULT_COMMAND_ROLES.get(cmd)
+        min_role = DEFAULT_COMMAND_ROLES.get(cmd, default_role)
         if min_role is None:
             if self.settings.default_deny:
                 return False, f"Denied: unknown command `!{cmd}`."

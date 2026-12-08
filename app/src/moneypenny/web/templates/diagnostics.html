@@ -20,5 +20,16 @@
     <h2>LLM Inference Backend</h2>
     <pre class="mono">{{ llm_health | tojson(indent=2) }}</pre>
   </div>
+
+  <div class="card">
+    <div class="row between">
+      <h2>Operator Skills ({{ skills_diag.loaded_count }})</h2>
+      {% if user.role == 'admin' %}
+      <button hx-post="/actions/skills/reload" hx-target="#skills-flash">Reload Skills</button>
+      {% endif %}
+    </div>
+    <div id="skills-flash"></div>
+    <pre class="mono">{{ skills_diag | tojson(indent=2) }}</pre>
+  </div>
 </div>
 {% endblock %}

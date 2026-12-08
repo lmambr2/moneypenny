@@ -167,10 +167,13 @@ class LlmClient:
         tool_calls: list[dict[str, Any]],
         disposer: BrainDisposer,
         caller: Identity,
+        *,
+        limit: int | None = None,
     ) -> list[tuple[str, str, str]]:
-        """Execute up to 4 LLM-proposed tool calls via BrainDisposer. Returns `(call_id, fn_name, reply)`."""
+        """Execute LLM-proposed tool calls via BrainDisposer up to `limit` / `disposer.max_calls`."""
+        cap = max(1, min(8, limit if limit is not None else disposer.max_calls))
         results: list[tuple[str, str, str]] = []
-        for tc in tool_calls[:4]:
+        for tc in tool_calls[:cap]:
             tc_id = str(tc.get("id") or f"call_{len(results)}")
             fn = tc.get("function") or {}
             fn_name = str(fn.get("name") or "")
@@ -209,7 +212,7 @@ class LlmClient:
         use_tools = (
             disposer is not None and caller is not None and self.settings.enable_tool_calling and not analyst
         )
-        tools_schema = disposer.openai_tools() if (use_tools and disposer is not None) else None
+        tools_schema = (disposer.openai_tools() or None) if (use_tools and disposer is not None) else None
 
         last_err = "No LLM endpoint configured."
         for raw_url, model in self._targets(analyst=analyst):
@@ -229,31 +232,49 @@ class LlmClient:
                     if choices:
                         msg = choices[0].get("message") or {}
                         tool_calls = msg.get("tool_calls") or []
-                        if tool_calls and disposer is not None and caller is not None:
-                            executed = await self._run_disposer_calls(tool_calls, disposer, caller)
+                        if tool_calls and disposer is not None and caller is not None and tools_schema is not None:
+                            remaining = max(1, min(8, disposer.max_calls))
                             followup_msgs = list(messages)
-                            followup_msgs.append(msg)
-                            for tc_id, fn_name, tool_reply in executed:
-                                followup_msgs.append(
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": tc_id,
-                                        "name": fn_name,
-                                        "content": tool_reply,
-                                    }
+                            all_tool_replies: list[str] = []
+                            cur_msg = msg
+                            cur_calls = tool_calls
+                            while cur_calls and remaining > 0:
+                                executed = await self._run_disposer_calls(
+                                    cur_calls, disposer, caller, limit=remaining
                                 )
-                            f_payload = self._build_payload(raw_url, model, followup_msgs, analyst=analyst)
-                            f_res = await self._client.post(
-                                f"{base}/chat/completions", headers=self._headers(), json=f_payload
-                            )
-                            if f_res.status_code == 200:
+                                remaining -= len(executed)
+                                all_tool_replies.extend(r for _, _, r in executed)
+                                followup_msgs.append(cur_msg)
+                                for tc_id, fn_name, tool_reply in executed:
+                                    followup_msgs.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": tc_id,
+                                            "name": fn_name,
+                                            "content": tool_reply,
+                                        }
+                                    )
+                                next_tools = tools_schema if remaining > 0 else None
+                                f_payload = self._build_payload(
+                                    raw_url, model, followup_msgs, analyst=analyst, tools=next_tools
+                                )
+                                f_res = await self._client.post(
+                                    f"{base}/chat/completions", headers=self._headers(), json=f_payload
+                                )
+                                if f_res.status_code != 200:
+                                    break
                                 f_choices = f_res.json().get("choices") or []
-                                if f_choices:
-                                    final_text = str(f_choices[0].get("message", {}).get("content") or "").strip()
+                                if not f_choices:
+                                    break
+                                cur_msg = f_choices[0].get("message") or {}
+                                cur_calls = (cur_msg.get("tool_calls") or []) if remaining > 0 else []
+                                if not cur_calls:
+                                    final_text = str(cur_msg.get("content") or "").strip()
                                     if final_text:
                                         self.memory.append(session_key, prompt, final_text)
                                         return final_text
-                            joined_tools = " | ".join(r for _, _, r in executed)
+                                    break
+                            joined_tools = " | ".join(all_tool_replies)
                             self.memory.append(session_key, prompt, joined_tools)
                             return joined_tools
 
@@ -290,7 +311,7 @@ class LlmClient:
         use_tools = (
             disposer is not None and caller is not None and self.settings.enable_tool_calling and not analyst
         )
-        tools_schema = disposer.openai_tools() if (use_tools and disposer is not None) else None
+        tools_schema = (disposer.openai_tools() or None) if (use_tools and disposer is not None) else None
 
         last_err = "No LLM endpoint configured."
         for raw_url, model in self._targets(analyst=analyst):
@@ -339,7 +360,7 @@ class LlmClient:
                             collected.append(piece)
                             yield piece
 
-                    if tool_accum and disposer is not None and caller is not None:
+                    if tool_accum and disposer is not None and caller is not None and tools_schema is not None:
                         reconstructed = [
                             {
                                 "id": v["id"] or f"call_{k}",
