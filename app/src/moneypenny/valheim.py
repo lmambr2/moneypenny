@@ -81,7 +81,7 @@ def _read_ser_string(data: bytes, offset: int) -> tuple[str, int] | None:
     if b0 < 0x80:
         str_len = b0
         cursor = offset + 1
-    elif 0x80 <= b0 <= 0xBF:
+    elif b0 <= 0xBF:
         if offset + 1 >= len(data):
             return None
         str_len = ((b0 & 0x3F) << 8) | data[offset + 1]
