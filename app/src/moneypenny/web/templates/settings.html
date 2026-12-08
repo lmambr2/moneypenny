@@ -134,6 +134,22 @@
         <textarea name="voice_user_aliases" rows="2" placeholder="red alert = !op start Red Alert">{{ aliases_text }}</textarea>
       </div>
 
+      <h3>Valheim Dedicated Server (BepInEx &amp; Strata)</h3>
+      <div class="grid">
+        <div>
+          <label>Valheim Server Directory (contains BepInEx/)</label>
+          <input name="valheim_server_dir" value="{{ cfg.valheim.server_dir }}" placeholder="/path/to/valheim-dedicated-server">
+        </div>
+        <div>
+          <label>Strata Tool LLM URL (optional override)</label>
+          <input name="valheim_strata_url" value="{{ cfg.valheim.strata_url }}" placeholder="http://127.0.0.1:8082">
+        </div>
+        <div>
+          <label>Strata Tool Model (optional override)</label>
+          <input name="valheim_strata_model" value="{{ cfg.valheim.strata_model }}" placeholder="qwen3.5-9b">
+        </div>
+      </div>
+
       <h3>Music Mastering, Genre Filter &amp; Radio</h3>
       <div class="grid">
         <div>

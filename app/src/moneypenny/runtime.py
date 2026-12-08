@@ -36,6 +36,7 @@ from moneypenny.rag import (
 from moneypenny.rights import Identity, RightsEvaluator, Role
 from moneypenny.roast import RoastService
 from moneypenny.skills import OperatorSkill, SkillRegistry
+from moneypenny.valheim import ValheimModService
 from moneypenny.voice import (
     CascadedVoiceEngine,
     DuplexVoiceEngine,
@@ -99,6 +100,7 @@ class AppRuntime:
         self.doctrine = DoctrineStore(paths.doctrine_dir, self.db, self.rights, self.settings.rag, self.llm)
         self.economy = EconomyService(self.db, self.settings.economy, secrets)
         self.roast = RoastService(self.db, self.settings.roast, self.llm)
+        self.valheim = ValheimModService(self.settings.valheim, self.llm)
         self.ops_scribe = OpsScribe()
         self.hud = TsHudSynchronizer(self.ipc, self.db)
         self.voice: VoiceEngine = self._build_voice_engine()
@@ -157,6 +159,7 @@ class AppRuntime:
         self.doctrine.settings = new_settings.rag
         self.economy.settings = new_settings.economy
         self.roast.settings = new_settings.roast
+        self.valheim.settings = new_settings.valheim
         self.radio.settings = new_settings.radio
         self.radio.enabled = new_settings.radio.enabled
 
@@ -458,6 +461,7 @@ class AppRuntime:
         self.router.register("roast", self._cmd_roast)
         self.router.register("roastoptout", self._cmd_roast_optout)
         self.router.register("voice", self._cmd_voice)
+        self.router.register("valheim-mods", self._cmd_valheim_mods)
 
     async def _cmd_help(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
         cmds = ", ".join(f"!{c}" for c in self.router.registered_commands)
@@ -822,6 +826,11 @@ class AppRuntime:
 
     async def _cmd_analyst(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         return await self._run_ai_turn(cmd.raw_args, ident, analyst=True)
+
+    async def _cmd_valheim_mods(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        reply = await self.valheim.query_mods(cmd.raw_args)
+        ok = not reply.startswith("Valheim server directory ")
+        return CommandResult(ok, reply, speak=ok)
 
     async def _gather_ai_context(
         self,

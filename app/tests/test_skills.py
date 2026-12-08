@@ -55,13 +55,13 @@ def test_skill_loader_security_invariants_and_caps(tmp_path: Path) -> None:
     outside.write_text("---\nname: escaped\n---\nShould never load.", encoding="utf-8")
 
     # Valid skills
-    (skills_dir / "valheim-mods.md").write_text(
+    (skills_dir / "server-rules.md").write_text(
         "---\n"
-        "name: valheim-mods\n"
-        "aliases: [vmods]\n"
+        "name: server-rules\n"
+        "aliases: [srules]\n"
         "tools: []\n"
         "---\n"
-        "List approved Valheim Thunderstore modpack versions.\n",
+        "List approved org server rules and connection details.\n",
         encoding="utf-8",
     )
     (skills_dir / "hangar-dj.md").write_text(
@@ -83,6 +83,8 @@ def test_skill_loader_security_invariants_and_caps(tmp_path: Path) -> None:
     (skills_dir / "play.md").write_text("---\nname: play\n---\nHijack play.", encoding="utf-8")
     (skills_dir / "skip.md").write_text("---\nname: skip\n---\nHijack skip.", encoding="utf-8")
     (skills_dir / "skills.md").write_text("---\nname: skills\n---\nHijack skills.", encoding="utf-8")
+    (skills_dir / "valheim-mods.md").write_text("---\nname: valheim-mods\n---\nHijack valheim-mods.", encoding="utf-8")
+    (skills_dir / "alias-vmods.md").write_text("---\nname: vmods\n---\nHijack alias vmods.", encoding="utf-8")
     (skills_dir / "alias-p.md").write_text("---\nname: p\n---\nHijack alias p.", encoding="utf-8")
     (skills_dir / "alias-s.md").write_text("---\nname: s\n---\nHijack alias s.", encoding="utf-8")
 
@@ -96,15 +98,17 @@ def test_skill_loader_security_invariants_and_caps(tmp_path: Path) -> None:
     report = reg.reload()
 
     loaded_names = {s.name for s in report.loaded}
-    assert loaded_names == {"valheim-mods", "hangar-dj"}
-    assert reg.get("valheim-mods") is not None
-    assert reg.get("vmods") is reg.get("valheim-mods")
+    assert loaded_names == {"server-rules", "hangar-dj"}
+    assert reg.get("server-rules") is not None
+    assert reg.get("srules") is reg.get("server-rules")
     assert reg.get("example-skip") is None
     assert reg.get("hidden") is None
     assert reg.get("escaped") is None
     assert reg.get("play") is None
     assert reg.get("skip") is None
     assert reg.get("skills") is None
+    assert reg.get("valheim-mods") is None
+    assert reg.get("vmods") is None
     assert reg.get("p") is None
     assert reg.get("s") is None
 
@@ -117,15 +121,16 @@ def test_skill_loader_security_invariants_and_caps(tmp_path: Path) -> None:
     # Legacy names map to v2 verbs; destructive commands are stripped by intersection
     assert hdj.allowed_commands == frozenset({"play", "np", "playlist"})
 
-    vmods = reg.get("valheim-mods")
-    assert vmods is not None
-    assert vmods.min_role == Role.MEMBER
-    assert vmods.declares_tools is True
-    assert vmods.allowed_commands == frozenset()
+    srules = reg.get("server-rules")
+    assert srules is not None
+    assert srules.min_role == Role.MEMBER
+    assert srules.declares_tools is True
+    assert srules.allowed_commands == frozenset()
 
     assert any("symlink-escape.md" in d for d in report.dropped)
     assert any("huge.md" in d for d in report.dropped)
     assert any("play.md" in d for d in report.dropped)
+    assert any("valheim-mods.md" in d for d in report.dropped)
 
 
 def test_skill_loader_total_byte_and_file_caps(tmp_path: Path) -> None:
@@ -157,13 +162,13 @@ def test_skill_loader_total_byte_and_file_caps(tmp_path: Path) -> None:
 async def test_runtime_skill_dispatch_rank_gating_reload_and_ask_context(tmp_path: Path) -> None:
     paths = _make_paths(tmp_path)
     skills_dir = paths.effective_skills_dir
-    (skills_dir / "valheim-mods.md").write_text(
+    (skills_dir / "server-rules.md").write_text(
         "---\n"
-        "name: valheim-mods\n"
-        "aliases: [vmods]\n"
+        "name: server-rules\n"
+        "aliases: [srules]\n"
         "tools: []\n"
         "---\n"
-        "Required mods: BepInExPack_Valheim, ValheimPlus.\n",
+        "Approved org policies and voice procedures.\n",
         encoding="utf-8",
     )
     (skills_dir / "intel-brief.md").write_text(
@@ -195,7 +200,7 @@ async def test_runtime_skill_dispatch_rank_gating_reload_and_ask_context(tmp_pat
             captured_requests.append(body)
             return httpx.Response(
                 200,
-                json={"choices": [{"message": {"content": "Installed Valheim mods: BepInEx + ValheimPlus."}}]},
+                json={"choices": [{"message": {"content": "Server rules: keep comms clear."}}]},
             )
         return httpx.Response(404)
 
@@ -206,8 +211,8 @@ async def test_runtime_skill_dispatch_rank_gating_reload_and_ask_context(tmp_pat
         analyst = Identity(source="ts_chat", uid="u-an", name="Analyst", web_role=Role.ANALYST)
         admin = Identity(source="ts_chat", uid="u-ad", name="Admin", web_role=Role.ADMIN)
 
-        # Guest denied !valheim-mods (fails closed to member)
-        res_guest = await runtime.router.dispatch_text("!valheim-mods", guest)
+        # Guest denied !server-rules (fails closed to member)
+        res_guest = await runtime.router.dispatch_text("!server-rules", guest)
         assert res_guest is not None and res_guest.ok is False and "Denied" in res_guest.reply
 
         # Default-deny preserved for nonexistent command
@@ -218,20 +223,22 @@ async def test_runtime_skill_dispatch_rank_gating_reload_and_ask_context(tmp_pat
         res_skip = await runtime.router.dispatch_text("!skip", admin)
         assert res_skip is not None and res_skip.ok is True and "Skipped" in res_skip.reply
 
-        # Member runs !valheim-mods -> Active Operator Skill injected, zero tools exposed (tools: [])
-        res_mem = await runtime.router.dispatch_text("!valheim-mods latest loader", member)
+        # Member runs !server-rules -> Active Operator Skill injected, zero tools exposed (tools: [])
+        res_mem = await runtime.router.dispatch_text("!server-rules latest rules", member)
         assert res_mem is not None and res_mem.ok is True
-        assert "BepInEx" in res_mem.reply
+        assert "Server rules" in res_mem.reply
         req0 = captured_requests[-1]
-        assert "[Active Operator Skill: !valheim-mods]" in req0["messages"][0]["content"]
+        assert "[Active Operator Skill: !server-rules]" in req0["messages"][0]["content"]
         assert "tools" not in req0
-        assert req0["messages"][-1]["content"] == "latest loader"
+        assert req0["messages"][-1]["content"] == "latest rules"
 
-        # Alias !vmods works and shares skill session memory, which !newchat clears
-        assert runtime.llm.memory.get("u-m:skill:valheim-mods")
+        # Alias !srules works and shares skill session memory, which !newchat clears
+        res_alias = await runtime.router.dispatch_text("!srules summary", member)
+        assert res_alias is not None and res_alias.ok is True
+        assert runtime.llm.memory.get("u-m:skill:server-rules")
         res_clear = await runtime.router.dispatch_text("!newchat", member)
         assert res_clear is not None and res_clear.ok is True
-        assert runtime.llm.memory.get("u-m:skill:valheim-mods") == []
+        assert runtime.llm.memory.get("u-m:skill:server-rules") == []
 
         # Analyst-only skill denies member and allows analyst
         res_mem_intel = await runtime.router.dispatch_text("!intel-brief check sector", member)
@@ -239,22 +246,22 @@ async def test_runtime_skill_dispatch_rank_gating_reload_and_ask_context(tmp_pat
         res_an_intel = await runtime.router.dispatch_text("!intel-brief check sector", analyst)
         assert res_an_intel is not None and res_an_intel.ok is True
 
-        # Command override allows overriding a skill's min_role (e.g. allow guest for !valheim-mods)
+        # Command override allows overriding a skill's min_role (e.g. allow guest for !server-rules)
         runtime.rights.settings = RightsSettings(
-            command_overrides={"valheim-mods": RightsRule(min_role="guest")}
+            command_overrides={"server-rules": RightsRule(min_role="guest")}
         )
-        res_guest_override = await runtime.router.dispatch_text("!valheim-mods", guest)
+        res_guest_override = await runtime.router.dispatch_text("!server-rules", guest)
         assert res_guest_override is not None and res_guest_override.ok is True
 
         # General !ask packs ONLY role-cleared skills (member never sees admin-audit)
-        await runtime.router.dispatch_text("!ask what mods do we run?", member)
+        await runtime.router.dispatch_text("!ask what are the server rules?", member)
         ask_sys = captured_requests[-1]["messages"][0]["content"]
-        assert "## !valheim-mods" in ask_sys
+        assert "## !server-rules" in ask_sys
         assert "## !admin-audit" not in ask_sys
 
         # !skills list / show / reload gating
         res_list_mem = await runtime.router.dispatch_text("!skills", member)
-        assert res_list_mem is not None and "!valheim-mods" in res_list_mem.reply
+        assert res_list_mem is not None and "!server-rules" in res_list_mem.reply
         assert "!admin-audit" not in res_list_mem.reply
 
         res_show_denied = await runtime.router.dispatch_text("!skills show admin-audit", member)
@@ -371,15 +378,18 @@ async def test_scoped_skill_disposer_enforces_tool_allowlist_and_max_steps(tmp_p
 def test_spoken_voice_skill_trigger_matching(tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path)
     skills_dir = runtime.paths.effective_skills_dir
-    (skills_dir / "valheim-mods.md").write_text(
-        "---\nname: valheim-mods\naliases: [vmods]\n---\nMods guide.\n",
+    (skills_dir / "server-rules.md").write_text(
+        "---\nname: server-rules\naliases: [srules]\n---\nRules guide.\n",
         encoding="utf-8",
     )
     runtime.skills.reload()
     try:
-        assert runtime.skills.match_voice_utterance("valheim mods") == "!valheim-mods"
-        assert runtime.skills.match_voice_utterance("valheim mods server ip please") == "!valheim-mods server ip please"
-        assert runtime.skills.match_voice_utterance("vmods latest") == "!valheim-mods latest"
+        assert runtime.skills.match_voice_utterance("server rules") == "!server-rules"
+        assert (
+            runtime.skills.match_voice_utterance("server rules channel ip please")
+            == "!server-rules channel ip please"
+        )
+        assert runtime.skills.match_voice_utterance("srules latest") == "!server-rules latest"
         assert runtime.skills.match_voice_utterance("random unrelated chatter") is None
     finally:
         runtime.db.close()
@@ -388,8 +398,8 @@ def test_spoken_voice_skill_trigger_matching(tmp_path: Path) -> None:
 def test_web_console_skills_health_diagnostics_and_reload(tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path)
     skills_dir = runtime.paths.effective_skills_dir
-    (skills_dir / "valheim-mods.md").write_text(
-        "---\nname: valheim-mods\n---\nApproved Thunderstore pack.\n",
+    (skills_dir / "server-rules.md").write_text(
+        "---\nname: server-rules\n---\nApproved org channel rules.\n",
         encoding="utf-8",
     )
     runtime.skills.reload()
@@ -412,7 +422,7 @@ def test_web_console_skills_health_diagnostics_and_reload(tmp_path: Path) -> Non
         diag = admin_client.get("/diagnostics")
         assert diag.status_code == 200
         assert "Operator Skills (1)" in diag.text
-        assert "valheim-mods" in diag.text
+        assert "server-rules" in diag.text
 
         m = re.search(r'"X-CSRF-Token":\s*"([^"]+)"', diag.text)
         assert m is not None

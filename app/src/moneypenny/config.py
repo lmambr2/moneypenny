@@ -232,6 +232,12 @@ class McpSettings(BaseModel):
     require_confirmation_for_high_impact: bool = True
 
 
+class ValheimSettings(BaseModel):
+    server_dir: str = ""
+    strata_url: str = ""
+    strata_model: str = ""
+
+
 class AppSettings(BaseModel):
     bot_nickname: str = "Moneypenny"
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
@@ -247,6 +253,7 @@ class AppSettings(BaseModel):
     economy: EconomySettings = Field(default_factory=EconomySettings)
     roast: RoastSettings = Field(default_factory=RoastSettings)
     mcp: McpSettings = Field(default_factory=McpSettings)
+    valheim: ValheimSettings = Field(default_factory=ValheimSettings)
 
 
 @dataclass(frozen=True, slots=True)
