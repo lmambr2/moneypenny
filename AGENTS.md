@@ -18,7 +18,7 @@ This file guides AI coding assistants working in this repo. Follow it unless the
 Fix bugs at the **owner** layer, not in a shim one level down.
 
 **Target architecture (x86_64 Linux Workstation `bigboi`, AMD GPU):**
-Two hardened user `systemd` processes communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/moneypenny/media.sock`, `0600`), plus host GPU inference (`Ollama` / `llama-server`) and one Podman Quadlet (`whisper-server`). Single-bot architecture.
+Two hardened user `systemd` processes communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/moneypenny/media.sock`, `0600`), plus host GPU inference (`Ollama` / `llama-server`) and decoupled resident STT (native `moneypenny-whisper.service`, Docker/Podman container, or any OpenAI `/v1/audio/transcriptions` endpoint). Single-bot architecture.
 
 ### A. Real-Time Media Appliance (Rust — `media/`)
 Binary: `moneypenny-media`. Owns everything with real-time 20 ms pacing or native TeamSpeak 6 UDP transport:
@@ -34,15 +34,16 @@ Package: `moneypenny`. Owns all control, AI, RAG, voice orchestration, ops scrib
 - **`db/`**: Single SQLite DB (`moneypenny.db`, WAL + FK, zero dynamic SQL f-strings — `json_each(?)` for IN filters) storing auth (Argon2id + transparent bcrypt upgrade from v1), music/playlists/ratings/blacklist, **hybrid `FTS5` BM25 + `Float16VectorCache` dense cosine RRF** with temporal validity (`valid_from` / `valid_until`) for Doctrine RAG, User Memory, and Temporal KG, Hangars/Work Orders/Terminal OCR Snapshots/Economy cache, Roast, and `migrate_v1.py`.
 - **`rights.py`, `control.py` & `skills.py`**: Default-deny rank gating (`guest < member < dj < analyst < admin`), **exact** Web<->TS nickname linking (never substring), deterministic `!command` parser (`"never put the model between a user and skip"`), `BrainDisposer` OpenAI `tools` loop, and `{data_dir}/skills/*.md` Operator Skills (`!<skill-name>`, `!skills [list|show|reload]`, frontmatter `name`/`aliases`/`min_role`/`tools`/`maxSteps`/`analyst`, canonical path containment, built-in shadowing guard).
 - **`music.py` & `radio.py`**: Local library scanner (canonical containment + `mutagen`), YouTube (`yt-dlp` canonical watch URLs), HTTP streams (async DNS + `allow_lan_streams` SSRF check), non-blocking `tidalapi`/Spotify resolvers, word-boundary `blocked_genres` enforcement, LRCLIB lyrics, contextual LLM + Camelot harmonic Radio Director + Bus B bumpers + Icecast output.
-- **`voice.py`**: Pluggable `VoiceEngine` protocol: `CascadedVoiceEngine` (512-sample buffered ONNX Silero VAD + resident GPU `whisper-server` HTTP client + SSE sentence-streamed resident `PiperVoice` CPU TTS to Bus B, zero subprocesses, operator-defined `user_aliases`) + `DuplexVoiceEngine` (RFC 6455 WebSocket full-duplex S2S client with `<200 ms` barge-in and `BrainDisposer` tool bridging).
-- **`brain.py`, `rag.py` & `ops.py`**: OpenAI-compatible `/v1` client (`Ollama` + `llama-server`, `num_ctx`, `cache_prompt`, SSE streaming, multimodal `vision_extract_json`, `BAAI/bge-large-en-v1.5` embeddings, `/rerank`), rank-filtered Doctrine store, Linux `inotify` `TS6_FILES_DIR` watcher, `OpsScribe` (`!op start/note/end` -> Typst PDF AARs), `TsHudSynchronizer`, and `auto_follow`/`idle_channel` presence autopilot.
-- **`economy.py`, `roast.py`, `mcp_server.py`**: 38-ore catalog, 6 refinery methods, Vision OCR Terminal Pricer (`economy_terminal_snapshots`), `!crew` Wing Planner, `Ship_List.md` hangar sync, Roast with per-user quote pruning + opt-out, 30-tool `/mcp` endpoint (constant-time Bearer auth + `NEEDS_CONFIRMATION` strictly on `kick`/`moveall`/`blacklist`).
+- **`voice.py`**: Pluggable `VoiceEngine` protocol: `CascadedVoiceEngine` (512-sample buffered ONNX Silero VAD + dual-protocol `WhisperServerClient` supporting `whisper.cpp` `/inference` and OpenAI `/v1/audio/transcriptions` + SSE sentence-streamed resident `PiperVoice` CPU TTS to Bus B, zero subprocesses, operator-defined `user_aliases`) + `DuplexVoiceEngine` (RFC 6455 WebSocket full-duplex S2S client with `<200 ms` barge-in and `BrainDisposer` tool bridging).
+- **`brain.py`, `rag.py` & `ops.py`**: OpenAI-compatible `/v1` client (`Ollama` + `llama-server`, `num_ctx`, `cache_prompt`, SSE streaming, multi-round `chat_with_tools`, multimodal `vision_extract_json`, `BAAI/bge-large-en-v1.5` embeddings, `/rerank`), rank-filtered Doctrine store, Linux `inotify` `TS6_FILES_DIR` watcher, `OpsScribe` (`!op start/note/end` -> Typst PDF AARs), `TsHudSynchronizer`, and `auto_follow`/`idle_channel` presence autopilot.
+- **`economy.py`, `roast.py`, `valheim.py`, `mcp_server.py`**: 38-ore catalog, 6 refinery methods, Vision OCR Terminal Pricer (`economy_terminal_snapshots`), `!crew` Wing Planner, `Ship_List.md` hangar sync, Roast with per-user quote pruning + opt-out, read-only Valheim dedicated server BepInEx inspector (`!valheim-mods` / `!vmods` + ECMA-335/PE/log inspection + Strata tool calling), and 30-tool `/mcp` endpoint (constant-time Bearer auth + `NEEDS_CONFIRMATION` strictly on `kick`/`moveall`/`blacklist`).
 - **`web/`**: FastAPI + Jinja2 + vendored HTMX 2.0.4 / SSE ext / Alpine.js 3.14.8 (108 KB total, zero CDN, zero build step), loopback-bound (`127.0.0.1:3000`), live `/api/audio/stream` browser monitor, file uploads, and full settings/rights editors.
 
 ### C. Deployment (`deploy/`)
-- `deploy/systemd/moneypenny-media.service` & `moneypenny-app.service` — hardened user systemd units.
-- `deploy/quadlets/whisper-server.container` & `whisper-server.Containerfile` — Podman Quadlet running `whisper-server` (`ggml-large-v3-turbo.bin`, `GroupAdd=keep-groups`, no `:Z`) directly on AMD Vulkan (`renderD129` compute card only, never `renderD128`).
-- `deploy/deploy-server.sh` — deploys locally on `bigboi` (or optional `DEPLOY_HOST` via SSH): pull -> `cargo build --release` -> `uv sync --frozen --all-extras` -> reload/restart systemd + Quadlet -> post-deploy assertions. If running over SSH to a `fish` shell host, remote commands are wrapped in `bash -lc`.
+- `deploy/systemd/moneypenny-media.service`, `moneypenny-app.service`, & optional `moneypenny-whisper.service` — hardened user systemd units (`*.service.d/override.conf` for host-specific mounts/ordering).
+- `scripts/build-whisper-server.sh` — portable native `whisper-server` builder (auto-detects CUDA, Vulkan, or CPU).
+- `deploy/quadlets/whisper-server.container` & `whisper-server.Containerfile` — opt-in container / Podman Quadlet STT recipe (`GroupAdd=keep-groups`, no `:Z`, `renderD129` compute card only on dual-GPU AMD hosts).
+- `deploy/deploy-server.sh` — deploys `moneypenny-media` + `moneypenny-app` locally on `bigboi` (or optional `DEPLOY_HOST` via SSH) while preserving existing `~/.config/systemd/user/*.service` units (`--install-units` to overwrite, `--app-only`, `--with-native-stt`, `--with-quadlet-stt`).
 
 **Hard rule:** Never commit real doctrine / RAG corpus or live operator skills into the public repo. Runtime corpus and skills live in `data/doctrine/` and `data/skills/` (gitignored). Public repo holds only templates under `docs/examples/doctrine/*.example.md` and `docs/examples/skills/*.example.md`.
 
@@ -50,7 +51,7 @@ Package: `moneypenny`. Owns all control, AI, RAG, voice orchestration, ops scrib
 
 ## Known Bad Patterns (Do Not Reintroduce)
 
-- Never run `whisper-cli` or `piper` via per-utterance `subprocess.run` — use resident `whisper-server` (Quadlet) and resident in-process `PiperVoice`.
+- Never run `whisper-cli` or `piper` via per-utterance `subprocess.run` — use resident `whisper-server` (native `moneypenny-whisper.service`, Docker/Podman, or OpenAI `/v1/audio/transcriptions`) and resident in-process `PiperVoice`.
 - Never share one Opus decoder across speakers — keep `SpeakerDecoderPool` (`HashMap<i32, SpeakerState>`) in `media/src/audio/rx_pool.rs`.
 - Never hard-pause music on voice wake — smoothly duck Rust Mixer Bus A (`set_duck`) and mix TTS/bumpers on Bus B.
 - Never allow bare `"play"` without a title from voice STT or hardcode English-word STT alias tables in source (`voice.py`; only operator-configured `voice.user_aliases` are permitted).

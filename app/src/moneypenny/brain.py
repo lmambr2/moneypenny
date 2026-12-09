@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -286,6 +286,133 @@ class LlmClient:
             except Exception as exc:
                 last_err = str(exc)
                 log.warning("LLM target %s (%s) failed: %s", base, model, exc)
+
+        return f"Unable to reach LLM backend ({last_err})."
+
+    async def chat_with_tools(
+        self,
+        prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        tool_executor: Callable[[str, dict[str, Any]], Awaitable[str]],
+        system_prompt: str = "",
+        target_url: str = "",
+        target_model: str = "",
+        require_first_tool: bool = False,
+        max_rounds: int = 3,
+        max_tokens: int = 2048,
+        temperature: float = 0.1,
+    ) -> str:
+        """Run a multi-round OpenAI tool-calling loop against a dedicated or configured target."""
+        if not self.settings.enabled and not target_url.strip():
+            return "Unable to reach LLM backend (AI assistant is disabled in settings)."
+
+        messages: list[dict[str, Any]] = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt.strip()})
+        messages.append({"role": "user", "content": prompt})
+
+        targets: list[tuple[str, str]] = []
+        if target_url.strip():
+            targets.append((target_url.strip(), target_model.strip() or self.settings.primary_model))
+        for candidate in self._targets(analyst=False):
+            if candidate not in targets:
+                targets.append(candidate)
+
+        rounds_cap = max(1, min(8, max_rounds))
+        last_err = "No LLM endpoint configured."
+        for raw_url, model in targets:
+            base = self._base_v1(raw_url)
+            if not base or not model:
+                continue
+            conv_msgs = list(messages)
+            failed_target = False
+            called_any_tool = False
+            for round_idx in range(rounds_cap):
+                payload = self._build_payload(raw_url, model, conv_msgs, tools=tools or None)
+                payload["max_tokens"] = max_tokens
+                payload["temperature"] = temperature
+                if tools and round_idx == 0 and require_first_tool:
+                    payload["tool_choice"] = "required"
+                try:
+                    res = await self._client.post(f"{base}/chat/completions", headers=self._headers(), json=payload)
+                    if res.status_code == 400 and payload.get("tool_choice") == "required":
+                        payload["tool_choice"] = "auto"
+                        res = await self._client.post(
+                            f"{base}/chat/completions", headers=self._headers(), json=payload
+                        )
+                    if res.status_code != 200:
+                        last_err = f"HTTP {res.status_code} from {base}"
+                        failed_target = True
+                        break
+                    choices = res.json().get("choices") or []
+                    if not choices:
+                        last_err = f"Empty choices from {base}"
+                        failed_target = True
+                        break
+                    msg = choices[0].get("message") or {}
+                    tool_calls = msg.get("tool_calls") or []
+                    if tool_calls and tools:
+                        called_any_tool = True
+                        conv_msgs.append(msg)
+                        for idx, tc in enumerate(tool_calls[:8]):
+                            tc_id = str(tc.get("id") or f"call_{round_idx}_{idx}")
+                            fn = tc.get("function") or {}
+                            fn_name = str(fn.get("name") or "")
+                            raw_args = fn.get("arguments")
+                            if isinstance(raw_args, dict):
+                                parsed_args: dict[str, Any] = raw_args
+                            else:
+                                arg_text = str(raw_args or "{}").strip()
+                                try:
+                                    loaded = json.loads(arg_text) if arg_text else {}
+                                    parsed_args = loaded if isinstance(loaded, dict) else {}
+                                except json.JSONDecodeError:
+                                    parsed_args = {}
+                            tool_output = await tool_executor(fn_name, parsed_args)
+                            conv_msgs.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc_id,
+                                    "name": fn_name,
+                                    "content": tool_output,
+                                }
+                            )
+                        continue
+                    if require_first_tool and not called_any_tool:
+                        last_err = f"Model at {base} did not invoke a required tool"
+                        failed_target = True
+                        break
+                    content = str(msg.get("content") or "").strip()
+                    if content:
+                        return content
+                    last_err = f"Empty response content from {base}"
+                    failed_target = True
+                    break
+                except Exception as exc:
+                    last_err = str(exc)
+                    log.warning("Tool LLM target %s (%s) failed: %s", base, model, exc)
+                    failed_target = True
+                    break
+
+            if not failed_target:
+                final_payload = self._build_payload(raw_url, model, conv_msgs, tools=None)
+                final_payload["max_tokens"] = max_tokens
+                final_payload["temperature"] = temperature
+                try:
+                    f_res = await self._client.post(
+                        f"{base}/chat/completions", headers=self._headers(), json=final_payload
+                    )
+                    if f_res.status_code == 200:
+                        f_choices = f_res.json().get("choices") or []
+                        if f_choices:
+                            final_text = str((f_choices[0].get("message") or {}).get("content") or "").strip()
+                            if final_text:
+                                return final_text
+                    last_err = f"Final synthesis returned HTTP {f_res.status_code} from {base}"
+                except Exception as exc:
+                    last_err = str(exc)
+                    log.warning("Tool LLM synthesis %s (%s) failed: %s", base, model, exc)
 
         return f"Unable to reach LLM backend ({last_err})."
 

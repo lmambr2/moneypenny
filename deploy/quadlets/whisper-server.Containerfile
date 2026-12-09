@@ -34,4 +34,4 @@ RUN ldconfig
 
 EXPOSE 9000
 ENTRYPOINT ["/usr/local/bin/whisper-server"]
-CMD ["--host", "0.0.0.0", "--port", "9000", "--model", "/models/ggml-medium.en.bin"]
+CMD ["--host", "0.0.0.0", "--port", "9000", "--model", "/models/ggml-large-v3-turbo.bin"]

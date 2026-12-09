@@ -957,6 +957,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             updated.voice.mode = str(form.get("voice_mode"))  # type: ignore[assignment]
         if "voice_whisper_url" in form and str(form.get("voice_whisper_url")).strip():
             updated.voice.whisper_url = str(form.get("voice_whisper_url")).strip()
+        if "voice_whisper_model" in form:
+            updated.voice.whisper_model = str(form.get("voice_whisper_model") or "").strip()
         if "voice_duplex_ws_url" in form and str(form.get("voice_duplex_ws_url")).strip():
             updated.voice.duplex_ws_url = str(form.get("voice_duplex_ws_url")).strip()
         if "voice_duck_volume" in form and str(form.get("voice_duck_volume")).strip():
@@ -966,6 +968,12 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         updated.voice.stream_tts = _chk("voice_stream_tts", updated.voice.stream_tts)
         if "voice_user_aliases" in form:
             updated.voice.user_aliases = _parse_user_aliases_text(str(form.get("voice_user_aliases") or ""))
+        if "valheim_server_dir" in form:
+            updated.valheim.server_dir = str(form.get("valheim_server_dir") or "").strip()
+        if "valheim_strata_url" in form:
+            updated.valheim.strata_url = str(form.get("valheim_strata_url") or "").strip()
+        if "valheim_strata_model" in form:
+            updated.valheim.strata_model = str(form.get("valheim_strata_model") or "").strip()
 
         # Music & Radio
         if "music_blocked_genres" in form:

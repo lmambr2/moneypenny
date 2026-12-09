@@ -31,7 +31,7 @@ During org operations, Colonel Moneypenny passively taps per-speaker Whisper tra
 ## 3. Cascaded & Full-Duplex Voice Modes
 
 Configure under **Settings -> Voice Pipeline** or via `!voice <off|cascaded|duplex>`:
-- **`cascaded` (Default):** Per-speaker 512-sample rolling buffer -> ONNX Silero VAD -> resident Vulkan `whisper-server` (`max_utterance_sec=45.0`) -> wake-word guard (`moneypenny`, `penny`, `colonel`) -> deterministic transport command OR SSE sentence-streamed LLM tokens into resident `PiperVoice` on Mixer Bus B while Bus A music smoothly cosine-ducks.
+- **`cascaded` (Default):** Per-speaker 512-sample rolling buffer -> ONNX Silero VAD -> resident STT HTTP client supporting both `whisper.cpp` (`/inference`) and OpenAI `/v1/audio/transcriptions` (`max_utterance_sec=45.0`, optional `voice.whisper_model` + `STT_API_KEY`) -> wake-word guard (`moneypenny`, `penny`, `colonel`) -> deterministic transport command OR SSE sentence-streamed LLM tokens into resident `PiperVoice` on Mixer Bus B while Bus A music smoothly cosine-ducks.
 - **`duplex`:** Connects to a local full-duplex S2S WebSocket endpoint (`voice.duplex_ws_url`), streaming 16 kHz RX PCM frames, playing TX PCM on Bus B with `<200 ms` barge-in (`flush_voice`), and routing model tool calls through `BrainDisposer`.
 - **Operator Voice Macros (`voice.user_aliases`):** Optional `phrase = !command` mappings editable in Settings (never hardcoded in source).
 

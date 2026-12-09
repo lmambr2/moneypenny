@@ -1,6 +1,8 @@
-# Podman Quadlet for resident Vulkan whisper-server on `bigboi` workstation.
-# Install to: ~/.config/containers/systemd/whisper-server.container
-# Then run:   systemctl --user daemon-reload && systemctl --user restart whisper-server.service
+# Opt-in container / Podman Quadlet recipe for resident Vulkan whisper-server.
+# Native hosts can use deploy/systemd/moneypenny-whisper.service instead (`--with-native-stt`).
+# Docker hosts can build from whisper-server.Containerfile and run on port 9000.
+# Quadlet install (Podman): ~/.config/containers/systemd/whisper-server.container
+# Or via deploy script:     ./deploy/deploy-server.sh --with-quadlet-stt
 
 [Unit]
 Description=Moneypenny v2 Resident GPU Whisper Server (Vulkan)

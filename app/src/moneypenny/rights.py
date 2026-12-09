@@ -77,6 +77,7 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "newchat": Role.MEMBER,
     "doctrine": Role.MEMBER,
     "skills": Role.MEMBER,
+    "valheim-mods": Role.MEMBER,
     # Music / DJ transport
     "play": Role.DJ,
     "add": Role.DJ,

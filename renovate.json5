@@ -27,7 +27,7 @@
       "groupName": "rust media dependencies"
     },
     {
-      "matchManagers": ["pep621", "uv"],
+      "matchManagers": ["pep621"],
       "matchFileNames": ["app/**"],
       "groupName": "python app dependencies"
     },

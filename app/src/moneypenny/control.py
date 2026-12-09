@@ -31,6 +31,9 @@ ALIASES: dict[str, str] = {
     "intel": "analyst",
     "reset": "newchat",
     "h": "help",
+    "valheim": "valheim-mods",
+    "vmods": "valheim-mods",
+    "valheimmods": "valheim-mods",
 }
 
 
@@ -141,6 +144,7 @@ LLM_PROPOSABLE_COMMANDS: set[str] = {
     "ships",
     "crew",
     "doctrine",
+    "valheim-mods",
 }
 
 
