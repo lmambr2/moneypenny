@@ -25,6 +25,14 @@ from moneypenny.ipc_client import MediaIpcClient
 
 log = logging.getLogger(__name__)
 
+
+def _fs_text(value: str) -> str:
+    """Turn filesystem surrogate escapes (cp1252 bytes) into real Unicode."""
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        return value.encode("utf-8", "surrogateescape").decode("cp1252")
+    return value
+
+
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".opus", ".ogg", ".m4a", ".wav", ".aac", ".webm"}
 _BLOCKED_HOSTS = {
     "localhost",
@@ -212,16 +220,18 @@ class LocalLibrary:
             except (OSError, ValueError):
                 continue
             title, artist, album, genre, dur = self._read_tags(resolved)
-            key = f"local:{rel.as_posix()}"
+            # Linux names from Windows rips are often cp1252. Python exposes the
+            # raw bytes as lone surrogates, and sqlite then aborts the whole ! command.
+            key = f"local:{_fs_text(rel.as_posix())}"
             found.append(
                 Track(
                     track_key=key,
                     platform="local",
-                    source=str(resolved),
-                    title=title or resolved.stem,
-                    artist=artist,
-                    album=album,
-                    genre=genre,
+                    source=_fs_text(str(resolved)),
+                    title=_fs_text(title or resolved.stem),
+                    artist=_fs_text(artist),
+                    album=_fs_text(album),
+                    genre=_fs_text(genre),
                     duration_sec=dur,
                 )
             )
