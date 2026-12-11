@@ -316,10 +316,14 @@ class AppRuntime:
                 server_groups=groups,
             )
             self.events.publish("activity", {"kind": source, "msg": f"{invoker_name}: {body[:160]}"})
+            if body.startswith("!"):
+                log.info("ts command %s from %s", body.split(None, 1)[0][:40], invoker_name)
             res = await self.router.dispatch_text(body, ident)
             if res is not None:
                 target = "client" if etype == "ts_poke" else "channel"
-                await self.ipc.send_chat(res.reply, target=target, target_id=invoker_id)
+                sent = await self.ipc.send_chat(res.reply, target=target, target_id=invoker_id)
+                if not sent:
+                    log.warning("ts reply was not written to media (%s)", body.split(None, 1)[0][:40])
                 self.events.publish("activity", {"kind": "reply", "msg": f"-> {res.reply[:160]}"})
             elif etype == "ts_chat":
                 self.roast.maybe_capture(invoker_uid, invoker_name, body)
@@ -341,6 +345,8 @@ class AppRuntime:
             await self._maybe_autofollow()
         elif etype == "ts_disconnected":
             self.events.publish("activity", {"kind": etype, "msg": str(ev.get("reason") or "disconnected")})
+        elif etype == "error":
+            log.warning("media error: %s", ev.get("message"))
 
     async def _on_rx_voice(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
         await self.voice.push_rx_pcm(speaker_id, dtx, pcm_16k)
