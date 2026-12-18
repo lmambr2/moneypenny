@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.26"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -11,26 +11,26 @@ license = { text = "MIT" }
 dependencies = [
     "argon2-cffi>=25.1.0",
     "bcrypt>=5.1.0",
-    "fastapi>=0.165.2",
+    "fastapi>=0.168.3",
     "httpx>=0.29.0",
     "jinja2>=3.1.6",
     "mcp>=2.3.0",
     "mutagen>=1.48.1",
     "numpy>=2.5.5",
     "pydantic>=2.14.4",
-    "python-multipart>=0.0.34",
-    "pyyaml>=6.0.2",
-    "uvicorn>=0.55.0",
+    "python-multipart>=0.0.37",
+    "pyyaml>=6.0.5",
+    "uvicorn>=0.58.0",
 ]
 
 [project.optional-dependencies]
 voice = [
     "onnxruntime>=1.32.0",
-    "piper-tts>=1.9.0",
+    "piper-tts>=1.9.2",
 ]
 streams = [
-    "tidalapi>=0.8.11",
-    "yt-dlp>=2026.12.6",
+    "tidalapi>=0.9.0",
+    "yt-dlp>=2026.12.12",
 ]
 dev = [
     "pytest>=9.2.0",
