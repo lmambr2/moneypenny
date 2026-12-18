@@ -34,6 +34,10 @@
     {
       "matchManagers": ["github-actions"],
       "groupName": "github actions"
+    },
+    {
+      "matchDatasources": ["python-version"],
+      "enabled": false
     }
   ]
 }
