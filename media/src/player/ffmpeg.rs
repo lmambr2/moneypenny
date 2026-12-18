@@ -338,6 +338,38 @@ pub fn is_ytdlp_media_url(input: &str) -> bool {
     is_youtube_watch_url(input) || is_x_twitter_media_url(input) || is_bandcamp_media_url(input)
 }
 
+/// True when `input` targets a known `yt-dlp` webpage host (YouTube, X/Twitter,
+/// `t.co`, `amp.twimg.com`, or Bandcamp) — regardless of whether its path/port is
+/// a valid media URL. Direct CDN hosts such as `video.twimg.com` return `false`.
+pub fn is_ytdlp_host_url(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Ok(u) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = u
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    let matches_domain = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    matches_domain("youtube.com")
+        || host == "youtu.be"
+        || matches_domain("youtube-nocookie.com")
+        || matches_domain("x.com")
+        || matches_domain("twitter.com")
+        || matches_domain("t.co")
+        || host == "amp.twimg.com"
+        || matches_domain("bandcamp.com")
+}
+
 /// Decode a yt-dlp stdout pipe. `-ss` is after `-i` because a pipe cannot seek.
 pub fn build_ffmpeg_pipe_args(
     seek_seconds: f64,
@@ -513,6 +545,15 @@ mod tests {
             "https://artist.bandcamp.com/track/some-song"
         ));
         assert!(!is_ytdlp_media_url("https://example.com/audio.mp3"));
+
+        assert!(is_ytdlp_host_url("https://x.com/home"));
+        assert!(is_ytdlp_host_url("https://x.com:8080/user/status/123"));
+        assert!(is_ytdlp_host_url("https://www.youtube.com/feed"));
+        assert!(is_ytdlp_host_url("https://bandcamp.com/discover"));
+        assert!(!is_ytdlp_host_url(
+            "https://video.twimg.com/ext_tw_video/123/clip.mp4"
+        ));
+        assert!(!is_ytdlp_host_url("https://example.com/audio.mp3"));
     }
 
     #[test]

@@ -19,7 +19,8 @@ use crate::audio::PCM_FRAME_BYTES;
 use crate::audio::mixer::{AudioMixer, MixerConfig, MixerStats};
 use crate::player::ffmpeg::{
     StallAction, StallCheckInput, build_ffmpeg_args, build_ffmpeg_pipe_args, classify_stall,
-    decide_stall_action, is_ytdlp_media_url, mid_track_stall_attempts, stall_action_for_url,
+    decide_stall_action, is_ytdlp_host_url, is_ytdlp_media_url, mid_track_stall_attempts,
+    stall_action_for_url,
 };
 use crate::player::url_guard::{is_configured_librespot_url, resolve_safe_playback_url_async};
 
@@ -136,6 +137,9 @@ impl MediaEngine {
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             if is_configured_librespot_url(trimmed) || is_ytdlp_media_url(trimmed) {
                 return Ok(trimmed.to_string());
+            }
+            if is_ytdlp_host_url(trimmed) {
+                return Err("unsupported media URL on yt-dlp host".into());
             }
             return resolve_safe_playback_url_async(trimmed)
                 .await
