@@ -180,6 +180,7 @@ class RadioSettings(BaseModel):
 class HudSettings(BaseModel):
     enabled: bool = True
     update_client_description: bool = True
+    announce_now_playing: bool = True
     hud_channel_id: int = Field(default=0, ge=0)
     min_interval_sec: float = Field(default=10.0, ge=2.0, le=300.0)
 

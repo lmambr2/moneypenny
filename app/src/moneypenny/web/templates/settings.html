@@ -209,6 +209,7 @@
         <label class="row"><input type="checkbox" name="auto_follow" {{ 'checked' if cfg.auto_follow else '' }} style="width:auto"> Auto-Follow Crowd</label>
         <label class="row"><input type="checkbox" name="hud_enabled" {{ 'checked' if cfg.hud.enabled else '' }} style="width:auto"> Live TS HUD</label>
         <label class="row"><input type="checkbox" name="hud_update_client_description" {{ 'checked' if cfg.hud.update_client_description else '' }} style="width:auto"> HUD Client Desc</label>
+        <label class="row"><input type="checkbox" name="hud_announce_now_playing" {{ 'checked' if cfg.hud.announce_now_playing else '' }} style="width:auto"> Now Playing chat</label>
         <label class="row"><input type="checkbox" name="llm_enabled" {{ 'checked' if cfg.llm.enabled else '' }} style="width:auto"> LLM Enabled</label>
         <label class="row"><input type="checkbox" name="llm_analyst_enabled" {{ 'checked' if cfg.llm.analyst_enabled else '' }} style="width:auto"> 31B Analyst</label>
         <label class="row"><input type="checkbox" name="llm_cache_prompt" {{ 'checked' if cfg.llm.cache_prompt else '' }} style="width:auto"> KV Prefix Cache</label>

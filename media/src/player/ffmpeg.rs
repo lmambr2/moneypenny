@@ -210,11 +210,164 @@ pub fn is_youtube_watch_url(input: &str) -> bool {
             if let Some(id) = u.path().strip_prefix("/shorts/") {
                 return valid_id(id.trim_matches('/'));
             }
+            if let Some(id) = u.path().strip_prefix("/live/") {
+                return valid_id(id.trim_matches('/'));
+            }
             false
         }
         "youtu.be" => valid_id(u.path().trim_matches('/')),
         _ => false,
     }
+}
+
+fn parse_standard_http_url(input: &str) -> Option<(reqwest::Url, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let u = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(u.scheme(), "http" | "https")
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.port().is_some()
+    {
+        return None;
+    }
+    let host = u
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((u, host))
+}
+
+/// Strict hostname + path validator for X/Twitter media URLs piped via `yt-dlp`.
+pub fn is_x_twitter_media_url(input: &str) -> bool {
+    let Some((u, host)) = parse_standard_http_url(input) else {
+        return false;
+    };
+    let valid_digits = |s: &str| (1..=25).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit());
+    let valid_handle = |s: &str| {
+        (1..=30).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let valid_slug = |s: &str| {
+        (1..=40).contains(&s.len())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    let trimmed_path = u.path().trim_matches('/');
+    let segs: Vec<&str> = if trimmed_path.is_empty() {
+        Vec::new()
+    } else {
+        trimmed_path.split('/').collect()
+    };
+
+    match host.as_str() {
+        "x.com"
+        | "www.x.com"
+        | "mobile.x.com"
+        | "m.x.com"
+        | "twitter.com"
+        | "www.twitter.com"
+        | "mobile.twitter.com"
+        | "m.twitter.com" => match segs.as_slice() {
+            [user, "status", id] => valid_handle(user) && valid_digits(id),
+            [user, "status", id, kind, idx] => {
+                valid_handle(user)
+                    && valid_digits(id)
+                    && matches!(*kind, "video" | "photo")
+                    && valid_digits(idx)
+            }
+            ["i", "web", "status", id] => valid_digits(id),
+            ["i", "web", "status", id, kind, idx] => {
+                valid_digits(id) && matches!(*kind, "video" | "photo") && valid_digits(idx)
+            }
+            ["statuses", id] => valid_digits(id),
+            ["i", "broadcasts", id] | ["i", "spaces", id] => valid_slug(id),
+            ["i", "videos", id]
+            | ["i", "videos", "tweet", id]
+            | ["i", "cards", "tfw", "v1", id] => valid_digits(id),
+            _ => false,
+        },
+        "amp.twimg.com" => matches!(segs.as_slice(), ["v", id] if valid_slug(id)),
+        "t.co" | "www.t.co" => matches!(
+            segs.as_slice(),
+            [code] if (1..=24).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric())
+        ),
+        _ => false,
+    }
+}
+
+/// Strict hostname + path validator for Bandcamp track/album URLs piped via `yt-dlp`.
+pub fn is_bandcamp_media_url(input: &str) -> bool {
+    let Some((u, host)) = parse_standard_http_url(input) else {
+        return false;
+    };
+    let valid_host = host == "bandcamp.com"
+        || host
+            .strip_suffix(".bandcamp.com")
+            .is_some_and(|sub| {
+                (1..=63).contains(&sub.len())
+                    && !sub.starts_with('-')
+                    && !sub.ends_with('-')
+                    && sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+    if !valid_host {
+        return false;
+    }
+    let trimmed_path = u.path().trim_matches('/');
+    let segs: Vec<&str> = if trimmed_path.is_empty() {
+        Vec::new()
+    } else {
+        trimmed_path.split('/').collect()
+    };
+    matches!(
+        segs.as_slice(),
+        [kind, slug]
+            if matches!(*kind, "track" | "album")
+                && (1..=120).contains(&slug.len())
+                && !slug.starts_with('-')
+                && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    )
+}
+
+/// Any media page URL that should be streamed via `yt-dlp -> ffmpeg` pipe.
+pub fn is_ytdlp_media_url(input: &str) -> bool {
+    is_youtube_watch_url(input) || is_x_twitter_media_url(input) || is_bandcamp_media_url(input)
+}
+
+/// True when `input` targets a known `yt-dlp` webpage host (YouTube, X/Twitter,
+/// `t.co`, `amp.twimg.com`, or Bandcamp) — regardless of whether its path/port is
+/// a valid media URL. Direct CDN hosts such as `video.twimg.com` return `false`.
+pub fn is_ytdlp_host_url(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Ok(u) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = u
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    let matches_domain = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    matches_domain("youtube.com")
+        || host == "youtu.be"
+        || matches_domain("youtube-nocookie.com")
+        || matches_domain("x.com")
+        || matches_domain("twitter.com")
+        || matches_domain("t.co")
+        || host == "amp.twimg.com"
+        || matches_domain("bandcamp.com")
 }
 
 /// Decode a yt-dlp stdout pipe. `-ss` is after `-i` because a pipe cannot seek.
@@ -323,12 +476,84 @@ mod tests {
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         ));
         assert!(is_youtube_watch_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(is_youtube_watch_url(
+            "https://www.youtube.com/live/dQw4w9WgXcQ"
+        ));
         assert!(!is_youtube_watch_url(
             "https://evil-youtube.com/watch?v=dQw4w9WgXcQ"
         ));
         assert!(!is_youtube_watch_url(
             "https://www.youtube.com/watch?v=--exec=rm"
         ));
+    }
+
+    #[test]
+    fn x_twitter_and_bandcamp_url_validators_strict() {
+        assert!(is_x_twitter_media_url(
+            "https://x.com/mariachong/status/2133750658230878334"
+        ));
+        assert!(is_x_twitter_media_url(
+            "https://x.com/i/status/2133750658230878334"
+        ));
+        assert!(is_x_twitter_media_url(
+            "https://twitter.com/i/web/status/2133750658230878334/video/1"
+        ));
+        assert!(is_x_twitter_media_url(
+            "https://mobile.x.com/user_1/status/1790637656616943991/video/2"
+        ));
+        assert!(is_x_twitter_media_url("https://x.com/i/broadcasts/1yNGaQLWpejGj"));
+        assert!(is_x_twitter_media_url("https://x.com/i/spaces/1lPJqmBeeNAJb"));
+        assert!(is_x_twitter_media_url("https://t.co/abc123XYZ"));
+        assert!(is_x_twitter_media_url(
+            "https://amp.twimg.com/v/0ba0c3c7-0af3-4c0a-bed5-7efd1ffa2951"
+        ));
+
+        assert!(!is_x_twitter_media_url(
+            "https://evil-x.com/user/status/123456"
+        ));
+        assert!(!is_x_twitter_media_url(
+            "https://x.com:8080/user/status/123456"
+        ));
+        assert!(!is_x_twitter_media_url(
+            "https://x.com@127.0.0.1/user/status/123456"
+        ));
+        assert!(!is_x_twitter_media_url("https://x.com/home"));
+        assert!(!is_x_twitter_media_url(
+            "https://x.com/user/status/--exec=rm"
+        ));
+        assert!(!is_x_twitter_media_url("file:///etc/passwd"));
+        assert!(!is_x_twitter_media_url(
+            "ftp://x.com/user/status/123456"
+        ));
+
+        assert!(is_bandcamp_media_url(
+            "https://artist.bandcamp.com/track/some-song"
+        ));
+        assert!(is_bandcamp_media_url(
+            "https://artist.bandcamp.com/album/some-album"
+        ));
+        assert!(!is_bandcamp_media_url("https://evil-bandcamp.com/track/x"));
+        assert!(!is_bandcamp_media_url("https://bandcamp.com/discover"));
+
+        assert!(is_ytdlp_media_url(
+            "https://x.com/i/status/2133750658230878334"
+        ));
+        assert!(is_ytdlp_media_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(is_ytdlp_media_url(
+            "https://artist.bandcamp.com/track/some-song"
+        ));
+        assert!(!is_ytdlp_media_url("https://example.com/audio.mp3"));
+
+        assert!(is_ytdlp_host_url("https://x.com/home"));
+        assert!(is_ytdlp_host_url("https://x.com:8080/user/status/123"));
+        assert!(is_ytdlp_host_url("https://www.youtube.com/feed"));
+        assert!(is_ytdlp_host_url("https://bandcamp.com/discover"));
+        assert!(!is_ytdlp_host_url(
+            "https://video.twimg.com/ext_tw_video/123/clip.mp4"
+        ));
+        assert!(!is_ytdlp_host_url("https://example.com/audio.mp3"));
     }
 
     #[test]

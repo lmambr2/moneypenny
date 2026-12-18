@@ -915,6 +915,9 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         updated.hud.update_client_description = _chk(
             "hud_update_client_description", updated.hud.update_client_description
         )
+        updated.hud.announce_now_playing = _chk(
+            "hud_announce_now_playing", updated.hud.announce_now_playing
+        )
         if "hud_channel_id" in form and str(form.get("hud_channel_id")).strip():
             updated.hud.hud_channel_id = max(0, int(float(str(form.get("hud_channel_id")))))
 
