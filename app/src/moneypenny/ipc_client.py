@@ -22,6 +22,25 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+
+def strip_lone_surrogates(value: Any) -> Any:
+    """Drop lone UTF-16 surrogates so sqlite and UTF-8 logs can hold the value.
+
+    TeamSpeak and model JSON can carry ``\\uD800``-``\\uDFFF`` escapes. Python
+    keeps those as surrogate code points, then sqlite3 and ``str.encode('utf-8')``
+    raise and the chat command never replies.
+    """
+    if isinstance(value, str):
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            return value.encode("utf-8", "replace").decode("utf-8")
+        return value
+    if isinstance(value, list):
+        return [strip_lone_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): strip_lone_surrogates(item) for key, item in value.items()}
+    return value
+
+
 FRAME_CONTROL_JSON = 0x01
 FRAME_RX_VOICE_PCM = 0x02
 FRAME_TX_VOICE_PCM = 0x03
@@ -174,7 +193,8 @@ class MediaIpcClient:
             try:
                 await cb(ev)
             except Exception as exc:
-                log.warning("IPC event handler failed (%s): %s", ev.get("event"), exc)
+                safe = str(exc).encode("utf-8", "backslashreplace").decode("ascii")
+                log.warning("IPC event handler failed (%s): %s", ev.get("event"), safe, exc_info=True)
 
         task = asyncio.create_task(_runner())
         self._bg_event_tasks.add(task)
@@ -188,7 +208,7 @@ class MediaIpcClient:
                 return
             kind, payload = frame
             if kind == FRAME_CONTROL_JSON:
-                ev = json.loads(payload.decode("utf-8"))
+                ev = strip_lone_surrogates(json.loads(payload.decode("utf-8")))
                 self._handle_control_event(ev)
             elif kind == FRAME_RX_VOICE_PCM and len(payload) >= 5:
                 speaker_id, dtx_flag = struct.unpack(">iB", payload[:5])
