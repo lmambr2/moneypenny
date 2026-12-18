@@ -19,7 +19,7 @@ use crate::audio::PCM_FRAME_BYTES;
 use crate::audio::mixer::{AudioMixer, MixerConfig, MixerStats};
 use crate::player::ffmpeg::{
     StallAction, StallCheckInput, build_ffmpeg_args, build_ffmpeg_pipe_args, classify_stall,
-    decide_stall_action, is_youtube_watch_url, mid_track_stall_attempts, stall_action_for_url,
+    decide_stall_action, is_ytdlp_media_url, mid_track_stall_attempts, stall_action_for_url,
 };
 use crate::player::url_guard::{is_configured_librespot_url, resolve_safe_playback_url_async};
 
@@ -74,6 +74,22 @@ pub struct MediaEngine {
     icecast_tx: broadcast::Sender<Vec<u8>>,
 }
 
+fn ytdlp_cookies_file() -> Option<PathBuf> {
+    let raw = std::env::var("YTDLP_COOKIES_FILE").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    path.is_file().then_some(path)
+}
+
+fn cleanup_tmp_dir(dir: &Option<PathBuf>) {
+    if let Some(d) = dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 impl MediaEngine {
     pub fn new(
         allowed_roots: Vec<PathBuf>,
@@ -118,7 +134,7 @@ impl MediaEngine {
             return Err("empty playback source".into());
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            if is_configured_librespot_url(trimmed) || is_youtube_watch_url(trimmed) {
+            if is_configured_librespot_url(trimmed) || is_ytdlp_media_url(trimmed) {
                 return Ok(trimmed.to_string());
             }
             return resolve_safe_playback_url_async(trimmed)
@@ -431,19 +447,37 @@ impl MediaEngine {
         mut stop_rx: watch::Receiver<bool>,
     ) {
         let mut ytdlp_child: Option<tokio::process::Child> = None;
-        let child_res = if is_youtube_watch_url(&source) {
+        let mut ytdlp_tmp_dir: Option<PathBuf> = None;
+        let child_res = if is_ytdlp_media_url(&source) {
+            let tmp_dir =
+                std::env::temp_dir().join(format!("mp-ytdlp-{}-{generation}", std::process::id()));
+            if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+                self.finish_job(
+                    generation,
+                    &track_id,
+                    Err(format!("yt-dlp temp dir failed: {e}")),
+                );
+                return;
+            }
+            ytdlp_tmp_dir = Some(tmp_dir.clone());
+            let mut yt_args: Vec<String> = vec![
+                "--ignore-config".into(),
+                "--no-playlist".into(),
+                "--playlist-items".into(),
+                "1".into(),
+                "--quiet".into(),
+                "--no-warnings".into(),
+                "-f".into(),
+                "bestaudio/best".into(),
+            ];
+            if let Some(cookies_path) = ytdlp_cookies_file() {
+                yt_args.push("--cookies".into());
+                yt_args.push(cookies_path.to_string_lossy().into_owned());
+            }
+            yt_args.extend(["-o".into(), "-".into(), "--".into(), source.clone()]);
             let mut yt = match Command::new("yt-dlp")
-                .args([
-                    "--no-playlist",
-                    "--quiet",
-                    "--no-warnings",
-                    "-f",
-                    "bestaudio/best",
-                    "-o",
-                    "-",
-                    "--",
-                    &source,
-                ])
+                .args(&yt_args)
+                .current_dir(&tmp_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -452,6 +486,7 @@ impl MediaEngine {
             {
                 Ok(c) => c,
                 Err(e) => {
+                    cleanup_tmp_dir(&ytdlp_tmp_dir);
                     self.finish_job(
                         generation,
                         &track_id,
@@ -461,10 +496,14 @@ impl MediaEngine {
                 }
             };
             let Some(yt_out) = yt.stdout.take() else {
+                let _ = yt.kill().await;
+                cleanup_tmp_dir(&ytdlp_tmp_dir);
                 self.finish_job(generation, &track_id, Err("yt-dlp stdout missing".into()));
                 return;
             };
             let Ok(owned_fd) = yt_out.into_owned_fd() else {
+                let _ = yt.kill().await;
+                cleanup_tmp_dir(&ytdlp_tmp_dir);
                 self.finish_job(generation, &track_id, Err("yt-dlp pipe fd failed".into()));
                 return;
             };
@@ -496,6 +535,7 @@ impl MediaEngine {
                 if let Some(mut yt) = ytdlp_child {
                     let _ = yt.kill().await;
                 }
+                cleanup_tmp_dir(&ytdlp_tmp_dir);
                 self.finish_job(generation, &track_id, Err(format!("ffmpeg spawn failed: {e}")));
                 return;
             }
@@ -505,6 +545,8 @@ impl MediaEngine {
             if let Some(mut yt) = ytdlp_child {
                 let _ = yt.kill().await;
             }
+            let _ = child.kill().await;
+            cleanup_tmp_dir(&ytdlp_tmp_dir);
             self.finish_job(generation, &track_id, Err("ffmpeg stdout missing".into()));
             return;
         };
@@ -545,6 +587,26 @@ impl MediaEngine {
                     if filled > 0 {
                         buf[filled..PCM_FRAME_BYTES].fill(0);
                         self.mixer.lock().expect("mixer lock").push_music_frame(&buf);
+                        break Ok("eof");
+                    }
+                    if !has_decoded && !*stop_rx.borrow() {
+                        let ff_failed = tokio::time::timeout(Duration::from_millis(500), child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some_and(|st| !st.success());
+                        let yt_failed = if let Some(yt) = ytdlp_child.as_mut() {
+                            tokio::time::timeout(Duration::from_millis(500), yt.wait())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .is_some_and(|st| !st.success())
+                        } else {
+                            false
+                        };
+                        if ff_failed || yt_failed {
+                            break Err("media decoder produced no audio".into());
+                        }
                     }
                     break Ok("eof");
                 }
@@ -584,6 +646,7 @@ impl MediaEngine {
             let _ = yt.kill().await;
         }
         let _ = child.kill().await;
+        cleanup_tmp_dir(&ytdlp_tmp_dir);
         self.finish_job(generation, &track_id, outcome);
     }
 
@@ -647,6 +710,136 @@ mod tests {
                 .is_err()
         );
         assert!(engine.validate_source("file:///etc/passwd").await.is_err());
+
+        assert!(
+            engine
+                .validate_source("https://x.com/mariachong/status/2133750658230878334")
+                .await
+                .is_ok()
+        );
+        assert!(
+            engine
+                .validate_source("https://artist.bandcamp.com/track/some-song")
+                .await
+                .is_ok()
+        );
+        assert!(
+            engine
+                .validate_source("https://x.com:8080/user/status/123")
+                .await
+                .is_err()
+        );
+        assert!(engine.validate_source("https://x.com/home").await.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn minimal_wav_bytes(sample_rate: u32, num_samples: usize) -> Vec<u8> {
+        let data_bytes = (num_samples * 2) as u32;
+        let riff_size = 36 + data_bytes;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let sample: i16 = if (i / 48) % 2 == 0 { 4000 } else { -4000 };
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn play_emits_track_ended_for_valid_wav_and_track_error_for_corrupt_file() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "mp-media-play-test-{}",
+            std::process::id()
+        ));
+        let music = tmp.join("music");
+        let good = music.join("good.wav");
+        let bad = music.join("bad.wav");
+        fs::create_dir_all(&music).unwrap();
+        fs::write(&good, minimal_wav_bytes(48_000, 9_600)).unwrap(); // 200 ms
+        fs::write(&bad, b"not-a-valid-audio-file").unwrap();
+
+        let (engine, mut rx) = MediaEngine::new(vec![music], MixerConfig::default());
+
+        engine
+            .play(
+                "local:good.wav".into(),
+                good.to_string_lossy().into_owned(),
+                0.0,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+
+        let mut saw_started = false;
+        let mut saw_ended = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                match ev {
+                    PlayerEvent::TrackStarted { track_id, .. } if track_id == "local:good.wav" => {
+                        saw_started = true;
+                    }
+                    PlayerEvent::TrackEnded { track_id, .. } if track_id == "local:good.wav" => {
+                        saw_ended = true;
+                        break;
+                    }
+                    PlayerEvent::TrackError { error, .. } => panic!("unexpected error: {error}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_started, "expected TrackStarted for good.wav");
+        assert!(saw_ended, "expected TrackEnded for good.wav");
+        assert!(engine.snapshot().bus_a_frames > 0, "expected decoded Bus A frames");
+
+        engine
+            .play(
+                "local:bad.wav".into(),
+                bad.to_string_lossy().into_owned(),
+                0.0,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                match ev {
+                    PlayerEvent::TrackError { track_id, .. } if track_id == "local:bad.wav" => {
+                        saw_error = true;
+                        break;
+                    }
+                    PlayerEvent::TrackEnded { track_id, .. } if track_id == "local:bad.wav" => {
+                        panic!("corrupt file should emit TrackError, not TrackEnded");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_error, "expected TrackError for corrupt bad.wav");
 
         let _ = fs::remove_dir_all(&tmp);
     }

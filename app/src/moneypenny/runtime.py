@@ -24,7 +24,7 @@ from moneypenny.economy import (
     sync_ship_list_to_db,
 )
 from moneypenny.ipc_client import MediaIpcClient
-from moneypenny.music import LocalLibrary, MusicController, Track, fetch_lyrics
+from moneypenny.music import LocalLibrary, MusicController, Track, fetch_lyrics, format_now_playing_line
 from moneypenny.ops import OpsScribe, TsHudSynchronizer, pick_autofollow_target
 from moneypenny.radio import RadioDirector
 from moneypenny.rag import (
@@ -123,7 +123,10 @@ class AppRuntime:
         )
 
         self.music.on_change(self._on_player_changed)
-        self.music.on_idle(self.radio.on_player_idle)
+        self.music.on_idle(self._fill_radio_when_ready)
+        self._announced_track_key = ""
+        self._library_ready = False
+        self._radio_pending = False
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._register_all_commands()
         self.skills.update_reserved_commands(set(self.router.registered_commands))
@@ -190,10 +193,16 @@ class AppRuntime:
         return version
 
     async def start(self) -> None:
-        await asyncio.to_thread(self.library.scan)
+        # Attach to media before the library scan so a restart keeps the song
+        # that is already decoding and can claim it before the scan finishes.
         self.ipc.start()
         if isinstance(self.voice, DuplexVoiceEngine):
             self.voice.start()
+        await asyncio.to_thread(self.library.scan)
+        self._library_ready = True
+        if self._radio_pending and self.music.current is None:
+            self._radio_pending = False
+            await self.radio.on_player_idle()
         if self.settings.rag.auto_watch_file_drop and self.paths.ts_files_dir:
             self._bg_tasks.append(asyncio.create_task(self._file_drop_loop(), name="file-drop"))
 
@@ -234,6 +243,82 @@ class AppRuntime:
             created_by="ts_drop",
         )
 
+    async def _fill_radio_when_ready(self) -> None:
+        if not self._library_ready:
+            self._radio_pending = True
+            return
+        self._radio_pending = False
+        await self.radio.on_player_idle()
+
+    def _track_from_playback(self, playback: dict[str, Any]) -> Track | None:
+        track_id = str(playback.get("track_id") or "").strip()
+        if not track_id:
+            return None
+        source = str(playback.get("source") or "")
+        for row in self.db.recent_plays(8):
+            if str(row.get("song_id") or "") != track_id:
+                continue
+            return Track(
+                track_key=track_id,
+                platform=str(row.get("platform") or "stream"),
+                source=source or track_id,
+                title=str(row.get("song_name") or track_id),
+                artist=str(row.get("artist") or ""),
+                album=str(row.get("album") or ""),
+            )
+        if self._library_ready and track_id.startswith("local:"):
+            local = self.library.get_by_key(track_id)
+            if local is not None:
+                return local
+        return Track(
+            track_key=track_id,
+            platform="stream",
+            source=source or track_id,
+            title=track_id,
+        )
+
+    async def _adopt_live_playback(self) -> None:
+        """Claim the song media is already playing so a track end still advances radio."""
+        if self.music.current is not None:
+            return
+        status = await self.ipc.get_status()
+        playback = (status or {}).get("playback")
+        if not isinstance(playback, dict) or not playback.get("playing"):
+            return
+        track = self._track_from_playback(playback)
+        if track is None:
+            return
+        self.music.current = track
+        self.music.paused = bool(playback.get("paused"))
+        volume = playback.get("volume")
+        if isinstance(volume, (int, float)):
+            self.music.volume = max(0.0, min(100.0, float(volume)))
+
+    async def _announce_now_playing(self, snap: dict[str, Any] | None = None) -> None:
+        if not self.settings.hud.announce_now_playing:
+            return
+        if snap is None:
+            snap = self.music.snapshot()
+        cur = snap.get("current")
+        if not isinstance(cur, dict):
+            return
+        key = str(cur.get("track_key") or "")
+        if not key or key == self._announced_track_key:
+            return
+        if snap.get("paused"):
+            self._announced_track_key = key
+            return
+        if not self.ipc.connected or not self.ipc.ts_connected:
+            return
+        line = format_now_playing_line(
+            str(cur.get("title") or ""),
+            str(cur.get("artist") or ""),
+            str(cur.get("album") or ""),
+        )
+        if await self.ipc.send_chat(line, target="channel"):
+            self._announced_track_key = key
+            log.info("channel now playing: %s", line)
+
     async def _on_player_changed(self) -> None:
         snap = self.music.snapshot()
         self.events.publish("player", snap)
@@ -245,6 +330,7 @@ class AppRuntime:
             radio_status=self.radio.status(),
             op_status=self.ops_scribe.status_summary(),
         )
+        await self._announce_now_playing(snap)
 
     def _schedule_hud_sync(self) -> None:
         with contextlib.suppress(RuntimeError):
@@ -288,9 +374,11 @@ class AppRuntime:
         if etype == "hello":
             if self.settings.radio.icecast_url.strip():
                 await self.ipc.set_icecast(self.settings.radio.icecast_url.strip())
+            await self._adopt_live_playback()
             if self.ipc.ts_connected:
                 await self._maybe_autofollow()
                 self._schedule_hud_sync()
+                await self._announce_now_playing()
         elif etype == "player_track_ended":
             await self.music.handle_track_ended(str(ev.get("track_id") or ""))
         elif etype == "player_track_error":
@@ -331,6 +419,7 @@ class AppRuntime:
             self.events.publish("activity", {"kind": etype, "msg": "TeamSpeak session connected"})
             await self._maybe_autofollow()
             self._schedule_hud_sync()
+            await self._announce_now_playing()
         elif etype == "ts_client_enter":
             cid = int(ev.get("client_id", 0))
             nick = str(ev.get("nickname") or "")

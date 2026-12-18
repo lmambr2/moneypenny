@@ -240,7 +240,7 @@ def build_mcp_router(
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": [t.model_dump(mode="json") for t in MCP_TOOLS]},
+                "result": {"tools": [t.model_dump(mode="json", by_alias=True) for t in MCP_TOOLS]},
             }
 
         if method == "tools/call":

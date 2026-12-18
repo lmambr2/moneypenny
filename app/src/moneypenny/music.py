@@ -61,6 +61,19 @@ class Track:
         return asdict(self)
 
 
+def format_now_playing_line(title: str, artist: str = "", album: str = "") -> str:
+    """Channel line the v1 bot posted when a track started."""
+    name = title.strip() or "Unknown"
+    who = artist.strip()
+    record = album.strip()
+    line = f"♪ Now Playing: {name}"
+    if who:
+        line += f" - {who}"
+    if record:
+        line += f" [{record}]"
+    return line
+
+
 def _is_rfc1918_lan_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv4Address):
         o = ip.packed
@@ -282,22 +295,185 @@ class LocalLibrary:
             return path.stem, "", "", "", 0.0
 
 
-async def resolve_youtube(query_or_url: str, *, requested_by: str = "") -> Track | None:
-    """Resolve a YouTube URL or search query via yt-dlp without shell interpolation (`B6`).
+_YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+}
+_X_TWITTER_HOSTS = {
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "m.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+    "m.twitter.com",
+    "t.co",
+    "www.t.co",
+    "amp.twimg.com",
+}
+_X_TWITTER_PROXY_SUFFIXES = ("fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com", "twittpr.com")
+_X_STATUS_PATH_RE = re.compile(
+    r"^/(?:i/web/|i/|(?P<user>[A-Za-z0-9_]{1,30})/)?status(?:es)?/(?P<id>\d{1,25})(?:/(?P<kind>video|photo)/(?P<index>\d{1,3}))?/?$"
+)
+_TS_BBCODE_URL_RE = re.compile(r"^\[url=(https?://[^\]\s]+)\](.*?)\[/url\]$", re.IGNORECASE | re.DOTALL)
+_TS_BBCODE_SIMPLE_URL_RE = re.compile(r"^\[url\](https?://[^\[\]\s]+)\[/url\]$", re.IGNORECASE)
+_ANGLE_URL_RE = re.compile(r"^<(https?://[^>\s]+)>$")
 
-    Stores the canonical `https://www.youtube.com/watch?v={vid}` URL on `Track.source`
-    so queued and playlist tracks never expire on signed CDN links; Rust `MediaEngine`
-    pipes `yt-dlp -> ffmpeg` fresh at playback time.
+
+def unwrap_chat_url(raw: str) -> str:
+    """Strip TeamSpeak `[URL]` BBCode or `<...>` angle-bracket wrappers around a URL."""
+    s = raw.strip()
+    if m := _TS_BBCODE_URL_RE.match(s):
+        return m.group(1).strip()
+    if m := _TS_BBCODE_SIMPLE_URL_RE.match(s):
+        return m.group(1).strip()
+    if m := _ANGLE_URL_RE.match(s):
+        return m.group(1).strip()
+    return s
+
+
+def _is_x_twitter_proxy_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return any(h == suffix or h.endswith(f".{suffix}") for suffix in _X_TWITTER_PROXY_SUFFIXES)
+
+
+def _is_x_twitter_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return h in _X_TWITTER_HOSTS or _is_x_twitter_proxy_host(h)
+
+
+def _is_bandcamp_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return h == "bandcamp.com" or h.endswith(".bandcamp.com")
+
+
+def normalize_x_twitter_url(raw: str) -> str:
+    """Unwrap chat wrappers and canonicalize X/Twitter & embed-proxy URLs to `https://x.com/...`."""
+    cleaned = unwrap_chat_url(raw)
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return cleaned
+    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or parsed.port is not None:
+        return cleaned
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not _is_x_twitter_host(host) or host in ("t.co", "www.t.co", "amp.twimg.com"):
+        return cleaned
+    m = _X_STATUS_PATH_RE.match(parsed.path or "")
+    if m:
+        user = m.group("user") or "i"
+        twid = m.group("id")
+        kind = m.group("kind")
+        index = m.group("index")
+        suffix = f"/{kind}/{index}" if kind and index else ""
+        return f"https://x.com/{user}/status/{twid}{suffix}"
+    return f"https://x.com{parsed.path or '/'}"
+
+
+def _ytdlp_cookies_args() -> list[str]:
+    cookies_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    if cookies_path and Path(cookies_path).is_file():
+        return ["--cookies", cookies_path]
+    return []
+
+
+async def _resolve_x_twitter_fxtwitter(url: str, *, requested_by: str = "") -> Track | None:
+    """Zero-cookie fallback via api.fxtwitter.com when yt-dlp fails on X/Twitter URLs."""
+    target = normalize_x_twitter_url(url)
+    host, path = _url_host_and_path(target)
+    if host in ("t.co", "www.t.co"):
+        if not await is_safe_public_url_async(target):
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
+                resp = await client.get(target)
+            loc = resp.headers.get("location", "").strip()
+            if not loc:
+                return None
+            target = normalize_x_twitter_url(loc)
+            host, path = _url_host_and_path(target)
+        except Exception as exc:
+            log.debug("t.co redirect lookup failed: %s", exc)
+            return None
+
+    m = _X_STATUS_PATH_RE.match(path)
+    if not m:
+        return None
+    twid = m.group("id")
+    index = max(1, int(m.group("index") or "1"))
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            res = await client.get(f"https://api.fxtwitter.com/status/{twid}")
+        if res.status_code != 200:
+            return None
+        data = res.json()
+    except Exception as exc:
+        log.warning("fxtwitter fallback failed for %s: %s", twid, exc)
+        return None
+
+    tweet = data.get("tweet") or {}
+    quote_media = (tweet.get("quote") or {}).get("media") or {}
+    videos = (tweet.get("media") or {}).get("videos") or quote_media.get("videos") or []
+    if not isinstance(videos, list) or len(videos) < index:
+        return None
+    chosen = videos[index - 1]
+    if not isinstance(chosen, dict):
+        return None
+    stream_url = str(chosen.get("url") or "").strip()
+    stream_host, _ = _url_host_and_path(stream_url)
+    if not (stream_host == "twimg.com" or stream_host.endswith(".twimg.com")):
+        return None
+    if not await is_safe_public_url_async(stream_url):
+        return None
+
+    author = tweet.get("author") or {}
+    artist = str(author.get("name") or author.get("screen_name") or "").strip()
+    raw_text = re.sub(r"https?://\S+", "", str(tweet.get("text") or "")).replace("\n", " ")
+    raw_text = re.sub(r"\s+", " ", raw_text).strip()
+    if len(raw_text) > 96:
+        raw_text = raw_text[:95].rstrip() + "..."
+    title = raw_text or f"X Video ({twid})"
+    track_key = f"x:{twid}" + (f":{index}" if index > 1 else "")
+    return Track(
+        track_key=track_key,
+        platform="x",
+        source=stream_url,
+        title=title,
+        artist=artist,
+        album="X (Twitter)",
+        duration_sec=float(chosen.get("duration") or 0.0),
+        requested_by=requested_by,
+    )
+
+
+async def resolve_youtube(query_or_url: str, *, requested_by: str = "") -> Track | None:
+    """Resolve a YouTube, X/Twitter, or Bandcamp URL (or YouTube search) via yt-dlp (`B6`).
+
+    Stores the canonical watch/post URL on `Track.source` so queued and playlist tracks
+    never expire on signed CDN links; Rust `MediaEngine` pipes `yt-dlp -> ffmpeg` fresh
+    at playback time.
     """
-    q = query_or_url.strip()
+    q = normalize_x_twitter_url(unwrap_chat_url(query_or_url))
     if not q or q.startswith("-"):
         return None
-    target = q if re.match(r"^https?://", q) else f"ytsearch1:{q}"
+    is_url = bool(re.match(r"^https?://", q))
+    q_host, _ = _url_host_and_path(q) if is_url else ("", "")
+    target = q if is_url else f"ytsearch1:{q}"
     try:
         proc = await asyncio.create_subprocess_exec(
             "yt-dlp",
+            "--ignore-config",
             "--no-playlist",
+            "--playlist-items",
+            "1",
             "--no-warnings",
+            *_ytdlp_cookies_args(),
             "-f",
             "bestaudio/best",
             "-j",
@@ -309,39 +485,112 @@ async def resolve_youtube(query_or_url: str, *, requested_by: str = "") -> Track
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
     except (FileNotFoundError, TimeoutError, OSError) as exc:
         log.warning("yt-dlp resolve failed: %s", exc)
+        if is_url and _is_x_twitter_host(q_host):
+            return await _resolve_x_twitter_fxtwitter(q, requested_by=requested_by)
         return None
     if proc.returncode != 0 or not stdout:
+        if is_url and _is_x_twitter_host(q_host):
+            return await _resolve_x_twitter_fxtwitter(q, requested_by=requested_by)
         return None
     first_line = stdout.decode("utf-8", errors="replace").splitlines()[0]
     info = json.loads(first_line)
     raw_id = str(info.get("id") or "").strip()
+    display_id = str(info.get("display_id") or "").strip()
+    extractor = str(info.get("extractor") or info.get("extractor_key") or "").strip().lower()
+    webpage_url = normalize_x_twitter_url(str(info.get("webpage_url") or "").strip())
+    web_host, _ = _url_host_and_path(webpage_url) if webpage_url else ("", "")
     stream_url = info.get("url")
-    if _YT_ID_RE.match(raw_id):
-        vid = raw_id
-        canonical_source = f"https://www.youtube.com/watch?v={vid}"
-    elif isinstance(stream_url, str) and await is_safe_public_url_async(stream_url):
-        vid = hashlib.sha256(stream_url.encode()).hexdigest()[:12]
-        canonical_source = stream_url
-    else:
-        return None
     cats = info.get("categories") or []
     genre_str = str(info.get("genre") or (", ".join(str(c) for c in cats) if isinstance(cats, list) else ""))
-    return Track(
-        track_key=f"youtube:{vid}",
-        platform="youtube",
-        source=canonical_source,
-        title=str(info.get("title") or vid),
-        artist=str(info.get("uploader") or info.get("artist") or ""),
-        album=str(info.get("album") or ""),
-        genre=genre_str,
-        duration_sec=float(info.get("duration") or 0.0),
-        requested_by=requested_by,
+    artist = str(info.get("uploader") or info.get("artist") or info.get("uploader_id") or "").strip()
+    raw_title = str(info.get("title") or "").strip()
+
+    is_yt = (
+        "youtube" in extractor
+        or web_host in _YOUTUBE_HOSTS
+        or (not is_url and not extractor and not web_host)
     )
+    if is_yt:
+        if not _YT_ID_RE.match(raw_id):
+            return None
+        return Track(
+            track_key=f"youtube:{raw_id}",
+            platform="youtube",
+            source=f"https://www.youtube.com/watch?v={raw_id}",
+            title=raw_title or raw_id,
+            artist=artist,
+            album=str(info.get("album") or ""),
+            genre=genre_str,
+            duration_sec=float(info.get("duration") or 0.0),
+            requested_by=requested_by,
+        )
+
+    is_x = extractor.startswith("twitter") or _is_x_twitter_host(web_host) or _is_x_twitter_host(q_host)
+    if is_x:
+        if is_url and _is_x_twitter_host(q_host) and q_host not in ("t.co", "www.t.co"):
+            canonical_source = q
+        elif webpage_url and _is_x_twitter_host(web_host) and web_host not in ("t.co", "www.t.co"):
+            canonical_source = webpage_url
+        elif (display_id or raw_id).isdigit():
+            canonical_source = f"https://x.com/i/status/{display_id or raw_id}"
+        elif isinstance(stream_url, str) and await is_safe_public_url_async(stream_url):
+            canonical_source = stream_url
+        else:
+            return None
+        vid = raw_id or display_id or hashlib.sha256(canonical_source.encode()).hexdigest()[:12]
+        title = raw_title
+        if artist and title.startswith(f"{artist} - "):
+            title = title[len(artist) + 3 :].strip()
+        if not title:
+            title = f"X Video ({display_id or vid})"
+        return Track(
+            track_key=f"x:{vid}",
+            platform="x",
+            source=canonical_source,
+            title=title,
+            artist=artist,
+            album=str(info.get("album") or "X (Twitter)"),
+            genre=genre_str,
+            duration_sec=float(info.get("duration") or 0.0),
+            requested_by=requested_by,
+        )
+
+    is_bc = "bandcamp" in extractor or _is_bandcamp_host(web_host) or _is_bandcamp_host(q_host)
+    if is_bc:
+        canonical_source = webpage_url or q
+        if not canonical_source or not await is_safe_public_url_async(canonical_source):
+            return None
+        vid = hashlib.sha256(canonical_source.encode()).hexdigest()[:12]
+        return Track(
+            track_key=f"bandcamp:{vid}",
+            platform="bandcamp",
+            source=canonical_source,
+            title=raw_title or vid,
+            artist=artist,
+            album=str(info.get("album") or "Bandcamp"),
+            genre=genre_str,
+            duration_sec=float(info.get("duration") or 0.0),
+            requested_by=requested_by,
+        )
+
+    if isinstance(stream_url, str) and await is_safe_public_url_async(stream_url):
+        vid = hashlib.sha256(stream_url.encode()).hexdigest()[:12]
+        return Track(
+            track_key=f"youtube:{vid}",
+            platform="youtube",
+            source=stream_url,
+            title=raw_title or vid,
+            artist=artist,
+            album=str(info.get("album") or ""),
+            genre=genre_str,
+            duration_sec=float(info.get("duration") or 0.0),
+            requested_by=requested_by,
+        )
+    return None
 
 
 _SPOTIFY_HOSTS = {"open.spotify.com"}
 _TIDAL_HOSTS = {"tidal.com", "www.tidal.com", "listen.tidal.com"}
-_YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 
 
 def _url_host_and_path(url: str) -> tuple[str, str]:
@@ -495,7 +744,7 @@ class MusicController:
         return True, ""
 
     async def resolve_query(self, query: str, *, requested_by: str = "", tidal_token: str = "") -> Track | None:
-        q = query.strip()
+        q = normalize_x_twitter_url(unwrap_chat_url(query))
         if not q:
             return None
         # Direct exact local track_key lookup (used by Console buttons so quotes/apostrophes never break)
@@ -520,7 +769,7 @@ class MusicController:
             if t:
                 return t
         if host:
-            if host in _YOUTUBE_HOSTS:
+            if host in _YOUTUBE_HOSTS or _is_x_twitter_host(host) or _is_bandcamp_host(host):
                 return await resolve_youtube(q, requested_by=requested_by)
             if not await is_safe_public_url_async(
                 q,
