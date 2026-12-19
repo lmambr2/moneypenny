@@ -1331,7 +1331,7 @@ def create_ingest_router(
                     batch_id=resolved_batch,
                 )
             except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail="Invalid screenshot file or parameters.") from exc
             responses.append(res)
         return responses
 

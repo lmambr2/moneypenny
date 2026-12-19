@@ -881,9 +881,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             filename = upload.filename or "upload.png"
             ext = Path(filename).suffix.lower()
             if ext not in ALLOWED_EXTENSIONS:
-                ext_esc = html.escape(ext or "(none)", quote=True)
                 return HTMLResponse(
-                    f'<div class="flash error">Unsupported screenshot extension: {ext_esc}.</div>',
+                    '<div class="flash error">Unsupported image format. Allowed: png, jpg, jpeg, webp.</div>',
                     status_code=400,
                 )
             content = await upload.read(MAX_SCREENSHOT_BYTES + 1)
@@ -912,9 +911,12 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                     uploads_dir=runtime.paths.data_dir / "ingest_uploads",
                     batch_id=clean_batch,
                 )
-            except ValueError as exc:
-                msg = html.escape(str(exc), quote=True)
-                return HTMLResponse(f'<div class="flash error">{msg}</div>', status_code=400)
+            except ValueError:
+                log.warning("Invalid screenshot upload request")
+                return HTMLResponse(
+                    '<div class="flash error">Invalid screenshot file or parameters.</div>',
+                    status_code=400,
+                )
             if res.deduplicated:
                 deduped += 1
             else:
@@ -955,11 +957,15 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 reviewer_key,
             )
         except HTTPException as exc:
-            detail = html.escape(str(exc.detail), quote=True)
-            return HTMLResponse(f'<div class="flash error">{detail}</div>', status_code=exc.status_code)
-        status_esc = html.escape(str(res.get("status", "")), quote=True)
+            err_msg = {
+                404: "Ingest job not found.",
+                409: "Ingest job is not awaiting review.",
+            }.get(exc.status_code, "Unable to apply review decision to this job.")
+            return HTMLResponse(f'<div class="flash error">{err_msg}</div>', status_code=exc.status_code)
+        job_id_esc = html.escape(str(int(ingest_job_id)), quote=True)
+        status_label = "VERIFIED" if res.get("status") == "VERIFIED" else "REJECTED"
         return HTMLResponse(
-            f'<div class="flash">Job <strong>#{ingest_job_id}</strong> marked <strong>{status_esc}</strong>.</div>'
+            f'<div class="flash">Job <strong>#{job_id_esc}</strong> marked <strong>{status_label}</strong>.</div>'
         )
 
     @app.post("/actions/economy/crew", response_class=HTMLResponse)

@@ -129,7 +129,7 @@ def test_bad_extension_raises(tmp_path):
         worker = OcrIngestWorker(
             db_path=db_file,
             runner=runner,
-            dictionaries_provider=lambda: CanonicalDictionaries(),
+            dictionaries_provider=CanonicalDictionaries,
         )
         with pytest.raises(ValueError, match="Unsupported screenshot extension"):
             await worker.enqueue_file(
@@ -476,7 +476,7 @@ def test_sha_dedup_owner_scoped_and_retries_failed(tmp_path):
         worker = OcrIngestWorker(
             db_path=db_file,
             runner=runner,
-            dictionaries_provider=lambda: CanonicalDictionaries(),
+            dictionaries_provider=CanonicalDictionaries,
         )
         first = await worker.enqueue_file(
             owner_key="owner-a",
@@ -687,7 +687,7 @@ def test_corrupt_image_marks_failed_and_stale_processing_recovers(tmp_path):
         worker = OcrIngestWorker(
             db_path=db_file,
             runner=runner,
-            dictionaries_provider=lambda: CanonicalDictionaries(),
+            dictionaries_provider=CanonicalDictionaries,
         )
         # Seed a stale PROCESSING job directly to verify startup recovery
         with worker._connect() as conn:
