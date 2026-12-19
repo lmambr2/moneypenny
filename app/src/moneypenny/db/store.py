@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import sqlite3
+import statistics
 import tempfile
 import threading
 import time
@@ -38,9 +39,96 @@ SCHEMA_VERSION = 2
 _SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 _ARGON2 = PasswordHasher()
 
+_INGEST_TABLE_INFO_SQL: dict[str, str] = {
+    "economy_terminal_snapshots": "PRAGMA table_info(economy_terminal_snapshots)",
+    "user_ships": "PRAGMA table_info(user_ships)",
+    "logistics_jobs": "PRAGMA table_info(logistics_jobs)",
+}
+
 
 def _now_ts() -> int:
     return int(time.time())
+
+
+def _ingest_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    sql = _INGEST_TABLE_INFO_SQL.get(table)
+    if sql is None:
+        return set()
+    try:
+        rows = conn.execute(sql).fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(r[1]) for r in rows}
+
+
+def ensure_ingest_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently add columns and tables required by the Vision OCR ingest pipeline."""
+    econ_cols = _ingest_table_columns(conn, "economy_terminal_snapshots")
+    if econ_cols and "batch_id" not in econ_cols:
+        conn.execute("ALTER TABLE economy_terminal_snapshots ADD COLUMN batch_id TEXT")
+    if econ_cols and "ingest_job_id" not in econ_cols:
+        conn.execute("ALTER TABLE economy_terminal_snapshots ADD COLUMN ingest_job_id INTEGER")
+
+    ship_cols = _ingest_table_columns(conn, "user_ships")
+    if ship_cols and "source" not in ship_cols:
+        conn.execute("ALTER TABLE user_ships ADD COLUMN source TEXT")
+    if ship_cols and "hull_status" not in ship_cols:
+        conn.execute("ALTER TABLE user_ships ADD COLUMN hull_status TEXT")
+    if ship_cols and "last_seen_location" not in ship_cols:
+        conn.execute("ALTER TABLE user_ships ADD COLUMN last_seen_location TEXT")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ingest_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id TEXT,
+            owner_key TEXT NOT NULL,
+            source_channel TEXT,
+            file_path TEXT NOT NULL,
+            screenshot_sha256 TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            detected_kind TEXT,
+            environment TEXT,
+            classifier_conf REAL,
+            flags_json TEXT,
+            raw_json TEXT,
+            canonical_json TEXT,
+            error_message TEXT,
+            reviewed_by TEXT,
+            reviewed_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status ON ingest_jobs(status);
+        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_sha ON ingest_jobs(screenshot_sha256);
+        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_batch ON ingest_jobs(batch_id);
+
+        CREATE TABLE IF NOT EXISTS logistics_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            priority TEXT NOT NULL DEFAULT 'NORMAL',
+            work_order_id INTEGER,
+            ingest_job_id INTEGER,
+            commodity TEXT,
+            qty_scu REAL,
+            origin_terminal TEXT,
+            destination_terminal TEXT,
+            payout_auec REAL,
+            min_cargo_scu INTEGER,
+            max_box_size_scu REAL,
+            notes TEXT,
+            created_by TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_logistics_jobs_ingest ON logistics_jobs(ingest_job_id);
+        """
+    )
+
+    logistics_cols = _ingest_table_columns(conn, "logistics_jobs")
+    if logistics_cols and "max_box_size_scu" not in logistics_cols:
+        conn.execute("ALTER TABLE logistics_jobs ADD COLUMN max_box_size_scu REAL")
 
 
 def hash_password(password: str) -> str:
@@ -106,6 +194,7 @@ class Database:
                 "INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (?, ?)",
                 (SCHEMA_VERSION, _now_ts()),
             )
+            ensure_ingest_schema(self._conn)
             self._conn.commit()
 
     def close(self) -> None:
@@ -1202,9 +1291,10 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT id, source, game_version, environment, terminal_name, type,
-                       prices_json, screenshot_sha256, captured_at, created_by
+                       prices_json, screenshot_sha256, captured_at, status, created_by,
+                       batch_id, ingest_job_id
                 FROM economy_terminal_snapshots
-                WHERE status = 'active'
+                WHERE status IN ('active', 'auto_committed', 'verified')
                 ORDER BY captured_at DESC, id DESC
                 LIMIT ?
                 """,
@@ -1214,6 +1304,7 @@ class Database:
         out: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
+            d["snap_type"] = d.get("type") or "commodity"
             prices = json.loads(d.pop("prices_json") or "[]")
             if q:
                 prices = [p for p in prices if q in str(p.get("commodity", "")).lower()]
@@ -1224,6 +1315,112 @@ class Database:
             if len(out) >= limit:
                 break
         return out
+
+    def list_logistics_jobs(self, status: str | None = "OPEN", limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, job_type, title, status, priority, work_order_id, ingest_job_id,
+                           commodity, qty_scu, origin_terminal, destination_terminal,
+                           payout_auec, min_cargo_scu, max_box_size_scu, notes, created_by, created_at
+                    FROM logistics_jobs
+                    WHERE status = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (status, max(1, limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, job_type, title, status, priority, work_order_id, ingest_job_id,
+                           commodity, qty_scu, origin_terminal, destination_terminal,
+                           payout_auec, min_cargo_scu, max_box_size_scu, notes, created_by, created_at
+                    FROM logistics_jobs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (max(1, limit),),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_ingest_jobs(self, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, batch_id, owner_key, source_channel, file_path, screenshot_sha256,
+                           status, detected_kind, environment, classifier_conf, flags_json,
+                           raw_json, canonical_json, error_message, reviewed_by, reviewed_at,
+                           created_at, updated_at
+                    FROM ingest_jobs
+                    WHERE status = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (status, max(1, limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, batch_id, owner_key, source_channel, file_path, screenshot_sha256,
+                           status, detected_kind, environment, classifier_conf, flags_json,
+                           raw_json, canonical_json, error_message, reviewed_by, reviewed_at,
+                           created_at, updated_at
+                    FROM ingest_jobs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (max(1, limit),),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            raw_flags = d.get("flags_json")
+            try:
+                parsed = json.loads(raw_flags) if raw_flags else []
+                d["flags"] = parsed if isinstance(parsed, list) else []
+            except (TypeError, json.JSONDecodeError):
+                d["flags"] = []
+            out.append(d)
+        return out
+
+    def cached_uex_median_prices(self) -> dict[str, float]:
+        now = _now_ts()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT key, data FROM economy_cache
+                WHERE source = 'uex' AND key LIKE 'uex_commodity:%' AND expires_at > ?
+                """,
+                (now,),
+            ).fetchall()
+        buckets: dict[str, list[float]] = {}
+        for r in rows:
+            key = str(r["key"] or "")
+            default_name = key.split(":", 1)[1].strip().lower() if ":" in key else ""
+            try:
+                entries = json.loads(r["data"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(entries, list):
+                continue
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                comm = str(item.get("commodity_name") or item.get("commodity") or default_name).strip().lower()
+                if not comm:
+                    continue
+                for field in ("price_buy", "price_sell"):
+                    raw_val = item.get(field)
+                    try:
+                        val = float(raw_val)
+                    except (TypeError, ValueError):
+                        continue
+                    if val > 0:
+                        buckets.setdefault(comm, []).append(val)
+        return {comm: float(statistics.median(vals)) for comm, vals in buckets.items() if vals}
 
     def get_roast_quotes(self, user_query: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
