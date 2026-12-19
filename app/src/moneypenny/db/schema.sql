@@ -262,6 +262,9 @@ CREATE TABLE IF NOT EXISTS user_ships (
   notes TEXT,
   catalog_matched INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
+  source TEXT,
+  hull_status TEXT,
+  last_seen_location TEXT,
   UNIQUE(owner_key, ship_id)
 );
 CREATE INDEX IF NOT EXISTS idx_user_ships_owner ON user_ships(owner_key);
@@ -301,7 +304,9 @@ CREATE TABLE IF NOT EXISTS economy_terminal_snapshots (
   captured_at INTEGER NOT NULL,
   received_at INTEGER NOT NULL,
   status TEXT NOT NULL,
-  created_by TEXT
+  created_by TEXT,
+  batch_id TEXT,
+  ingest_job_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_econ_snap_status ON economy_terminal_snapshots(status, captured_at DESC);
 
@@ -333,3 +338,49 @@ CREATE TABLE IF NOT EXISTS roast_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- ── Vision OCR Ingest (additive; idempotent) ───────────────────────────────
+
+CREATE TABLE IF NOT EXISTS ingest_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id TEXT,
+  owner_key TEXT NOT NULL,
+  source_channel TEXT,
+  file_path TEXT NOT NULL,
+  screenshot_sha256 TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING',
+  detected_kind TEXT,
+  environment TEXT,
+  classifier_conf REAL,
+  flags_json TEXT,
+  raw_json TEXT,
+  canonical_json TEXT,
+  error_message TEXT,
+  reviewed_by TEXT,
+  reviewed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status ON ingest_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_sha ON ingest_jobs(screenshot_sha256);
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_batch ON ingest_jobs(batch_id);
+
+CREATE TABLE IF NOT EXISTS logistics_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'OPEN',
+  priority TEXT NOT NULL DEFAULT 'NORMAL',
+  work_order_id INTEGER,
+  ingest_job_id INTEGER,
+  commodity TEXT,
+  qty_scu REAL,
+  origin_terminal TEXT,
+  destination_terminal TEXT,
+  payout_auec REAL,
+  min_cargo_scu INTEGER,
+  notes TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_logistics_jobs_ingest ON logistics_jobs(ingest_job_id);

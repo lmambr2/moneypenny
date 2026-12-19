@@ -106,6 +106,9 @@ class Database:
                 "INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (?, ?)",
                 (SCHEMA_VERSION, _now_ts()),
             )
+            from moneypenny.ocr_ingest import ensure_ingest_schema
+
+            ensure_ingest_schema(self._conn)
             self._conn.commit()
 
     def close(self) -> None:

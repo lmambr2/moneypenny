@@ -71,6 +71,20 @@
   </form>
   <div id="ocr-out"></div>
 
+  <h3 style="margin-top:1rem">Multi-File Ingest (background worker)</h3>
+  <p class="muted">Queues screenshots to the OCR ingest worker for canonical commodity/terminal extraction. Requires Trade rights.</p>
+  <form hx-post="/api/v1/ingest/screenshot" hx-encoding="multipart/form-data" hx-target="#ingest-out" class="stack" style="margin-bottom:0.75rem">
+    <input type="file" name="files" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple required>
+    <div class="row">
+      <input type="text" name="batch_id" placeholder="batch_id (optional)" style="flex:1">
+      <input type="text" name="source_channel" placeholder="source_channel (optional)" style="flex:1">
+    </div>
+    <button type="submit" class="primary">Submit to Ingest Worker</button>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  </form>
+  <div id="ingest-out"></div>
+  <p class="muted" style="margin-top:0.5rem">Review: analysts can approve/reject ingested snapshots via <code>POST /api/v1/ingest/review/&#123;ingest_job_id&#125;</code>. The existing snapshots table below shows the last captured terminals.</p>
+
   {% if terminal_snapshots %}
   <h3 style="margin-top:0.75rem">Captured Terminal Snapshots</h3>
   <table>

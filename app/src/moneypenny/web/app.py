@@ -1117,4 +1117,56 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             f"({len(report.dropped)} dropped){dropped_note}.</div>"
         )
 
+    # ── OCR Ingest router (optional; owned by moneypenny.ocr_ingest) ──
+    try:
+        from moneypenny.ocr_ingest import create_ingest_router as _create_ingest_router
+    except ImportError:
+        log.info("OCR ingest router not mounted (module unavailable)")
+        return app
+
+    try:
+        def _ingest_owner_key(sess: dict[str, Any]) -> str:
+            return str(sess.get("user_id") or sess.get("username") or "")
+
+        async def get_current_owner_key(request: Request) -> str:
+            sess = _require_user(request)
+            await _require_csrf(request, sess)
+            ident = await _web_identity(sess)
+            ok, reason = runtime.rights.check_command("trade", ident)
+            if not ok:
+                raise HTTPException(status_code=403, detail=reason)
+            return _ingest_owner_key(sess)
+
+        async def _require_csrf_header(request: Request, sess: dict[str, Any]) -> None:
+            token = request.headers.get("X-CSRF-Token", "").strip()
+            expected = str(sess.get("csrf_token") or "")
+            if not token or not expected or not hmac.compare_digest(token, expected):
+                raise HTTPException(status_code=403, detail="CSRF token invalid or missing")
+
+        async def require_analyst_owner_key(request: Request) -> str:
+            sess = _require_user(request)
+            await _require_csrf_header(request, sess)
+            ident = await _web_identity(sess)
+            eff = runtime.rights.effective_role(ident)
+            if eff < Role.ANALYST:
+                raise HTTPException(status_code=403, detail="Analyst role required")
+            return _ingest_owner_key(sess)
+
+        if runtime.ocr_worker is not None:
+            ingest_router = _create_ingest_router(
+                worker=runtime.ocr_worker,
+                uploads_dir=runtime.paths.data_dir / "ingest_uploads",
+                get_current_owner_key=get_current_owner_key,
+                require_analyst_owner_key=require_analyst_owner_key,
+            )
+            app.include_router(ingest_router)
+        else:
+            log.info("OCR ingest router not mounted (worker unavailable)")
+    except ImportError:
+        log.info("OCR ingest router not mounted (module unavailable)")
+        return app
+    except Exception:
+        log.exception("OCR ingest router mount failed")
+        raise
+
     return app

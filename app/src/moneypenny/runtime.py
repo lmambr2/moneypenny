@@ -44,6 +44,24 @@ from moneypenny.voice import (
     voice_command_shape_ok,
 )
 
+try:  # OCR ingest module is owned by another agent; keep runtime importable if absent/incomplete
+    from moneypenny.ocr_ingest import (
+        CanonicalDictionaries,
+        OcrIngestWorker,
+        VisionOcrConfig,
+        VisionOcrRunner,
+        create_ingest_router,
+    )
+
+    _OCR_INGEST_AVAILABLE = True
+except Exception:  # noqa: BLE001 - module may not exist yet
+    CanonicalDictionaries = None  # type: ignore[assignment,misc]
+    OcrIngestWorker = None  # type: ignore[assignment,misc]
+    VisionOcrConfig = None  # type: ignore[assignment,misc]
+    VisionOcrRunner = None  # type: ignore[assignment,misc]
+    create_ingest_router = None  # type: ignore[assignment,misc]
+    _OCR_INGEST_AVAILABLE = False
+
 log = logging.getLogger(__name__)
 
 
@@ -93,6 +111,7 @@ class AppRuntime:
 
         self.ipc = ipc or MediaIpcClient(paths.media_socket)
         self.ipc.set_handlers(on_event=self._on_ipc_event, on_rx_voice=self._on_rx_voice)
+        self.ocr_worker = None
 
         self.library = LocalLibrary(paths.music_dir)
         self.music = MusicController(self.db, self.ipc, self.library, get_settings=lambda: self.settings)
@@ -132,6 +151,78 @@ class AppRuntime:
         self.skills.update_reserved_commands(set(self.router.registered_commands))
         self.skills.reload()
         self.router.set_skill_dispatcher(self._dispatch_skill_command)
+        self._build_ocr_worker()
+
+    # ── OCR Ingest (optional; owned by moneypenny.ocr_ingest) ─────────────
+
+    def _ocr_dictionaries_provider(self):
+        commodities: list = []
+        terminals: list = []
+        ships: list = []
+        try:
+            snaps = self.db.list_terminal_snapshots(limit=50)
+            for snap in snaps:
+                name = str(snap.get("terminal_name") or "").strip()
+                if name and name not in terminals:
+                    terminals.append(name)
+                for price in snap.get("prices") or []:
+                    comm = str(price.get("commodity") or "").strip()
+                    if comm and comm not in commodities:
+                        commodities.append(comm)
+        except Exception:  # noqa: BLE001
+            log.debug("OCR dictionaries: snapshots unavailable")
+        try:
+            fleet = self.db.list_fleet()
+            for row in fleet:
+                ship = str(row.get("ship_name") or "").strip()
+                if ship and ship not in ships:
+                    ships.append(ship)
+        except Exception:  # noqa: BLE001
+            log.debug("OCR dictionaries: fleet unavailable")
+        try:
+            return CanonicalDictionaries(
+                commodities=commodities,
+                terminals=terminals,
+                ships=ships,
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("OCR dictionaries: failed to build canonical dictionaries")
+            return CanonicalDictionaries()
+
+    async def _on_ocr_event(self, event_name: str, payload: dict) -> None:
+        try:
+            self.events.publish(f"ocr_ingest:{event_name}", payload)
+        except Exception:  # noqa: BLE001
+            log.debug("OCR ingest event publish failed")
+
+    def _build_ocr_worker(self) -> None:
+        if not _OCR_INGEST_AVAILABLE:
+            return
+        try:
+            llm = self.settings.llm
+            vision_url = (llm.vision_url or "").strip() or llm.primary_url
+            vision_model = (llm.vision_model or "").strip() or llm.primary_model
+            uploads_dir = self.paths.data_dir / "ingest_uploads"
+            config = VisionOcrConfig(
+                llm_base_url=vision_url,
+                vision_model=vision_model,
+                llm_api_key=self.secrets.llm_api_key or None,
+                uploads_dir=uploads_dir,
+            )
+            runner = VisionOcrRunner(config)
+            self.ocr_worker = OcrIngestWorker(
+                db_path=self.paths.db_path,
+                runner=runner,
+                dictionaries_provider=self._ocr_dictionaries_provider,
+                on_event=self._on_ocr_event,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the app booting if the module is incomplete
+            self.ocr_worker = None
+            log.warning("OCR ingest worker disabled: %s", exc)
+
+    @property
+    def ocr_ingest_available(self) -> bool:
+        return self.ocr_worker is not None
 
     async def _speak_via_active_voice(self, text: str) -> bool:
         return await self.voice.speak(text)
@@ -205,11 +296,24 @@ class AppRuntime:
             await self.radio.on_player_idle()
         if self.settings.rag.auto_watch_file_drop and self.paths.ts_files_dir:
             self._bg_tasks.append(asyncio.create_task(self._file_drop_loop(), name="file-drop"))
+        if self.ocr_worker is not None:
+            try:
+                (self.paths.data_dir / "ingest_uploads").mkdir(parents=True, exist_ok=True)
+                await self.ocr_worker.start()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("OCR ingest worker failed to start: %s", exc)
+                self.ocr_worker = None
 
     async def stop(self) -> None:
         for task in self._bg_tasks:
             task.cancel()
         self._bg_tasks.clear()
+        if self.ocr_worker is not None:
+            try:
+                await self.ocr_worker.stop()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("OCR ingest worker stop failed: %s", exc)
+            self.ocr_worker = None
         await self.ipc.stop()
         await self.voice.close()
         await self.llm.close()
