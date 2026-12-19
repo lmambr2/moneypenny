@@ -71,9 +71,10 @@
   </form>
   <div id="ocr-out"></div>
 
+  {% if ocr_ingest_available %}
   <h3 style="margin-top:1rem">Multi-File Ingest (background worker)</h3>
   <p class="muted">Queues screenshots to the OCR ingest worker for canonical commodity/terminal extraction. Requires Trade rights.</p>
-  <form hx-post="/api/v1/ingest/screenshot" hx-encoding="multipart/form-data" hx-target="#ingest-out" class="stack" style="margin-bottom:0.75rem">
+  <form hx-post="/actions/economy/ingest-screenshots" hx-encoding="multipart/form-data" hx-target="#ingest-out" class="stack" style="margin-bottom:0.75rem">
     <input type="file" name="files" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple required>
     <div class="row">
       <input type="text" name="batch_id" placeholder="batch_id (optional)" style="flex:1">
@@ -83,19 +84,67 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   </form>
   <div id="ingest-out"></div>
-  <p class="muted" style="margin-top:0.5rem">Review: analysts can approve/reject ingested snapshots via <code>POST /api/v1/ingest/review/&#123;ingest_job_id&#125;</code>. The existing snapshots table below shows the last captured terminals.</p>
+  {% endif %}
+
+  {% if is_analyst and pending_ingest_reviews %}
+  <h3 style="margin-top:1rem">OCR Jobs Awaiting Review</h3>
+  <div id="ingest-review-out"></div>
+  <table>
+    <thead><tr><th>#</th><th>Kind</th><th>Flags</th><th>Action</th></tr></thead>
+    <tbody>
+      {% for job in pending_ingest_reviews %}
+      <tr id="ingest-job-{{ job.id }}">
+        <td class="mono">#{{ job.id }}</td>
+        <td><span class="badge">{{ job.detected_kind or 'UNKNOWN' }}</span></td>
+        <td class="muted">{{ (job.flags or []) | join(', ') }}</td>
+        <td class="row" style="gap:0.4rem">
+          <form hx-post="/actions/economy/ingest-review/{{ job.id }}" hx-target="#ingest-review-out" style="margin:0">
+            <input type="hidden" name="decision" value="approve">
+            <button type="submit" class="primary">Approve</button>
+          </form>
+          <form hx-post="/actions/economy/ingest-review/{{ job.id }}" hx-target="#ingest-review-out" style="margin:0">
+            <input type="hidden" name="decision" value="reject">
+            <button type="submit">Reject</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
 
   {% if terminal_snapshots %}
   <h3 style="margin-top:0.75rem">Captured Terminal Snapshots</h3>
   <table>
-    <thead><tr><th>Terminal</th><th>Type</th><th>Commodities</th><th>Captured</th></tr></thead>
+    <thead><tr><th>Terminal</th><th>Type</th><th>Commodities</th><th>Status</th><th>Captured</th></tr></thead>
     <tbody>
       {% for s in terminal_snapshots %}
       <tr>
         <td><strong>{{ s.terminal_name }}</strong></td>
         <td><span class="badge">{{ s.snap_type }}</span></td>
         <td>{{ s.prices | length }}</td>
+        <td><span class="badge">{{ s.status or 'active' }}</span></td>
         <td class="mono muted">{{ s.captured_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if logistics_jobs %}
+  <h3 style="margin-top:0.75rem">Open Logistics &amp; Hauling Jobs</h3>
+  <table>
+    <thead><tr><th>#</th><th>Type</th><th>Title</th><th>Qty (SCU)</th><th>Route</th><th>Max Box</th><th>Payout</th></tr></thead>
+    <tbody>
+      {% for lj in logistics_jobs %}
+      <tr>
+        <td class="mono">#{{ lj.id }}</td>
+        <td><span class="badge">{{ lj.job_type }}</span></td>
+        <td>{{ lj.title }}</td>
+        <td>{{ lj.qty_scu if lj.qty_scu is not none else '-' }}</td>
+        <td class="muted">{{ lj.origin_terminal or '?' }} &rarr; {{ lj.destination_terminal or '?' }}</td>
+        <td>{{ lj.max_box_size_scu if lj.max_box_size_scu is not none else '-' }}</td>
+        <td>{{ "{:,.0f} aUEC".format(lj.payout_auec) if lj.payout_auec is not none else '-' }}</td>
       </tr>
       {% endfor %}
     </tbody>

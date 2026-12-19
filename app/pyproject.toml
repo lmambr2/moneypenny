@@ -17,6 +17,7 @@ dependencies = [
     "mcp>=2.3.0",
     "mutagen>=1.48.1",
     "numpy>=2.5.5",
+    "pillow>=11.0.0",
     "pydantic>=2.14.4",
     "python-multipart>=0.0.37",
     "pyyaml>=6.0.5",

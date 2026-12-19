@@ -44,10 +44,10 @@ class ScreenshotClassification(BaseModel):
 
 class CommodityPriceRow(BaseModel):
     commodity: str
-    price_buy: float | None = None
-    price_sell: float | None = None
-    scu_stock: float | None = None
-    max_scu: float | None = None
+    price_buy: float | None = Field(default=None, ge=0.0)
+    price_sell: float | None = Field(default=None, ge=0.0)
+    scu_stock: float | None = Field(default=None, ge=0.0)
+    max_scu: float | None = Field(default=None, ge=0.0)
     supply_status: str | None = None
     demand_status: str | None = None
     box_sizes_scu: list[float] = Field(default_factory=list)
@@ -66,7 +66,7 @@ class AsopShipRow(BaseModel):
     ship_name: str
     location: str | None = None
     hull_status: str = "UNKNOWN"
-    qty: int = 1
+    qty: int = Field(default=1, ge=1)
     row_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
@@ -78,9 +78,9 @@ class AsopHangarExtraction(BaseModel):
 class RefineryOrderRow(BaseModel):
     ore_type: str
     method: str | None = None
-    yield_scu: float = 0.0
-    fee_auec: float | None = None
-    minutes_remaining: float | None = None
+    yield_scu: float = Field(default=0.0, ge=0.0)
+    fee_auec: float | None = Field(default=None, ge=0.0)
+    minutes_remaining: float | None = Field(default=None, ge=0.0)
     ready_for_pickup: bool = False
     row_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
@@ -93,11 +93,11 @@ class RefineryOrderExtraction(BaseModel):
 class ContractHaulingExtraction(BaseModel):
     title: str
     commodity: str | None = None
-    qty_scu: float | None = None
+    qty_scu: float | None = Field(default=None, ge=0.0)
     origin_terminal: str | None = None
     destination_terminal: str | None = None
-    payout_auec: float | None = None
-    max_box_size_scu: float | None = None
+    payout_auec: float | None = Field(default=None, ge=0.0)
+    max_box_size_scu: float | None = Field(default=None, ge=0.0)
     notes: str | None = None
 
 

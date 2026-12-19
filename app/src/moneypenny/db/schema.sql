@@ -379,6 +379,7 @@ CREATE TABLE IF NOT EXISTS logistics_jobs (
   destination_terminal TEXT,
   payout_auec REAL,
   min_cargo_scu INTEGER,
+  max_box_size_scu REAL,
   notes TEXT,
   created_by TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))

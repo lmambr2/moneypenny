@@ -33,7 +33,15 @@ from fastapi.templating import Jinja2Templates
 
 from moneypenny import __version__
 from moneypenny.economy import ORE_CATALOG, REFINERY_METHODS, calculate_refinery, sync_ship_list_to_db
+from moneypenny.ingest_schemas import IngestReviewDecision
 from moneypenny.mcp_server import build_mcp_router
+from moneypenny.ocr_ingest import (
+    ALLOWED_EXTENSIONS,
+    MAX_BATCH_FILES,
+    MAX_SCREENSHOT_BYTES,
+    apply_ingest_review,
+    create_ingest_router,
+)
 from moneypenny.rag import export_markdown_document
 from moneypenny.rights import Identity, Role, link_web_user_to_ts_groups
 from moneypenny.runtime import AppRuntime
@@ -752,6 +760,9 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
 
     @app.get("/economy", response_class=HTMLResponse)
     async def economy_page(request: Request, sess: dict[str, Any] = Depends(_require_user)) -> Response:
+        ident = await _web_identity(sess)
+        is_analyst = runtime.rights.effective_role(ident) >= Role.ANALYST
+        pending_reviews = runtime.db.list_ingest_jobs(status="NEEDS_REVIEW", limit=12) if is_analyst else []
         return _TEMPLATES.TemplateResponse(
             request,
             "economy.html",
@@ -764,6 +775,10 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 work_orders=runtime.db.list_work_orders(20),
                 fleet=runtime.db.list_fleet(),
                 terminal_snapshots=runtime.db.list_terminal_snapshots("", limit=12),
+                logistics_jobs=runtime.db.list_logistics_jobs(limit=12),
+                ocr_ingest_available=runtime.ocr_ingest_available,
+                is_analyst=is_analyst,
+                pending_ingest_reviews=pending_reviews,
             ),
         )
 
@@ -836,6 +851,115 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         cnt = int(snap["count"])
         return HTMLResponse(
             f'<div class="flash">Captured <strong>{term_esc}</strong> ({cnt} commodities indexed for !trade).</div>'
+        )
+
+    @app.post("/actions/economy/ingest-screenshots", response_class=HTMLResponse)
+    async def action_ingest_screenshots(
+        files: list[UploadFile] = File(...),
+        batch_id: str | None = Form(default=None),
+        source_channel: str = Form(default="operator_console"),
+        sess: dict[str, Any] = Depends(_require_csrf),
+    ) -> HTMLResponse:
+        ident = await _web_identity(sess)
+        ok, reason = runtime.rights.check_command("trade", ident)
+        if not ok:
+            raise HTTPException(status_code=403, detail=reason)
+        if runtime.ocr_worker is None:
+            return HTMLResponse(
+                '<div class="flash error">OCR ingest worker is unavailable.</div>',
+                status_code=503,
+            )
+        if not files or len(files) > MAX_BATCH_FILES:
+            return HTMLResponse(
+                f'<div class="flash error">Upload between 1 and {MAX_BATCH_FILES} screenshots per request.</div>',
+                status_code=400,
+            )
+        clean_batch = (batch_id or "").strip() or None
+        clean_channel = (source_channel or "").strip() or "operator_console"
+        staged: list[tuple[str, bytes]] = []
+        for upload in files:
+            filename = upload.filename or "upload.png"
+            ext = Path(filename).suffix.lower()
+            if ext not in ALLOWED_EXTENSIONS:
+                ext_esc = html.escape(ext or "(none)", quote=True)
+                return HTMLResponse(
+                    f'<div class="flash error">Unsupported screenshot extension: {ext_esc}.</div>',
+                    status_code=400,
+                )
+            content = await upload.read(MAX_SCREENSHOT_BYTES + 1)
+            if len(content) > MAX_SCREENSHOT_BYTES:
+                return HTMLResponse(
+                    '<div class="flash error">Screenshot exceeds 16 MB limit.</div>',
+                    status_code=413,
+                )
+            if not content:
+                return HTMLResponse(
+                    '<div class="flash error">Screenshot file is empty.</div>',
+                    status_code=400,
+                )
+            staged.append((filename, content))
+
+        owner_key = str(sess.get("user_id") or sess.get("username") or "")
+        queued = 0
+        deduped = 0
+        for filename, content in staged:
+            try:
+                res = await runtime.ocr_worker.enqueue_file(
+                    owner_key=owner_key,
+                    source_channel=clean_channel,
+                    file_bytes=content,
+                    filename=filename,
+                    uploads_dir=runtime.paths.data_dir / "ingest_uploads",
+                    batch_id=clean_batch,
+                )
+            except ValueError as exc:
+                msg = html.escape(str(exc), quote=True)
+                return HTMLResponse(f'<div class="flash error">{msg}</div>', status_code=400)
+            if res.deduplicated:
+                deduped += 1
+            else:
+                queued += 1
+        batch_note = f" (batch <code>{html.escape(clean_batch, quote=True)}</code>)" if clean_batch else ""
+        dedup_note = f" ({deduped} deduplicated)" if deduped else ""
+        return HTMLResponse(
+            f'<div class="flash">Queued <strong>{queued}</strong> screenshot(s) for background OCR'
+            f"{batch_note}{dedup_note}.</div>"
+        )
+
+    @app.post("/actions/economy/ingest-review/{ingest_job_id}", response_class=HTMLResponse)
+    async def action_ingest_review(
+        ingest_job_id: int,
+        decision: str = Form(...),
+        sess: dict[str, Any] = Depends(_require_csrf),
+    ) -> HTMLResponse:
+        ident = await _web_identity(sess)
+        if runtime.rights.effective_role(ident) < Role.ANALYST:
+            raise HTTPException(status_code=403, detail="Analyst role required")
+        if runtime.ocr_worker is None:
+            return HTMLResponse(
+                '<div class="flash error">OCR ingest worker is unavailable.</div>',
+                status_code=503,
+            )
+        action = decision.strip().lower()
+        if action not in ("approve", "reject"):
+            return HTMLResponse(
+                '<div class="flash error">Invalid review action.</div>',
+                status_code=400,
+            )
+        reviewer_key = str(sess.get("user_id") or sess.get("username") or "")
+        try:
+            res = await apply_ingest_review(
+                runtime.ocr_worker,
+                ingest_job_id,
+                IngestReviewDecision(action=action),  # type: ignore[arg-type]
+                reviewer_key,
+            )
+        except HTTPException as exc:
+            detail = html.escape(str(exc.detail), quote=True)
+            return HTMLResponse(f'<div class="flash error">{detail}</div>', status_code=exc.status_code)
+        status_esc = html.escape(str(res.get("status", "")), quote=True)
+        return HTMLResponse(
+            f'<div class="flash">Job <strong>#{ingest_job_id}</strong> marked <strong>{status_esc}</strong>.</div>'
         )
 
     @app.post("/actions/economy/crew", response_class=HTMLResponse)
@@ -1117,56 +1241,43 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             f"({len(report.dropped)} dropped){dropped_note}.</div>"
         )
 
-    # ── OCR Ingest router (optional; owned by moneypenny.ocr_ingest) ──
-    try:
-        from moneypenny.ocr_ingest import create_ingest_router as _create_ingest_router
-    except ImportError:
-        log.info("OCR ingest router not mounted (module unavailable)")
-        return app
+    # ── OCR Ingest JSON API router (owned by moneypenny.ocr_ingest) ──────────
+    def _ingest_owner_key(sess: dict[str, Any]) -> str:
+        return str(sess.get("user_id") or sess.get("username") or "")
 
-    try:
-        def _ingest_owner_key(sess: dict[str, Any]) -> str:
-            return str(sess.get("user_id") or sess.get("username") or "")
+    async def get_current_owner_key(request: Request) -> str:
+        sess = _require_user(request)
+        await _require_csrf(request, sess)
+        ident = await _web_identity(sess)
+        ok, reason = runtime.rights.check_command("trade", ident)
+        if not ok:
+            raise HTTPException(status_code=403, detail=reason)
+        return _ingest_owner_key(sess)
 
-        async def get_current_owner_key(request: Request) -> str:
-            sess = _require_user(request)
-            await _require_csrf(request, sess)
-            ident = await _web_identity(sess)
-            ok, reason = runtime.rights.check_command("trade", ident)
-            if not ok:
-                raise HTTPException(status_code=403, detail=reason)
-            return _ingest_owner_key(sess)
+    async def _require_csrf_header(request: Request, sess: dict[str, Any]) -> None:
+        token = request.headers.get("X-CSRF-Token", "").strip()
+        expected = str(sess.get("csrf_token") or "")
+        if not token or not expected or not hmac.compare_digest(token, expected):
+            raise HTTPException(status_code=403, detail="CSRF token invalid or missing")
 
-        async def _require_csrf_header(request: Request, sess: dict[str, Any]) -> None:
-            token = request.headers.get("X-CSRF-Token", "").strip()
-            expected = str(sess.get("csrf_token") or "")
-            if not token or not expected or not hmac.compare_digest(token, expected):
-                raise HTTPException(status_code=403, detail="CSRF token invalid or missing")
+    async def require_analyst_owner_key(request: Request) -> str:
+        sess = _require_user(request)
+        await _require_csrf_header(request, sess)
+        ident = await _web_identity(sess)
+        eff = runtime.rights.effective_role(ident)
+        if eff < Role.ANALYST:
+            raise HTTPException(status_code=403, detail="Analyst role required")
+        return _ingest_owner_key(sess)
 
-        async def require_analyst_owner_key(request: Request) -> str:
-            sess = _require_user(request)
-            await _require_csrf_header(request, sess)
-            ident = await _web_identity(sess)
-            eff = runtime.rights.effective_role(ident)
-            if eff < Role.ANALYST:
-                raise HTTPException(status_code=403, detail="Analyst role required")
-            return _ingest_owner_key(sess)
-
-        if runtime.ocr_worker is not None:
-            ingest_router = _create_ingest_router(
-                worker=runtime.ocr_worker,
-                uploads_dir=runtime.paths.data_dir / "ingest_uploads",
-                get_current_owner_key=get_current_owner_key,
-                require_analyst_owner_key=require_analyst_owner_key,
-            )
-            app.include_router(ingest_router)
-        else:
-            log.info("OCR ingest router not mounted (worker unavailable)")
-    except ImportError:
-        log.info("OCR ingest router not mounted (module unavailable)")
-        return app
-    except Exception:
-        log.exception("OCR ingest router mount failed")
-        raise
+    if runtime.ocr_worker is not None:
+        ingest_router = create_ingest_router(
+            worker=runtime.ocr_worker,
+            uploads_dir=runtime.paths.data_dir / "ingest_uploads",
+            get_current_owner_key=get_current_owner_key,
+            require_analyst_owner_key=require_analyst_owner_key,
+        )
+        app.include_router(ingest_router)
+    else:
+        log.info("OCR ingest router not mounted (worker unavailable)")
 
     return app

@@ -15,10 +15,13 @@ import hashlib
 import io
 import json
 import logging
+import os
+import re
 import sqlite3
+import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,7 @@ import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, ValidationError
 
+from moneypenny.db.store import ensure_ingest_schema
 from moneypenny.ingest_schemas import (
     AsopHangarExtraction,
     CommodityTerminalExtraction,
@@ -42,20 +46,90 @@ from moneypenny.ingest_schemas import (
 
 try:
     from PIL import Image, ImageEnhance, ImageOps
-except ImportError:  # pragma: no cover - optional preprocessing fallback
+except ImportError:  # pragma: no cover - pillow is a declared dependency
     Image = None  # type: ignore[assignment]
 
 logger = logging.getLogger("moneypenny.ocr_ingest")
 
+__all__ = [
+    "ALLOWED_EXTENSIONS",
+    "AUTO_COMMIT_CONFIDENCE_THRESHOLD",
+    "CanonicalDictionaries",
+    "DEFAULT_SC_COMMODITIES",
+    "DEFAULT_SC_TERMINALS",
+    "EXTRACT_MODEL_MAP",
+    "EXTRACT_PROMPTS",
+    "MAX_BATCH_FILES",
+    "MAX_SCREENSHOT_BYTES",
+    "OcrIngestWorker",
+    "PRICE_OUTLIER_MAX_DEVIATION",
+    "VisionOcrConfig",
+    "VisionOcrRunner",
+    "apply_ingest_review",
+    "canonicalize_and_validate",
+    "commit_canonical_payload",
+    "create_ingest_router",
+    "ensure_ingest_schema",
+]
+
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
+MAX_BATCH_FILES = 20
 AUTO_COMMIT_CONFIDENCE_THRESHOLD = 0.85
 _MERGE_WINDOW_S = 120
-_TABLE_INFO_SQL = {
-    "economy_terminal_snapshots": "PRAGMA table_info(economy_terminal_snapshots)",
-    "user_ships": "PRAGMA table_info(user_ships)",
-}
+_BATCH_MERGE_WINDOW_S = 3600
 PRICE_OUTLIER_MAX_DEVIATION = 0.35
+
+DEFAULT_SC_COMMODITIES: tuple[str, ...] = (
+    "Medical Supplies",
+    "Stims",
+    "Processed Food",
+    "Distilled Spirits",
+    "Agricultural Supplies",
+    "Scrap",
+    "Compboard",
+    "CMAT",
+    "RMC",
+    "Altruciatoxin",
+    "WiDoW",
+    "Maze",
+    "SLAM",
+    "Neon",
+    "E'tam",
+    "Astatine",
+    "Chlorine",
+    "Fluorine",
+    "Hydrogen",
+    "Iodine",
+    "Helium",
+)
+
+DEFAULT_SC_TERMINALS: tuple[str, ...] = (
+    "Area18 TDD",
+    "Orison TDD",
+    "New Babbage TDD",
+    "Lorville CBD",
+    "Lorville L19 Admin",
+    "Seraphim Station",
+    "Everus Harbor",
+    "Baijini Point",
+    "Port Tressler",
+    "Grim HEX",
+    "CRU-L1",
+    "HUR-L1",
+    "HUR-L2",
+    "ARC-L1",
+    "MIC-L1",
+    "Magnus Gateway",
+    "Pyro Gateway",
+    "Terra Gateway",
+    "Ruin Station",
+    "Checkmate",
+    "Orbituary",
+    "Brio's Breaker Yard",
+    "Devlin Scrap & Salvage",
+    "Samson & Son's Salvage Center",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +192,7 @@ class VisionOcrConfig:
     uploads_dir: Path = Path("data/ingest_uploads")
     request_timeout_s: float = 90.0
     auto_commit_threshold: float = AUTO_COMMIT_CONFIDENCE_THRESHOLD
+    enabled: bool = True
 
 
 @dataclass(slots=True)
@@ -129,12 +204,15 @@ class CanonicalDictionaries:
     ships: list[str] = field(default_factory=list)
     refinery_methods: list[str] = field(
         default_factory=lambda: [
-            "dinyx",
-            "ferron",
-            "pyrometric",
-            "thermokline",
-            "electrostarolysis",
-            "kazen",
+            "Dinyx Solventation",
+            "Ferron Exchange",
+            "Pyrometric Chromalysis",
+            "Cormack Method",
+            "Thermonatic Deposition",
+            "XCR Reaction",
+            "Electrostarolysis",
+            "Kazen Winnowing",
+            "Gaskin Process",
         ]
     )
     # Optional median price lookup: commodity_lower -> median aUEC/SCU from UEX cache
@@ -142,7 +220,7 @@ class CanonicalDictionaries:
 
 
 # ---------------------------------------------------------------------------
-# Schema ensure (idempotent column adds + new tables)
+# Small Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -150,83 +228,64 @@ def _unix_now() -> int:
     return int(time.time())
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    sql = _TABLE_INFO_SQL.get(table)
-    if sql is None:
-        return set()
+def _normalize_base_v1(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.endswith("/v1") else f"{cleaned}/v1"
+
+
+def _has_valid_image_magic(raw_bytes: bytes) -> bool:
+    if len(raw_bytes) < 12:
+        return False
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return True
+    return raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
+
+
+def _make_strict_schema(node: Any) -> Any:
+    """Recursively add ``additionalProperties: false`` to JSON object schemas."""
+    if isinstance(node, list):
+        return [_make_strict_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _make_strict_schema(v) for k, v in node.items()}
+    if out.get("type") == "object" and "properties" in out and "additionalProperties" not in out:
+        out["additionalProperties"] = False
+    return out
+
+
+def _extract_json_text(raw: str) -> str:
+    text = raw.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+    if fence:
+        return fence.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
+def _atomic_write_if_missing(dest_path: Path, data: bytes) -> None:
+    """Write ``data`` to ``dest_path`` atomically without clobbering an existing file."""
+    if dest_path.exists():
+        return
+    tmp_path: Path | None = None
     try:
-        rows = conn.execute(sql).fetchall()
-    except sqlite3.Error:
-        return set()
-    return {str(r[1]) for r in rows}
-
-
-def ensure_ingest_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently add columns/tables the OCR ingest pipeline needs.
-
-    Existing single-shot OCR tables are left in place; only missing columns are added.
-    """
-    econ_cols = _table_columns(conn, "economy_terminal_snapshots")
-    if econ_cols and "batch_id" not in econ_cols:
-        conn.execute("ALTER TABLE economy_terminal_snapshots ADD COLUMN batch_id TEXT")
-    if econ_cols and "ingest_job_id" not in econ_cols:
-        conn.execute("ALTER TABLE economy_terminal_snapshots ADD COLUMN ingest_job_id INTEGER")
-
-    ship_cols = _table_columns(conn, "user_ships")
-    if ship_cols and "source" not in ship_cols:
-        conn.execute("ALTER TABLE user_ships ADD COLUMN source TEXT")
-    if ship_cols and "hull_status" not in ship_cols:
-        conn.execute("ALTER TABLE user_ships ADD COLUMN hull_status TEXT")
-    if ship_cols and "last_seen_location" not in ship_cols:
-        conn.execute("ALTER TABLE user_ships ADD COLUMN last_seen_location TEXT")
-
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS ingest_jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            batch_id TEXT,
-            owner_key TEXT NOT NULL,
-            source_channel TEXT,
-            file_path TEXT NOT NULL,
-            screenshot_sha256 TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'PENDING',
-            detected_kind TEXT,
-            environment TEXT,
-            classifier_conf REAL,
-            flags_json TEXT,
-            raw_json TEXT,
-            canonical_json TEXT,
-            error_message TEXT,
-            reviewed_by TEXT,
-            reviewed_at TEXT,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-        );
-        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status ON ingest_jobs(status);
-        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_sha ON ingest_jobs(screenshot_sha256);
-        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_batch ON ingest_jobs(batch_id);
-
-        CREATE TABLE IF NOT EXISTS logistics_jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            job_type TEXT NOT NULL,
-            title TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'OPEN',
-            priority TEXT NOT NULL DEFAULT 'NORMAL',
-            work_order_id INTEGER,
-            ingest_job_id INTEGER,
-            commodity TEXT,
-            qty_scu REAL,
-            origin_terminal TEXT,
-            destination_terminal TEXT,
-            payout_auec REAL,
-            min_cargo_scu INTEGER,
-            notes TEXT,
-            created_by TEXT,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-        );
-        CREATE INDEX IF NOT EXISTS idx_logistics_jobs_ingest ON logistics_jobs(ingest_job_id);
-        """
-    )
+        fd, tmp_name = tempfile.mkstemp(dir=str(dest_path.parent), prefix=".ingest-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if not dest_path.exists():
+            os.replace(tmp_path, dest_path)
+            tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -240,24 +299,29 @@ def _encode_image_for_vlm(
     max_edge_px: int,
     enhance_terminal: bool = False,
 ) -> tuple[str, str]:
-    """Load, optionally resize/enhance, and base64-encode an image for a VLM call."""
+    """Load, validate header, optionally resize/enhance, and base64-encode an image."""
     raw_bytes = file_path.read_bytes()
+    if not raw_bytes or not _has_valid_image_magic(raw_bytes):
+        raise ValueError("Invalid or unsupported image file header.")
     if Image is None:
         ext = file_path.suffix.lower().lstrip(".")
         mime = "image/jpeg" if ext in {"jpg", "jpeg"} else f"image/{ext or 'png'}"
         return mime, base64.b64encode(raw_bytes).decode("ascii")
 
-    with Image.open(io.BytesIO(raw_bytes)) as img:
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        if max(img.size) > max_edge_px:
-            img.thumbnail((max_edge_px, max_edge_px), Image.Resampling.LANCZOS)
-        if enhance_terminal:
-            # Mild contrast & sharpness boost improves translucent kiosk digits
-            img = ImageEnhance.Contrast(img).enhance(1.18)
-            img = ImageEnhance.Sharpness(img).enhance(1.25)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        return "image/png", base64.b64encode(buf.getvalue()).decode("ascii")
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            if max(img.size) > max_edge_px:
+                img.thumbnail((max_edge_px, max_edge_px), Image.Resampling.LANCZOS)
+            if enhance_terminal:
+                # Mild contrast & sharpness boost improves translucent kiosk digits
+                img = ImageEnhance.Contrast(img).enhance(1.18)
+                img = ImageEnhance.Sharpness(img).enhance(1.25)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            return "image/png", base64.b64encode(buf.getvalue()).decode("ascii")
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"Corrupt or unreadable screenshot image: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -272,14 +336,27 @@ class VisionOcrRunner:
     def __init__(self, config: VisionOcrConfig, client: httpx.AsyncClient | None = None) -> None:
         self._cfg = config
         self._owns_client = client is None
+        self._client = client or self._build_client(config)
+
+    @staticmethod
+    def _build_client(config: VisionOcrConfig) -> httpx.AsyncClient:
         headers = {"Content-Type": "application/json"}
         if config.llm_api_key:
             headers["Authorization"] = f"Bearer {config.llm_api_key}"
-        self._client = client or httpx.AsyncClient(
-            base_url=config.llm_base_url.rstrip("/"),
+        return httpx.AsyncClient(
+            base_url=_normalize_base_v1(config.llm_base_url),
             headers=headers,
             timeout=config.request_timeout_s,
         )
+
+    def update_config(self, config: VisionOcrConfig) -> None:
+        """Hot-reload vision endpoint, model, API key, timeout, and enabled state."""
+        self._cfg = config
+        if self._owns_client:
+            old_client = self._client
+            self._client = self._build_client(config)
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(old_client.aclose())
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -295,14 +372,19 @@ class VisionOcrRunner:
         max_edge_px: int,
         enhance_terminal: bool = False,
     ) -> Any:
+        if not self._cfg.enabled:
+            raise RuntimeError("Vision LLM is disabled in settings.")
+        if not _normalize_base_v1(self._cfg.llm_base_url) or not self._cfg.vision_model.strip():
+            raise RuntimeError("Vision LLM endpoint or model is not configured.")
+
         mime, b64 = await asyncio.to_thread(
             _encode_image_for_vlm,
             image_path,
             max_edge_px=max_edge_px,
             enhance_terminal=enhance_terminal,
         )
-        schema = response_model.model_json_schema()
-        payload = {
+        schema = _make_strict_schema(response_model.model_json_schema())
+        payload: dict[str, Any] = {
             "model": self._cfg.vision_model,
             "temperature": 0.0,
             "response_format": {
@@ -328,9 +410,20 @@ class VisionOcrRunner:
             ],
         }
         resp = await self._client.post("/chat/completions", json=payload)
+        if resp.status_code == 400:
+            fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+            resp = await self._client.post("/chat/completions", json=fallback_payload)
         resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        return response_model.model_validate_json(content)
+
+        try:
+            body = resp.json()
+            choices = body.get("choices") or []
+            content = str(choices[0]["message"]["content"] or "")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise ValueError("Malformed or empty VLM completion response.") from exc
+        if not content.strip():
+            raise ValueError("Malformed or empty VLM completion response.")
+        return response_model.model_validate_json(_extract_json_text(content))
 
     async def classify(self, image_path: Path) -> ScreenshotClassification:
         """Stage 1: fast classification on a downscaled ~768px image."""
@@ -365,16 +458,40 @@ class VisionOcrRunner:
 
 def _snap_name(raw: str, candidates: list[str], cutoff: float = 0.82) -> tuple[str, bool]:
     """Fuzzy-snap an OCR string to a canonical catalog name."""
-    if not candidates:
-        return raw.strip(), True
-    lookup = {c.lower(): c for c in candidates}
     cleaned = raw.strip()
+    if not candidates:
+        return cleaned, True
+    lookup = {c.lower(): c for c in candidates}
     if cleaned.lower() in lookup:
         return lookup[cleaned.lower()], True
     matches = difflib.get_close_matches(cleaned.lower(), list(lookup.keys()), n=1, cutoff=cutoff)
     if matches:
         return lookup[matches[0]], True
     return cleaned, False
+
+
+def _snap_refinery_method(raw: str, candidates: list[str]) -> tuple[str, bool]:
+    """Snap either short refinery slugs ('dinyx') or full names ('Dinyx Solventation')."""
+    snapped, ok = _snap_name(raw, candidates, cutoff=0.78)
+    if ok or not candidates:
+        return snapped, ok
+    cleaned_tokens = raw.strip().lower().split()
+    if not cleaned_tokens:
+        return raw.strip(), False
+    lead = cleaned_tokens[0]
+    for cand in candidates:
+        cand_tokens = cand.lower().split()
+        if cand_tokens and cand_tokens[0] == lead:
+            return cand, True
+    first_words = [c.lower().split()[0] for c in candidates if c.split()]
+    matches = difflib.get_close_matches(lead, first_words, n=1, cutoff=0.80)
+    if matches:
+        target = matches[0]
+        for cand in candidates:
+            cand_tokens = cand.lower().split()
+            if cand_tokens and cand_tokens[0] == target:
+                return cand, True
+    return raw.strip(), False
 
 
 def canonicalize_and_validate(
@@ -408,9 +525,7 @@ def canonicalize_and_validate(
                     if val is not None:
                         deviation = abs(val - median) / median
                         if deviation > PRICE_OUTLIER_MAX_DEVIATION:
-                            flags.append(
-                                f"row[{idx}]:price_outlier:{snapped_comm}:{field_name}={val}"
-                            )
+                            flags.append(f"row[{idx}]:price_outlier:{snapped_comm}:{field_name}={val}")
 
     elif isinstance(extracted, AsopHangarExtraction):
         if not extracted.ships:
@@ -432,7 +547,7 @@ def canonicalize_and_validate(
             if not ore_ok:
                 flags.append(f"row[{idx}]:unmatched_ore:{row['ore_type']}")
             if row.get("method"):
-                snapped_m, m_ok = _snap_name(row["method"], dictionaries.refinery_methods)
+                snapped_m, m_ok = _snap_refinery_method(row["method"], dictionaries.refinery_methods)
                 row["method"] = snapped_m
                 if not m_ok:
                     flags.append(f"row[{idx}]:unmatched_method:{row['method']}")
@@ -454,6 +569,34 @@ def canonicalize_and_validate(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_actor_profile(
+    conn: sqlite3.Connection, owner_key: str
+) -> tuple[str, str | None, str | None]:
+    """Return ``(actor_name, username, ts_nickname)`` for ``owner_key`` if present in ``users``."""
+    try:
+        has_users = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+        ).fetchone()
+        if not has_users:
+            return owner_key, None, None
+        row = conn.execute(
+            "SELECT username, ts_nickname FROM users WHERE id = ?",
+            (owner_key,),
+        ).fetchone()
+    except sqlite3.Error:
+        return owner_key, None, None
+    if not row:
+        return owner_key, None, None
+    username = str(row[0] or "").strip() or None
+    ts_nick = str(row[1] or "").strip() or None
+    actor_name = ts_nick or username or owner_key
+    return actor_name, username, ts_nick
+
+
+def _normalize_ship_id(ship_name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", ship_name.lower()).strip("_") or "unknown_ship"
+
+
 def commit_canonical_payload(
     conn: sqlite3.Connection,
     *,
@@ -466,39 +609,49 @@ def commit_canonical_payload(
     verified_status: str,
 ) -> dict[str, Any]:
     """Write a validated or human-approved OCR payload to the target domain table(s)."""
+    actor_name, _username, ts_nickname = _resolve_actor_profile(conn, owner_key)
+    matched_user = _username is not None or ts_nickname is not None
+
     if kind == ScreenshotKind.COMMODITY_TERMINAL:
-        # Merge into an existing snapshot if part of the same batch & terminal within 2 min
         now = _unix_now()
         existing = conn.execute(
             """
             SELECT id, prices_json
             FROM economy_terminal_snapshots
-            WHERE created_by = ?
+            WHERE created_by IN (?, ?)
               AND terminal_name = ?
               AND (
-                    (batch_id IS NOT NULL AND batch_id = ?)
+                    (batch_id IS NOT NULL AND batch_id = ? AND received_at >= ?)
                     OR received_at >= ?
                   )
             ORDER BY id DESC
             LIMIT 1
             """,
-            (owner_key, payload["terminal_name"], batch_id, now - _MERGE_WINDOW_S),
+            (
+                owner_key,
+                actor_name,
+                payload["terminal_name"],
+                batch_id,
+                now - _BATCH_MERGE_WINDOW_S,
+                now - _MERGE_WINDOW_S,
+            ),
         ).fetchone()
 
         if existing:
             merged_by_comm = {
-                row["commodity"].lower(): row for row in json.loads(existing["prices_json"])
+                str(row["commodity"]).lower(): row for row in json.loads(existing["prices_json"])
             }
             for row in payload.get("prices", []):
-                merged_by_comm[row["commodity"].lower()] = row
+                merged_by_comm[str(row["commodity"]).lower()] = row
             conn.execute(
                 """
                 UPDATE economy_terminal_snapshots
-                SET prices_json = ?, status = ?, ingest_job_id = ?
+                SET prices_json = ?, received_at = ?, status = ?, ingest_job_id = ?
                 WHERE id = ?
                 """,
                 (
                     json.dumps(list(merged_by_comm.values())),
+                    now,
                     verified_status,
                     ingest_job_id,
                     existing["id"],
@@ -529,7 +682,7 @@ def commit_canonical_payload(
                 now,
                 now,
                 verified_status,
-                owner_key,
+                actor_name,
                 ingest_job_id,
                 batch_id,
             ),
@@ -537,18 +690,50 @@ def commit_canonical_payload(
         return {"table": "economy_terminal_snapshots", "inserted_id": cur.lastrowid}
 
     if kind == ScreenshotKind.ASOP_HANGAR:
-        # Ensure hangar_profiles row exists for owner_key
         now = _unix_now()
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO hangar_profiles (owner_key, updated_at)
-            VALUES (?, ?)
-            """,
-            (owner_key, now),
-        )
-        upserted = 0
+        if matched_user:
+            display_name = ts_nickname or _username
+            conn.execute(
+                """
+                INSERT INTO hangar_profiles (owner_key, callsign, display_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(owner_key) DO UPDATE SET
+                    callsign = COALESCE(hangar_profiles.callsign, excluded.callsign),
+                    display_name = COALESCE(hangar_profiles.display_name, excluded.display_name),
+                    updated_at = excluded.updated_at
+                """,
+                (owner_key, ts_nickname, display_name, now),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO hangar_profiles (owner_key, updated_at)
+                VALUES (?, ?)
+                """,
+                (owner_key, now),
+            )
+
+        aggregated: dict[str, dict[str, Any]] = {}
         for ship in payload.get("ships", []):
-            ship_id = ship["ship_name"].lower().replace(" ", "_")
+            ship_id = _normalize_ship_id(str(ship["ship_name"]))
+            qty = max(1, int(ship.get("qty", 1)))
+            location = ship.get("location") or payload.get("terminal_location")
+            hull_status = ship.get("hull_status", "UNKNOWN")
+            if ship_id in aggregated:
+                aggregated[ship_id]["qty"] += qty
+                if location and not aggregated[ship_id]["location"]:
+                    aggregated[ship_id]["location"] = location
+                if hull_status != "UNKNOWN":
+                    aggregated[ship_id]["hull_status"] = hull_status
+            else:
+                aggregated[ship_id] = {
+                    "ship_name": ship["ship_name"],
+                    "qty": qty,
+                    "hull_status": hull_status,
+                    "location": location,
+                }
+
+        for ship_id, info in aggregated.items():
             conn.execute(
                 """
                 INSERT INTO user_ships (
@@ -562,7 +747,7 @@ def commit_canonical_payload(
                 )
                 ON CONFLICT(owner_key, ship_id) DO UPDATE SET
                     ship_name = excluded.ship_name,
-                    qty = MAX(user_ships.qty, excluded.qty),
+                    qty = excluded.qty,
                     source = 'ocr_asop',
                     hull_status = excluded.hull_status,
                     last_seen_location = COALESCE(excluded.last_seen_location, user_ships.last_seen_location),
@@ -571,15 +756,14 @@ def commit_canonical_payload(
                 (
                     owner_key,
                     ship_id,
-                    ship["ship_name"],
-                    ship.get("qty", 1),
+                    info["ship_name"],
+                    info["qty"],
                     now,
-                    ship.get("hull_status", "UNKNOWN"),
-                    ship.get("location") or payload.get("terminal_location"),
+                    info["hull_status"],
+                    info["location"],
                 ),
             )
-            upserted += 1
-        return {"table": "user_ships", "upserted_count": upserted}
+        return {"table": "user_ships", "upserted_count": len(aggregated)}
 
     if kind == ScreenshotKind.REFINERY_ORDER:
         created_jobs: list[int] = []
@@ -593,8 +777,8 @@ def commit_canonical_payload(
                 (
                     f"Refined {order['ore_type']} ({station})",
                     int(round(order.get("yield_scu") or 0)),
-                    json.dumps(order),
-                    owner_key,
+                    json.dumps([order]),
+                    actor_name,
                     _unix_now(),
                 ),
             )
@@ -615,7 +799,7 @@ def commit_canonical_payload(
                         order["yield_scu"],
                         station,
                         int(round(order["yield_scu"])),
-                        owner_key,
+                        actor_name,
                     ),
                 )
                 if lj_cur.lastrowid is not None:
@@ -629,9 +813,9 @@ def commit_canonical_payload(
             INSERT INTO logistics_jobs (
                 job_type, title, status, priority, ingest_job_id, commodity, qty_scu,
                 origin_terminal, destination_terminal, payout_auec, min_cargo_scu,
-                notes, created_by
+                max_box_size_scu, notes, created_by
             )
-            VALUES ('COMMODITY_HAUL', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ('COMMODITY_HAUL', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload["title"],
@@ -642,8 +826,9 @@ def commit_canonical_payload(
                 payload.get("destination_terminal"),
                 payload.get("payout_auec"),
                 int(round(qty)) if qty is not None else None,
+                payload.get("max_box_size_scu"),
                 payload.get("notes"),
-                owner_key,
+                actor_name,
             ),
         )
         return {"table": "logistics_jobs", "inserted_id": cur.lastrowid}
@@ -674,24 +859,53 @@ class OcrIngestWorker:
         self._on_event = on_event
         self._queue: asyncio.Queue[int] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
+        self._schema_ensured = False
 
-    def _connect(self) -> sqlite3.Connection:
+    def update_runner_config(self, config: VisionOcrConfig) -> None:
+        updater = getattr(self._runner, "update_config", None)
+        if callable(updater):
+            updater(config)
+
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self._db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 5000")
-        ensure_ingest_schema(conn)
-        return conn
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            if not self._schema_ensured:
+                conn.execute("PRAGMA journal_mode = WAL")
+                ensure_ingest_schema(conn)
+                conn.commit()
+                self._schema_ensured = True
+            yield conn
+            conn.commit()
+        except Exception:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     async def start(self) -> None:
-        """Recover any unfinished PENDING jobs from SQLite and start the worker loop."""
+        """Recover stale PROCESSING / unfinished PENDING jobs and start the worker loop."""
         with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE ingest_jobs
+                SET status = 'PENDING', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE status = 'PROCESSING'
+                """
+            )
             rows = conn.execute(
                 "SELECT id FROM ingest_jobs WHERE status = 'PENDING' ORDER BY id ASC"
             ).fetchall()
+        existing_queued = set(self._queue._queue)  # type: ignore[attr-defined]
         for row in rows:
-            await self._queue.put(int(row["id"]))
+            job_id = int(row["id"])
+            if job_id not in existing_queued:
+                await self._queue.put(job_id)
+                existing_queued.add(job_id)
         self._task = asyncio.create_task(self._run_loop(), name="moneypenny-ocr-ingest")
 
     async def stop(self) -> None:
@@ -711,21 +925,29 @@ class OcrIngestWorker:
         uploads_dir: Path,
         batch_id: str | None = None,
     ) -> IngestUploadResponse:
-        """Persist upload, deduplicate by SHA-256, and enqueue for background OCR."""
+        """Persist upload, deduplicate non-FAILED jobs by owner+SHA-256, and enqueue."""
         ext = Path(filename).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             raise ValueError(f"Unsupported screenshot extension: {ext}")
+        if not file_bytes:
+            raise ValueError("Screenshot file is empty.")
 
         sha256 = hashlib.sha256(file_bytes).hexdigest()
-        uploads_dir.mkdir(parents=True, exist_ok=True)
+        uploads_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         dest_path = uploads_dir / f"{sha256}{ext}"
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT id, batch_id, status FROM ingest_jobs WHERE screenshot_sha256 = ? AND owner_key = ?",
+                """
+                SELECT id, batch_id, status
+                FROM ingest_jobs
+                WHERE screenshot_sha256 = ? AND owner_key = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
                 (sha256, owner_key),
             ).fetchone()
-            if existing:
+            if existing and str(existing["status"]) != IngestStatus.FAILED.value:
                 return IngestUploadResponse(
                     ingest_job_id=int(existing["id"]),
                     batch_id=existing["batch_id"],
@@ -734,17 +956,34 @@ class OcrIngestWorker:
                     deduplicated=True,
                 )
 
-            dest_path.write_bytes(file_bytes)
-            cur = conn.execute(
-                """
-                INSERT INTO ingest_jobs (
-                    batch_id, owner_key, source_channel, file_path, screenshot_sha256, status
+            _atomic_write_if_missing(dest_path, file_bytes)
+
+            if existing and str(existing["status"]) == IngestStatus.FAILED.value:
+                job_id = int(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE ingest_jobs
+                    SET batch_id = ?,
+                        source_channel = ?,
+                        file_path = ?,
+                        status = 'PENDING',
+                        error_message = NULL,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE id = ?
+                    """,
+                    (batch_id, source_channel, str(dest_path), job_id),
                 )
-                VALUES (?, ?, ?, ?, ?, 'PENDING')
-                """,
-                (batch_id, owner_key, source_channel, str(dest_path), sha256),
-            )
-            job_id = int(cur.lastrowid or 0)
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ingest_jobs (
+                        batch_id, owner_key, source_channel, file_path, screenshot_sha256, status
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'PENDING')
+                    """,
+                    (batch_id, owner_key, source_channel, str(dest_path), sha256),
+                )
+                job_id = int(cur.lastrowid or 0)
 
         await self._queue.put(job_id)
         return IngestUploadResponse(
@@ -854,7 +1093,15 @@ class OcrIngestWorker:
                     {"ingest_job_id": job_id, "kind": cls.kind, "flags": flags},
                 )
 
-        except (httpx.HTTPError, ValidationError, ValueError) as exc:
+        except (httpx.HTTPError, ValidationError, ValueError, OSError, RuntimeError) as exc:
+            self._mark_job(
+                job_id,
+                status=IngestStatus.FAILED,
+                error_message=str(exc)[:500],
+            )
+            await self._emit("ingest_failed", {"ingest_job_id": job_id, "error": str(exc)})
+        except Exception as exc:
+            logger.exception("Unexpected OCR failure for ingest_job_id=%s", job_id)
             self._mark_job(
                 job_id,
                 status=IngestStatus.FAILED,
@@ -909,8 +1156,118 @@ class OcrIngestWorker:
 
 
 # ---------------------------------------------------------------------------
-# FastAPI Router Factory (Mount inside moneypenny-app)
+# Review Helper & FastAPI Router Factory
 # ---------------------------------------------------------------------------
+
+
+async def apply_ingest_review(
+    worker: OcrIngestWorker,
+    ingest_job_id: int,
+    decision: IngestReviewDecision,
+    reviewer_key: str,
+) -> dict[str, Any]:
+    """Atomically approve or reject a ``NEEDS_REVIEW`` ingest job."""
+    result: dict[str, Any]
+    event_name: str
+    event_payload: dict[str, Any]
+
+    with worker._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute("SELECT * FROM ingest_jobs WHERE id = ?", (ingest_job_id,)).fetchone()
+        if not job:
+            raise HTTPException(status_code=404, detail="Ingest job not found.")
+
+        if str(job["status"]) != IngestStatus.NEEDS_REVIEW.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Ingest job is not awaiting review.",
+            )
+
+        if decision.action == "reject":
+            cur = conn.execute(
+                """
+                UPDATE ingest_jobs
+                SET status = 'REJECTED', reviewed_by = ?,
+                    reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ? AND status = 'NEEDS_REVIEW'
+                """,
+                (reviewer_key, ingest_job_id),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Ingest job is not awaiting review.",
+                )
+            event_name = "ingest_rejected"
+            event_payload = {"ingest_job_id": ingest_job_id}
+            result = {"ingest_job_id": ingest_job_id, "status": IngestStatus.REJECTED}
+        else:
+            try:
+                kind = decision.corrected_kind or ScreenshotKind(str(job["detected_kind"] or ""))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Unknown screenshot kind.") from exc
+            model_cls = EXTRACT_MODEL_MAP.get(kind)
+            if model_cls is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This screenshot kind cannot be committed.",
+                )
+            if decision.corrected_payload is not None:
+                raw_payload = decision.corrected_payload
+            else:
+                stored = str(job["canonical_json"] or "").strip()
+                if not stored:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Corrected payload is required when stored payload is empty.",
+                    )
+                try:
+                    raw_payload = json.loads(stored)
+                except json.JSONDecodeError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Stored payload is not valid JSON.",
+                    ) from exc
+            try:
+                payload = model_cls.model_validate(raw_payload).model_dump(mode="json")
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payload does not match the screenshot kind.",
+                ) from exc
+
+            commit_info = commit_canonical_payload(
+                conn,
+                ingest_job_id=ingest_job_id,
+                owner_key=job["owner_key"],
+                kind=kind,
+                payload=payload,
+                screenshot_sha256=job["screenshot_sha256"],
+                batch_id=job["batch_id"],
+                verified_status="verified",
+            )
+            cur = conn.execute(
+                """
+                UPDATE ingest_jobs
+                SET detected_kind = ?, canonical_json = ?, status = 'VERIFIED',
+                    reviewed_by = ?, reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ? AND status = 'NEEDS_REVIEW'
+                """,
+                (kind, json.dumps(payload), reviewer_key, ingest_job_id),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Ingest job is not awaiting review.",
+                )
+            event_name = "ingest_verified"
+            event_payload = {"ingest_job_id": ingest_job_id, **commit_info}
+            result = {"ingest_job_id": ingest_job_id, "status": IngestStatus.VERIFIED, **commit_info}
+
+    await worker._emit(event_name, event_payload)
+    return result
 
 
 def create_ingest_router(
@@ -934,21 +1291,42 @@ def create_ingest_router(
         source_channel: str = Form(default="operator_console"),
         owner_key: str = Depends(get_current_owner_key),
     ) -> list[IngestUploadResponse]:
-        resolved_batch = batch_id or (uuid.uuid4().hex if len(files) > 1 else None)
-        responses: list[IngestUploadResponse] = []
+        if not files or len(files) > MAX_BATCH_FILES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Upload between 1 and {MAX_BATCH_FILES} screenshots per request.",
+            )
+        clean_batch = (batch_id or "").strip() or None
+        clean_channel = (source_channel or "").strip() or "operator_console"
+        resolved_batch = clean_batch or (uuid.uuid4().hex if len(files) > 1 else None)
+
+        staged: list[tuple[str, bytes]] = []
         for upload in files:
-            content = await upload.read()
+            filename = upload.filename or "upload.png"
+            ext = Path(filename).suffix.lower()
+            if ext not in ALLOWED_EXTENSIONS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported screenshot extension: {ext}",
+                )
+            content = await upload.read(MAX_SCREENSHOT_BYTES + 1)
             if len(content) > MAX_SCREENSHOT_BYTES:
                 raise HTTPException(
                     status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                     detail="Screenshot exceeds 16 MB.",
                 )
+            if not content:
+                raise HTTPException(status_code=400, detail="Screenshot file is empty.")
+            staged.append((filename, content))
+
+        responses: list[IngestUploadResponse] = []
+        for filename, content in staged:
             try:
                 res = await worker.enqueue_file(
                     owner_key=owner_key,
-                    source_channel=source_channel,
+                    source_channel=clean_channel,
                     file_bytes=content,
-                    filename=upload.filename or "upload.png",
+                    filename=filename,
                     uploads_dir=uploads_dir,
                     batch_id=resolved_batch,
                 )
@@ -963,80 +1341,6 @@ def create_ingest_router(
         decision: IngestReviewDecision,
         reviewer_key: str = Depends(require_analyst_owner_key),
     ) -> dict[str, Any]:
-        with worker._connect() as conn:
-            job = conn.execute(
-                "SELECT * FROM ingest_jobs WHERE id = ?", (ingest_job_id,)
-            ).fetchone()
-            if not job:
-                raise HTTPException(status_code=404, detail="Ingest job not found.")
-
-            if str(job["status"]) != IngestStatus.NEEDS_REVIEW.value:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Ingest job is not awaiting review.",
-                )
-
-            if decision.action == "reject":
-                conn.execute(
-                    """
-                    UPDATE ingest_jobs
-                    SET status = 'REJECTED', reviewed_by = ?,
-                        reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE id = ?
-                    """,
-                    (reviewer_key, ingest_job_id),
-                )
-                return {"ingest_job_id": ingest_job_id, "status": IngestStatus.REJECTED}
-
-            try:
-                kind = decision.corrected_kind or ScreenshotKind(str(job["detected_kind"] or ""))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail="Unknown screenshot kind.") from exc
-            model_cls = EXTRACT_MODEL_MAP.get(kind)
-            if model_cls is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail="This screenshot kind cannot be committed.",
-                )
-            if decision.corrected_payload is not None:
-                raw_payload = decision.corrected_payload
-            else:
-                try:
-                    raw_payload = json.loads(job["canonical_json"] or "{}")
-                except json.JSONDecodeError as exc:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Stored payload is not valid JSON.",
-                    ) from exc
-            try:
-                payload = model_cls.model_validate(raw_payload).model_dump(mode="json")
-            except ValidationError as exc:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Payload does not match the screenshot kind.",
-                ) from exc
-            commit_info = commit_canonical_payload(
-                conn,
-                ingest_job_id=ingest_job_id,
-                owner_key=job["owner_key"],
-                kind=kind,
-                payload=payload,
-                screenshot_sha256=job["screenshot_sha256"],
-                batch_id=job["batch_id"],
-                verified_status="verified",
-            )
-            conn.execute(
-                """
-                UPDATE ingest_jobs
-                SET detected_kind = ?, canonical_json = ?, status = 'VERIFIED',
-                    reviewed_by = ?, reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE id = ?
-                """,
-                (kind, json.dumps(payload), reviewer_key, ingest_job_id),
-            )
-        await worker._emit("ingest_verified", {"ingest_job_id": ingest_job_id, **commit_info})
-        return {"ingest_job_id": ingest_job_id, "status": IngestStatus.VERIFIED, **commit_info}
+        return await apply_ingest_review(worker, ingest_job_id, decision, reviewer_key)
 
     return router

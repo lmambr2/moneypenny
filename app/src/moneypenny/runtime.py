@@ -25,6 +25,14 @@ from moneypenny.economy import (
 )
 from moneypenny.ipc_client import MediaIpcClient
 from moneypenny.music import LocalLibrary, MusicController, Track, fetch_lyrics, format_now_playing_line
+from moneypenny.ocr_ingest import (
+    DEFAULT_SC_COMMODITIES,
+    DEFAULT_SC_TERMINALS,
+    CanonicalDictionaries,
+    OcrIngestWorker,
+    VisionOcrConfig,
+    VisionOcrRunner,
+)
 from moneypenny.ops import OpsScribe, TsHudSynchronizer, pick_autofollow_target
 from moneypenny.radio import RadioDirector
 from moneypenny.rag import (
@@ -43,24 +51,6 @@ from moneypenny.voice import (
     VoiceEngine,
     voice_command_shape_ok,
 )
-
-try:  # OCR ingest module is owned by another agent; keep runtime importable if absent/incomplete
-    from moneypenny.ocr_ingest import (
-        CanonicalDictionaries,
-        OcrIngestWorker,
-        VisionOcrConfig,
-        VisionOcrRunner,
-        create_ingest_router,
-    )
-
-    _OCR_INGEST_AVAILABLE = True
-except Exception:  # noqa: BLE001 - module may not exist yet
-    CanonicalDictionaries = None  # type: ignore[assignment,misc]
-    OcrIngestWorker = None  # type: ignore[assignment,misc]
-    VisionOcrConfig = None  # type: ignore[assignment,misc]
-    VisionOcrRunner = None  # type: ignore[assignment,misc]
-    create_ingest_router = None  # type: ignore[assignment,misc]
-    _OCR_INGEST_AVAILABLE = False
 
 log = logging.getLogger(__name__)
 
@@ -153,41 +143,61 @@ class AppRuntime:
         self.router.set_skill_dispatcher(self._dispatch_skill_command)
         self._build_ocr_worker()
 
-    # ── OCR Ingest (optional; owned by moneypenny.ocr_ingest) ─────────────
+    # ── OCR Ingest (owned by moneypenny.ocr_ingest) ───────────────────────
 
-    def _ocr_dictionaries_provider(self):
-        commodities: list = []
-        terminals: list = []
-        ships: list = []
+    def _ocr_dictionaries_provider(self) -> CanonicalDictionaries:
+        commodities: list[str] = []
+        seen_comm: set[str] = set()
+        for name in [*(o.name for o in ORE_CATALOG), *DEFAULT_SC_COMMODITIES]:
+            key = name.strip().lower()
+            if key and key not in seen_comm:
+                commodities.append(name)
+                seen_comm.add(key)
+
+        terminals: list[str] = []
+        seen_term: set[str] = set()
+        for name in DEFAULT_SC_TERMINALS:
+            key = name.strip().lower()
+            if key and key not in seen_term:
+                terminals.append(name)
+                seen_term.add(key)
+
+        ships: list[str] = []
+        seen_ships: set[str] = set()
         try:
             snaps = self.db.list_terminal_snapshots(limit=50)
             for snap in snaps:
                 name = str(snap.get("terminal_name") or "").strip()
-                if name and name not in terminals:
+                if name and name.lower() not in seen_term:
                     terminals.append(name)
+                    seen_term.add(name.lower())
                 for price in snap.get("prices") or []:
                     comm = str(price.get("commodity") or "").strip()
-                    if comm and comm not in commodities:
+                    if comm and comm.lower() not in seen_comm:
                         commodities.append(comm)
+                        seen_comm.add(comm.lower())
         except Exception:  # noqa: BLE001
             log.debug("OCR dictionaries: snapshots unavailable")
         try:
             fleet = self.db.list_fleet()
             for row in fleet:
                 ship = str(row.get("ship_name") or "").strip()
-                if ship and ship not in ships:
+                if ship and ship.lower() not in seen_ships:
                     ships.append(ship)
+                    seen_ships.add(ship.lower())
         except Exception:  # noqa: BLE001
             log.debug("OCR dictionaries: fleet unavailable")
+        uex_medians: dict[str, float] = {}
         try:
-            return CanonicalDictionaries(
-                commodities=commodities,
-                terminals=terminals,
-                ships=ships,
-            )
+            uex_medians = self.db.cached_uex_median_prices()
         except Exception:  # noqa: BLE001
-            log.debug("OCR dictionaries: failed to build canonical dictionaries")
-            return CanonicalDictionaries()
+            log.debug("OCR dictionaries: UEX median cache unavailable")
+        return CanonicalDictionaries(
+            commodities=commodities,
+            terminals=terminals,
+            ships=ships,
+            uex_median_prices=uex_medians,
+        )
 
     async def _on_ocr_event(self, event_name: str, payload: dict) -> None:
         try:
@@ -195,28 +205,29 @@ class AppRuntime:
         except Exception:  # noqa: BLE001
             log.debug("OCR ingest event publish failed")
 
+    def _make_vision_ocr_config(self) -> VisionOcrConfig:
+        llm = self.settings.llm
+        vision_url = (llm.vision_url or "").strip() or llm.primary_url
+        vision_model = (llm.vision_model or "").strip() or llm.primary_model
+        uploads_dir = self.paths.data_dir / "ingest_uploads"
+        return VisionOcrConfig(
+            enabled=llm.enabled,
+            llm_base_url=vision_url,
+            vision_model=vision_model,
+            llm_api_key=self.secrets.llm_api_key or None,
+            uploads_dir=uploads_dir,
+        )
+
     def _build_ocr_worker(self) -> None:
-        if not _OCR_INGEST_AVAILABLE:
-            return
         try:
-            llm = self.settings.llm
-            vision_url = (llm.vision_url or "").strip() or llm.primary_url
-            vision_model = (llm.vision_model or "").strip() or llm.primary_model
-            uploads_dir = self.paths.data_dir / "ingest_uploads"
-            config = VisionOcrConfig(
-                llm_base_url=vision_url,
-                vision_model=vision_model,
-                llm_api_key=self.secrets.llm_api_key or None,
-                uploads_dir=uploads_dir,
-            )
-            runner = VisionOcrRunner(config)
+            runner = VisionOcrRunner(self._make_vision_ocr_config())
             self.ocr_worker = OcrIngestWorker(
                 db_path=self.paths.db_path,
                 runner=runner,
                 dictionaries_provider=self._ocr_dictionaries_provider,
                 on_event=self._on_ocr_event,
             )
-        except Exception as exc:  # noqa: BLE001 - keep the app booting if the module is incomplete
+        except Exception as exc:  # noqa: BLE001 - keep the app booting if worker init fails
             self.ocr_worker = None
             log.warning("OCR ingest worker disabled: %s", exc)
 
@@ -256,6 +267,8 @@ class AppRuntime:
         self.valheim.settings = new_settings.valheim
         self.radio.settings = new_settings.radio
         self.radio.enabled = new_settings.radio.enabled
+        if self.ocr_worker is not None:
+            self.ocr_worker.update_runner_config(self._make_vision_ocr_config())
 
         voice_rebuild_keys = (
             "mode",
@@ -298,7 +311,7 @@ class AppRuntime:
             self._bg_tasks.append(asyncio.create_task(self._file_drop_loop(), name="file-drop"))
         if self.ocr_worker is not None:
             try:
-                (self.paths.data_dir / "ingest_uploads").mkdir(parents=True, exist_ok=True)
+                (self.paths.data_dir / "ingest_uploads").mkdir(parents=True, exist_ok=True, mode=0o700)
                 await self.ocr_worker.start()
             except Exception as exc:  # noqa: BLE001
                 log.warning("OCR ingest worker failed to start: %s", exc)

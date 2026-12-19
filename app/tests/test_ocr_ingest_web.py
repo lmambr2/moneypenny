@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from pathlib import Path
 from typing import Any
 
@@ -62,176 +63,336 @@ def _seed_user(runtime: AppRuntime, username: str = "member", role: str = "membe
     return user, sess
 
 
-def _auth_client(runtime: AppRuntime, client: TestClient, sess: dict[str, Any]) -> TestClient:
-    client.cookies.set(SESSION_COOKIE, sess["id"])
-    return client
-
-
-def _all_route_paths(app) -> set:
-    from fastapi.routing import _IncludedRouter
-
-    paths = set()
-
-    def walk(routes):
-        for r in routes:
-            if isinstance(r, _IncludedRouter):
-                for ctx in r.effective_candidates():
-                    if isinstance(ctx, _IncludedRouter):
-                        walk([ctx])
-                    else:
-                        p = getattr(ctx, "path", None)
-                        if p is not None:
-                            paths.add(str(p))
-            else:
-                p = getattr(r, "path", None)
-                if p is not None:
-                    paths.add(str(p))
-
-    walk(app.routes)
-    return paths
+def _all_route_paths(app) -> set[str]:
+    return set(app.openapi()["paths"].keys())
 
 
 def test_both_ingest_routes_mounted(tmp_path: Path) -> None:
     runtime, app, _ = _build(tmp_path)
-    paths = _all_route_paths(app)
-    assert "/api/v1/ingest/screenshot" in paths
-    assert "/api/v1/ingest/review/{ingest_job_id}" in paths
+    try:
+        paths = _all_route_paths(app)
+        assert "/api/v1/ingest/screenshot" in paths
+        assert "/api/v1/ingest/review/{ingest_job_id}" in paths
+        assert "/actions/economy/ingest-screenshots" in paths
+        assert "/actions/economy/ingest-review/{ingest_job_id}" in paths
+    finally:
+        runtime.db.close()
 
 
 def test_upload_no_session_rejected(tmp_path: Path) -> None:
-    _, _, client = _build(tmp_path)
-    resp = client.post(
-        "/api/v1/ingest/screenshot",
-        files={"files": ("x.png", PNG_1X1, "image/png")},
-        follow_redirects=False,
-    )
-    assert resp.status_code != 202
-    assert resp.status_code in (307, 401, 403)
-
-
-def test_upload_member_with_csrf_returns_202_and_calls_enqueue(tmp_path: Path) -> None:
     runtime, _, client = _build(tmp_path)
-    user, sess = _seed_user(runtime, "member", role="member")
-    client.cookies.set(SESSION_COOKIE, sess["id"])
-    assert runtime.ocr_worker is not None
-
-    calls: list[dict] = []
-
-    async def fake_enqueue_file(**kwargs):
-        calls.append(kwargs)
-        return IngestUploadResponse(
-            ingest_job_id=1,
-            batch_id=None,
-            screenshot_sha256="deadbeef",
-            status=IngestStatus.PENDING,
-            deduplicated=False,
+    try:
+        resp = client.post(
+            "/api/v1/ingest/screenshot",
+            files={"files": ("x.png", PNG_1X1, "image/png")},
+            follow_redirects=False,
         )
+        assert resp.status_code != 202
+        assert resp.status_code in (307, 401, 403)
+    finally:
+        runtime.db.close()
 
-    runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[assignment]
 
-    resp = client.post(
-        "/api/v1/ingest/screenshot",
-        headers={"X-CSRF-Token": sess["csrf_token"]},
-        files={"files": ("x.png", PNG_1X1, "image/png")},
-    )
-    assert resp.status_code == 202, resp.text
-    assert len(calls) == 1
-    assert calls[0]["owner_key"] == str(user["id"])
+def test_upload_member_with_csrf_returns_202_and_normalizes_blank_channel(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        user, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        assert runtime.ocr_worker is not None
+
+        calls: list[dict[str, Any]] = []
+
+        async def fake_enqueue_file(**kwargs):
+            calls.append(kwargs)
+            return IngestUploadResponse(
+                ingest_job_id=1,
+                batch_id=kwargs.get("batch_id"),
+                screenshot_sha256="deadbeef",
+                status=IngestStatus.PENDING,
+                deduplicated=False,
+            )
+
+        runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[method-assign]
+
+        resp = client.post(
+            "/api/v1/ingest/screenshot",
+            headers={"X-CSRF-Token": sess["csrf_token"]},
+            data={"source_channel": ""},
+            files={"files": ("x.png", PNG_1X1, "image/png")},
+        )
+        assert resp.status_code == 202, resp.text
+        assert len(calls) == 1
+        assert calls[0]["owner_key"] == str(user["id"])
+        assert calls[0]["source_channel"] == "operator_console"
+    finally:
+        runtime.db.close()
+
+
+def test_upload_batch_validates_all_files_atomically(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        assert runtime.ocr_worker is not None
+
+        calls: list[dict[str, Any]] = []
+
+        async def fake_enqueue_file(**kwargs):
+            calls.append(kwargs)
+            raise AssertionError("No file should be enqueued when another file in the batch is invalid")
+
+        runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[method-assign]
+
+        resp = client.post(
+            "/api/v1/ingest/screenshot",
+            headers={"X-CSRF-Token": sess["csrf_token"]},
+            files=[
+                ("files", ("good.png", PNG_1X1, "image/png")),
+                ("files", ("bad.exe", b"nope", "application/octet-stream")),
+            ],
+        )
+        assert resp.status_code == 400
+        assert calls == []
+    finally:
+        runtime.db.close()
 
 
 def test_upload_member_without_csrf_returns_403(tmp_path: Path) -> None:
     runtime, _, client = _build(tmp_path)
-    _, sess = _seed_user(runtime, "member", role="member")
-    client.cookies.set(SESSION_COOKIE, sess["id"])
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        assert runtime.ocr_worker is not None
 
-    async def fake_enqueue_file(**kwargs):
-        raise AssertionError("enqueue_file must not be called without CSRF")
+        async def fake_enqueue_file(**kwargs):
+            raise AssertionError("enqueue_file must not be called without CSRF")
 
-    runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[assignment]
+        runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[method-assign]
 
-    resp = client.post(
-        "/api/v1/ingest/screenshot",
-        files={"files": ("x.png", PNG_1X1, "image/png")},
-    )
-    assert resp.status_code == 403
-
-
-def test_review_member_below_analyst_returns_403(tmp_path: Path) -> None:
-    runtime, _, client = _build(tmp_path)
-    _, sess = _seed_user(runtime, "member", role="member")
-    client.cookies.set(SESSION_COOKIE, sess["id"])
-
-    resp = client.post(
-        "/api/v1/ingest/review/1",
-        headers={
-            "X-CSRF-Token": sess["csrf_token"],
-            "Content-Type": "application/json",
-        },
-        json={"action": "reject"},
-    )
-    assert resp.status_code == 403
-
-
-def test_on_ocr_event_publishes_on_runtime_event_hub(tmp_path: Path) -> None:
-    runtime, _, _ = _build(tmp_path)
-    q = runtime.events.subscribe()
-    asyncio.run(runtime._on_ocr_event("ingest_needs_review", {"ingest_job_id": 1}))
-    event_name, payload = q.get_nowait()
-    assert event_name == "ocr_ingest:ingest_needs_review"
-    assert payload == {"ingest_job_id": 1}
-    runtime.events.unsubscribe(q)
-
-
-def test_review_pending_job_returns_409(tmp_path: Path) -> None:
-    runtime, _, client = _build(tmp_path)
-    _, sess = _seed_user(runtime, "analyst", role="analyst")
-    client.cookies.set(SESSION_COOKIE, sess["id"])
-    with runtime.db._lock:
-        runtime.db._conn.execute(
-            "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, status) "
-            "VALUES ('analyst', 'test', 'x.png', 'abc', 'PENDING')"
+        resp = client.post(
+            "/api/v1/ingest/screenshot",
+            files={"files": ("x.png", PNG_1X1, "image/png")},
         )
-        runtime.db._conn.commit()
-        job_id = runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    resp = client.post(
-        f"/api/v1/ingest/review/{job_id}",
-        headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
-        json={"action": "approve"},
-    )
-    assert resp.status_code == 409
-
-
-def test_review_bad_payload_returns_400(tmp_path: Path) -> None:
-    runtime, _, client = _build(tmp_path)
-    _, sess = _seed_user(runtime, "analyst", role="analyst")
-    client.cookies.set(SESSION_COOKIE, sess["id"])
-    with runtime.db._lock:
-        runtime.db._conn.execute(
-            "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, status, detected_kind) "
-            "VALUES ('analyst', 'test', 'x.png', 'abc', 'NEEDS_REVIEW', 'COMMODITY_TERMINAL')"
-        )
-        runtime.db._conn.commit()
-        job_id = runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    resp = client.post(
-        f"/api/v1/ingest/review/{job_id}",
-        headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
-        json={"action": "approve", "corrected_payload": {"prices": []}},
-    )
-    assert resp.status_code == 400
+        assert resp.status_code == 403
+    finally:
+        runtime.db.close()
 
 
 def test_upload_over_16mb_returns_413(tmp_path: Path) -> None:
     runtime, _, client = _build(tmp_path)
-    _, sess = _seed_user(runtime, "member", role="member")
-    client.cookies.set(SESSION_COOKIE, sess["id"])
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        assert runtime.ocr_worker is not None
 
-    async def fake_enqueue_file(**kwargs):
-        raise AssertionError("enqueue_file must not be called for an oversized upload")
+        async def fake_enqueue_file(**kwargs):
+            raise AssertionError("enqueue_file must not be called for an oversized upload")
 
-    runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[assignment]
-    resp = client.post(
-        "/api/v1/ingest/screenshot",
-        headers={"X-CSRF-Token": sess["csrf_token"]},
-        files={"files": ("big.png", b"x" * (16 * 1024 * 1024 + 1), "image/png")},
-    )
-    assert resp.status_code == 413
+        runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[method-assign]
+        resp = client.post(
+            "/api/v1/ingest/screenshot",
+            headers={"X-CSRF-Token": sess["csrf_token"]},
+            files={"files": ("big.png", b"x" * (16 * 1024 * 1024 + 1), "image/png")},
+        )
+        assert resp.status_code == 413
+    finally:
+        runtime.db.close()
+
+
+def test_htmx_ingest_escapes_batch_id_html(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        resp = client.post(
+            "/actions/economy/ingest-screenshots",
+            headers={"X-CSRF-Token": sess["csrf_token"]},
+            data={"batch_id": '<img src=x onerror="alert(1)">', "source_channel": ""},
+            files={"files": ("shot.png", PNG_1X1, "image/png")},
+        )
+        assert resp.status_code == 200
+        assert "<img" not in resp.text
+        assert "&lt;img" in resp.text
+        assert 'class="flash"' in resp.text
+    finally:
+        runtime.db.close()
+
+
+def test_review_member_below_analyst_returns_403(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+
+        resp = client.post(
+            "/api/v1/ingest/review/1",
+            headers={
+                "X-CSRF-Token": sess["csrf_token"],
+                "Content-Type": "application/json",
+            },
+            json={"action": "reject"},
+        )
+        assert resp.status_code == 403
+    finally:
+        runtime.db.close()
+
+
+def test_review_approve_commits_and_second_approve_returns_409(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        user, sess = _seed_user(runtime, "analyst", role="analyst")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        canonical = json.dumps(
+            {
+                "terminal_name": "Area18 TDD",
+                "terminal_type": "commodity",
+                "environment": "LIVE",
+                "prices": [{"commodity": "Copper", "price_sell": 1650.0, "row_confidence": 0.9}],
+            }
+        )
+        with runtime.db._lock:
+            runtime.db._conn.execute(
+                "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, "
+                "status, detected_kind, canonical_json) "
+                "VALUES (?, 'test', 'x.png', 'sha-app', 'NEEDS_REVIEW', 'COMMODITY_TERMINAL', ?)",
+                (user["id"], canonical),
+            )
+            runtime.db._conn.commit()
+            job_id = int(runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+        resp1 = client.post(
+            f"/api/v1/ingest/review/{job_id}",
+            headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
+            json={"action": "approve"},
+        )
+        assert resp1.status_code == 200, resp1.text
+        assert resp1.json()["status"] == "VERIFIED"
+
+        snaps = runtime.db.list_terminal_snapshots("Copper", limit=5)
+        assert len(snaps) == 1
+        assert snaps[0]["terminal_name"] == "Area18 TDD"
+        assert snaps[0]["status"] == "verified"
+
+        resp2 = client.post(
+            f"/api/v1/ingest/review/{job_id}",
+            headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
+            json={"action": "approve"},
+        )
+        assert resp2.status_code == 409
+    finally:
+        runtime.db.close()
+
+
+def test_review_reject_and_empty_unknown_payload_400(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        user, sess = _seed_user(runtime, "analyst", role="analyst")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        with runtime.db._lock:
+            runtime.db._conn.execute(
+                "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, status) "
+                "VALUES (?, 'test', 'x.png', 'sha-rej', 'NEEDS_REVIEW')",
+                (user["id"],),
+            )
+            reject_id = int(runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            runtime.db._conn.execute(
+                "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, "
+                "status, detected_kind, canonical_json) "
+                "VALUES (?, 'test', 'y.png', 'sha-unk', 'NEEDS_REVIEW', 'UNKNOWN', NULL)",
+                (user["id"],),
+            )
+            unknown_id = int(runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            runtime.db._conn.commit()
+
+        r_bad = client.post(
+            f"/api/v1/ingest/review/{unknown_id}",
+            headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
+            json={"action": "approve", "corrected_kind": "ASOP_HANGAR"},
+        )
+        assert r_bad.status_code == 400
+
+        r_rej = client.post(
+            f"/api/v1/ingest/review/{reject_id}",
+            headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
+            json={"action": "reject"},
+        )
+        assert r_rej.status_code == 200
+        assert r_rej.json()["status"] == "REJECTED"
+    finally:
+        runtime.db.close()
+
+
+def test_review_pending_job_returns_409(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "analyst", role="analyst")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        with runtime.db._lock:
+            runtime.db._conn.execute(
+                "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, status) "
+                "VALUES ('analyst', 'test', 'x.png', 'abc', 'PENDING')"
+            )
+            runtime.db._conn.commit()
+            job_id = runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        resp = client.post(
+            f"/api/v1/ingest/review/{job_id}",
+            headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
+            json={"action": "approve"},
+        )
+        assert resp.status_code == 409
+    finally:
+        runtime.db.close()
+
+
+def test_review_bad_payload_returns_400(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "analyst", role="analyst")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        with runtime.db._lock:
+            runtime.db._conn.execute(
+                "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, "
+                "status, detected_kind) "
+                "VALUES ('analyst', 'test', 'x.png', 'abc', 'NEEDS_REVIEW', 'COMMODITY_TERMINAL')"
+            )
+            runtime.db._conn.commit()
+            job_id = runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        resp = client.post(
+            f"/api/v1/ingest/review/{job_id}",
+            headers={"X-CSRF-Token": sess["csrf_token"], "Content-Type": "application/json"},
+            json={"action": "approve", "corrected_payload": {"prices": []}},
+        )
+        assert resp.status_code == 400
+    finally:
+        runtime.db.close()
+
+
+def test_on_ocr_event_publishes_on_runtime_event_hub(tmp_path: Path) -> None:
+    runtime, _, _ = _build(tmp_path)
+    try:
+        q = runtime.events.subscribe()
+        asyncio.run(runtime._on_ocr_event("ingest_needs_review", {"ingest_job_id": 1}))
+        event_name, payload = q.get_nowait()
+        assert event_name == "ocr_ingest:ingest_needs_review"
+        assert payload == {"ingest_job_id": 1}
+        runtime.events.unsubscribe(q)
+    finally:
+        runtime.db.close()
+
+
+def test_reload_settings_updates_ocr_worker_config(tmp_path: Path) -> None:
+    runtime, _, _ = _build(tmp_path)
+    try:
+        assert runtime.ocr_worker is not None
+        updated = runtime.settings.model_copy(deep=True)
+        updated.llm.enabled = False
+        updated.llm.vision_url = "http://127.0.0.1:9999"
+        updated.llm.vision_model = "custom-vision-v2"
+        runtime.reload_settings(updated)
+        cfg = runtime.ocr_worker._runner._cfg
+        assert cfg.enabled is False
+        assert cfg.llm_base_url == "http://127.0.0.1:9999"
+        assert cfg.vision_model == "custom-vision-v2"
+        assert str(runtime.ocr_worker._runner._client.base_url).rstrip("/") == "http://127.0.0.1:9999/v1"
+    finally:
+        runtime.db.close()
