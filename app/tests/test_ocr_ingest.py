@@ -19,6 +19,7 @@ from moneypenny.ingest_schemas import (
     CommodityTerminalExtraction,
     ContractHaulingExtraction,
     GameEnvironment,
+    IngestReviewDecision,
     IngestStatus,
     RefineryOrderExtraction,
     ScreenshotClassification,
@@ -29,11 +30,14 @@ from moneypenny.ocr_ingest import (
     OcrIngestWorker,
     VisionOcrConfig,
     VisionOcrRunner,
+    _encode_image_for_vlm,
     _normalize_base_v1,
     _snap_refinery_method,
+    apply_ingest_review,
     canonicalize_and_validate,
     commit_canonical_payload,
 )
+import moneypenny.ocr_ingest as ocr_ingest
 
 _APP_DIR = Path(__file__).resolve().parents[1]
 _SCHEMA_PATH = _APP_DIR / "src" / "moneypenny" / "db" / "schema.sql"
@@ -729,3 +733,292 @@ def test_english_only_source_policy():
         text = path.read_text(encoding="utf-8")
         decoded = esc_re.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), text)
         assert not cjk_re.search(decoded), f"Non-English CJK characters found in {path}"
+
+
+def test_encode_rejects_oversized_dimensions_before_decode(tmp_path, monkeypatch):
+    img_path = tmp_path / "huge.png"
+    img_path.write_bytes(_PNG_1X1)
+    decoded = {"called": False}
+
+    class Huge:
+        size = (13_000, 13_000)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeImage:
+        class DecompressionBombError(Exception):
+            pass
+
+        @staticmethod
+        def open(*_args, **_kwargs):
+            return Huge()
+
+    class FakeOps:
+        @staticmethod
+        def exif_transpose(img):
+            decoded["called"] = True
+            raise AssertionError("pixel decode should not run")
+
+    monkeypatch.setattr(ocr_ingest, "Image", FakeImage, raising=False)
+    monkeypatch.setattr(ocr_ingest, "ImageOps", FakeOps, raising=False)
+    with pytest.raises(ValueError, match="dimensions are not allowed"):
+        _encode_image_for_vlm(img_path, max_edge_px=768)
+    assert decoded["called"] is False
+
+
+def test_failed_retry_clears_stale_extraction(tmp_path):
+    db_file = _make_db(tmp_path)
+
+    async def _go():
+        worker = OcrIngestWorker(
+            db_path=db_file,
+            runner=_make_runner(
+                ScreenshotClassification(),
+                CommodityTerminalExtraction(terminal_name="Test"),
+            ),
+            dictionaries_provider=CanonicalDictionaries,
+        )
+        first = await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=tmp_path / "uploads",
+        )
+        worker._mark_job(
+            first.ingest_job_id,
+            status=IngestStatus.FAILED,
+            kind=ScreenshotKind.COMMODITY_TERMINAL,
+            raw_json='{"stale": true}',
+            canonical_json='{"stale": true}',
+            error_message="boom",
+        )
+        await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="retry",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=tmp_path / "uploads",
+        )
+        with worker._connect() as conn:
+            return dict(
+                conn.execute(
+                    """
+                    SELECT status, detected_kind, raw_json, canonical_json, error_message
+                    FROM ingest_jobs WHERE id = ?
+                    """,
+                    (first.ingest_job_id,),
+                ).fetchone()
+            )
+
+    row = _run(_go())
+    assert row["status"] == IngestStatus.PENDING.value
+    assert row["detected_kind"] is None
+    assert row["raw_json"] is None
+    assert row["canonical_json"] is None
+    assert row["error_message"] is None
+
+
+def test_bad_magic_is_rejected_before_disk(tmp_path):
+    db_file = _make_db(tmp_path)
+    uploads = tmp_path / "uploads"
+
+    async def _go():
+        worker = OcrIngestWorker(
+            db_path=db_file,
+            runner=_make_runner(
+                ScreenshotClassification(),
+                CommodityTerminalExtraction(terminal_name="Test"),
+            ),
+            dictionaries_provider=CanonicalDictionaries,
+        )
+        with pytest.raises(ValueError, match="image file header"):
+            await worker.enqueue_file(
+                owner_key="owner",
+                source_channel="test",
+                file_bytes=b"not-a-real-png-but-long-enough",
+                filename="fake.png",
+                uploads_dir=uploads,
+            )
+
+    _run(_go())
+    assert not uploads.exists() or list(uploads.iterdir()) == []
+
+
+def test_refinery_and_hauling_commits_do_not_duplicate(tmp_path):
+    db_file = _make_db(tmp_path)
+    db = Database(db_file)
+    try:
+        user = db.create_user("miner1", "StrongPass123!", role="member", ts_nickname="Maverick")
+        refinery = RefineryOrderExtraction(
+            station_name="CRU-L1",
+            orders=[
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 32.0,
+                    "ready_for_pickup": True,
+                }
+            ],
+        ).model_dump(mode="json")
+        hauling = ContractHaulingExtraction(
+            title="Copper run",
+            commodity="Copper",
+            qty_scu=8,
+            origin_terminal="Area18",
+            destination_terminal="Lorville",
+            payout_auec=12000,
+        ).model_dump(mode="json")
+        with db._lock:
+            for _ in range(2):
+                commit_canonical_payload(
+                    db._conn,
+                    ingest_job_id=11,
+                    owner_key=user["id"],
+                    kind=ScreenshotKind.REFINERY_ORDER,
+                    payload=refinery,
+                    screenshot_sha256="ref-sha",
+                    batch_id=None,
+                    verified_status="verified",
+                )
+                commit_canonical_payload(
+                    db._conn,
+                    ingest_job_id=12,
+                    owner_key=user["id"],
+                    kind=ScreenshotKind.CONTRACT_HAULING,
+                    payload=hauling,
+                    screenshot_sha256="haul-sha",
+                    batch_id=None,
+                    verified_status="verified",
+                )
+            db._conn.commit()
+            orders = db._conn.execute("SELECT COUNT(*) FROM work_orders").fetchone()[0]
+            jobs = db._conn.execute("SELECT COUNT(*) FROM logistics_jobs").fetchone()[0]
+        assert orders == 1
+        assert jobs == 2
+    finally:
+        db.close()
+
+
+def test_asop_reuses_callsign_slug_profile(tmp_path):
+    db_file = _make_db(tmp_path)
+    db = Database(db_file)
+    try:
+        user = db.create_user("wingman", "StrongPass123!", role="member", ts_nickname="Viper")
+        with db._lock:
+            db._conn.execute(
+                """
+                INSERT INTO hangar_profiles (owner_key, callsign, display_name, updated_at)
+                VALUES ('viper', 'Viper', 'Viper', 1)
+                """
+            )
+            commit_canonical_payload(
+                db._conn,
+                ingest_job_id=30,
+                owner_key=user["id"],
+                kind=ScreenshotKind.ASOP_HANGAR,
+                payload=AsopHangarExtraction(
+                    terminal_location="Seraphim",
+                    ships=[{"ship_name": "Cutter", "hull_status": "STORED", "qty": 1}],
+                ).model_dump(mode="json"),
+                screenshot_sha256="asop-slug",
+                batch_id=None,
+                verified_status="verified",
+            )
+            db._conn.commit()
+            ship_owner = db._conn.execute("SELECT owner_key FROM user_ships").fetchone()[0]
+            profile_keys = {
+                row[0] for row in db._conn.execute("SELECT owner_key FROM hangar_profiles")
+            }
+        assert ship_owner == "viper"
+        assert user["id"] not in profile_keys
+    finally:
+        db.close()
+
+
+def test_approve_canonicalizes_before_commit(tmp_path):
+    db_file = _make_db(tmp_path)
+
+    async def _go():
+        worker = OcrIngestWorker(
+            db_path=db_file,
+            runner=_make_runner(
+                ScreenshotClassification(),
+                CommodityTerminalExtraction(terminal_name="Test"),
+            ),
+            dictionaries_provider=CanonicalDictionaries,
+        )
+        payload = RefineryOrderExtraction(
+            station_name="CRU-L1",
+            orders=[{"ore_type": "Quantanium", "method": "dinyx", "yield_scu": 4.0}],
+        ).model_dump(mode="json")
+        with worker._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ingest_jobs (
+                    owner_key, source_channel, file_path, screenshot_sha256, status,
+                    detected_kind, canonical_json
+                )
+                VALUES ('owner', 'test', 'x.png', 'sha', 'NEEDS_REVIEW', 'REFINERY_ORDER', ?)
+                """,
+                (json.dumps(payload),),
+            )
+            job_id = int(cur.lastrowid or 0)
+        result = await apply_ingest_review(
+            worker,
+            job_id,
+            IngestReviewDecision(action="approve"),
+            "analyst",
+        )
+        with worker._connect() as conn:
+            stored = conn.execute(
+                "SELECT canonical_json FROM ingest_jobs WHERE id = ?", (job_id,)
+            ).fetchone()[0]
+            lines = conn.execute("SELECT lines_json FROM work_orders").fetchone()[0]
+        return result, stored, lines
+
+    result, stored, lines = _run(_go())
+    assert result["status"] == IngestStatus.VERIFIED
+    assert "Dinyx Solventation" in stored
+    assert "Dinyx Solventation" in lines
+
+
+def test_update_config_keeps_the_same_client():
+    async def _go():
+        runner = VisionOcrRunner(
+            VisionOcrConfig(llm_base_url="http://127.0.0.1:11434", vision_model="vision-a")
+        )
+        try:
+            original = runner._client
+            runner.update_config(
+                VisionOcrConfig(
+                    llm_base_url="http://127.0.0.1:11435",
+                    vision_model="vision-b",
+                    llm_api_key="rotated",
+                )
+            )
+            assert runner._client is original
+            assert runner._cfg.vision_model == "vision-b"
+            assert runner._cfg.llm_api_key == "rotated"
+        finally:
+            await runner.aclose()
+
+    _run(_go())
+
+
+def test_connect_busy_timeout_matches_sqlite_timeout(tmp_path):
+    worker = OcrIngestWorker(
+        db_path=_make_db(tmp_path),
+        runner=_make_runner(
+            ScreenshotClassification(),
+            CommodityTerminalExtraction(terminal_name="Test"),
+        ),
+        dictionaries_provider=CanonicalDictionaries,
+    )
+    with worker._connect() as conn:
+        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert timeout == 30000

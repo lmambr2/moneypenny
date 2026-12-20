@@ -59,6 +59,7 @@ __all__ = [
     "DEFAULT_SC_TERMINALS",
     "EXTRACT_MODEL_MAP",
     "EXTRACT_PROMPTS",
+    "MAX_BATCH_BYTES",
     "MAX_BATCH_FILES",
     "MAX_SCREENSHOT_BYTES",
     "OcrIngestWorker",
@@ -74,6 +75,7 @@ __all__ = [
 
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
+MAX_BATCH_BYTES = 64 * 1024 * 1024
 MAX_BATCH_FILES = 20
 AUTO_COMMIT_CONFIDENCE_THRESHOLD = 0.85
 _MERGE_WINDOW_S = 120
@@ -310,6 +312,9 @@ def _encode_image_for_vlm(
 
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            if width <= 0 or height <= 0 or (width * height) > 36_000_000 or max(width, height) > 10_000:
+                raise ValueError("Screenshot dimensions are not allowed.")
             img = ImageOps.exif_transpose(img).convert("RGB")
             if max(img.size) > max_edge_px:
                 img.thumbnail((max_edge_px, max_edge_px), Image.Resampling.LANCZOS)
@@ -336,27 +341,19 @@ class VisionOcrRunner:
     def __init__(self, config: VisionOcrConfig, client: httpx.AsyncClient | None = None) -> None:
         self._cfg = config
         self._owns_client = client is None
-        self._client = client or self._build_client(config)
+        # One client for the runner lifetime, with no frozen base URL or auth.
+        # update_config only swaps settings so an in-flight call keeps its client.
+        self._client = client or httpx.AsyncClient()
 
-    @staticmethod
-    def _build_client(config: VisionOcrConfig) -> httpx.AsyncClient:
+    def _request_headers(self, config: VisionOcrConfig) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if config.llm_api_key:
             headers["Authorization"] = f"Bearer {config.llm_api_key}"
-        return httpx.AsyncClient(
-            base_url=_normalize_base_v1(config.llm_base_url),
-            headers=headers,
-            timeout=config.request_timeout_s,
-        )
+        return headers
 
     def update_config(self, config: VisionOcrConfig) -> None:
         """Hot-reload vision endpoint, model, API key, timeout, and enabled state."""
         self._cfg = config
-        if self._owns_client:
-            old_client = self._client
-            self._client = self._build_client(config)
-            with contextlib.suppress(RuntimeError):
-                asyncio.get_running_loop().create_task(old_client.aclose())
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -372,9 +369,11 @@ class VisionOcrRunner:
         max_edge_px: int,
         enhance_terminal: bool = False,
     ) -> Any:
-        if not self._cfg.enabled:
+        cfg = self._cfg
+        base = _normalize_base_v1(cfg.llm_base_url)
+        if not cfg.enabled:
             raise RuntimeError("Vision LLM is disabled in settings.")
-        if not _normalize_base_v1(self._cfg.llm_base_url) or not self._cfg.vision_model.strip():
+        if not base or not cfg.vision_model.strip():
             raise RuntimeError("Vision LLM endpoint or model is not configured.")
 
         mime, b64 = await asyncio.to_thread(
@@ -385,7 +384,7 @@ class VisionOcrRunner:
         )
         schema = _make_strict_schema(response_model.model_json_schema())
         payload: dict[str, Any] = {
-            "model": self._cfg.vision_model,
+            "model": cfg.vision_model,
             "temperature": 0.0,
             "response_format": {
                 "type": "json_schema",
@@ -409,10 +408,16 @@ class VisionOcrRunner:
                 },
             ],
         }
-        resp = await self._client.post("/chat/completions", json=payload)
+        url = f"{base}/chat/completions"
+        headers = self._request_headers(cfg)
+        resp = await self._client.post(
+            url, json=payload, headers=headers, timeout=cfg.request_timeout_s
+        )
         if resp.status_code == 400:
             fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
-            resp = await self._client.post("/chat/completions", json=fallback_payload)
+            resp = await self._client.post(
+                url, json=fallback_payload, headers=headers, timeout=cfg.request_timeout_s
+            )
         resp.raise_for_status()
 
         try:
@@ -597,6 +602,92 @@ def _normalize_ship_id(ship_name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", ship_name.lower()).strip("_") or "unknown_ship"
 
 
+def _slug_callsign(callsign: str) -> str:
+    """Match economy.sync_ship_list_to_db's hangar owner slug."""
+    return re.sub(r"[^a-z0-9_-]+", "_", callsign.lower()).strip("_")
+
+
+def _existing_hangar_owner(conn: sqlite3.Connection, callsign: str | None) -> str | None:
+    """Return a Ship_List profile key already stored for this pilot, if any."""
+    name = (callsign or "").strip()
+    if not name:
+        return None
+    slug = _slug_callsign(name)
+    row = conn.execute(
+        """
+        SELECT owner_key FROM hangar_profiles
+        WHERE lower(COALESCE(callsign, '')) = lower(?)
+           OR (? != '' AND lower(owner_key) = lower(?))
+        ORDER BY CASE WHEN lower(owner_key) = lower(?) THEN 0 ELSE 1 END
+        LIMIT 1
+        """,
+        (name, slug, slug, slug),
+    ).fetchone()
+    return str(row["owner_key"]) if row else None
+
+
+def _matching_work_order_id(
+    conn: sqlite3.Connection,
+    *,
+    item_name: str,
+    created_by: str,
+    ingest_job_id: int,
+    now: int,
+) -> int | None:
+    rows = conn.execute(
+        """
+        SELECT id, lines_json, created_at FROM work_orders
+        WHERE item_name = ? AND created_by = ?
+        ORDER BY id DESC
+        LIMIT 20
+        """,
+        (item_name, created_by),
+    ).fetchall()
+    for row in rows:
+        try:
+            recent = int(row["created_at"]) >= now - _MERGE_WINDOW_S
+        except (TypeError, ValueError):
+            recent = False
+        if recent:
+            return int(row["id"])
+        try:
+            lines = json.loads(row["lines_json"] or "[]")
+        except json.JSONDecodeError:
+            lines = []
+        if isinstance(lines, list) and any(
+            isinstance(item, dict) and item.get("ingest_job_id") == ingest_job_id for item in lines
+        ):
+            return int(row["id"])
+    return None
+
+
+def _matching_open_logistics_id(
+    conn: sqlite3.Connection,
+    *,
+    job_type: str,
+    title: str,
+    created_by: str,
+    ingest_job_id: int,
+    now: int,
+    origin: str | None,
+    destination: str | None,
+) -> int | None:
+    row = conn.execute(
+        """
+        SELECT id FROM logistics_jobs
+        WHERE job_type = ? AND title = ? AND status = 'OPEN'
+          AND COALESCE(created_by, '') = ?
+          AND COALESCE(origin_terminal, '') = COALESCE(?, '')
+          AND COALESCE(destination_terminal, '') = COALESCE(?, '')
+          AND (ingest_job_id = ? OR CAST(created_at AS INTEGER) >= ?)
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (job_type, title, created_by, origin, destination, ingest_job_id, now - _MERGE_WINDOW_S),
+    ).fetchone()
+    return int(row["id"]) if row else None
+
+
 def commit_canonical_payload(
     conn: sqlite3.Connection,
     *,
@@ -691,27 +782,29 @@ def commit_canonical_payload(
 
     if kind == ScreenshotKind.ASOP_HANGAR:
         now = _unix_now()
-        if matched_user:
-            display_name = ts_nickname or _username
-            conn.execute(
-                """
-                INSERT INTO hangar_profiles (owner_key, callsign, display_name, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(owner_key) DO UPDATE SET
-                    callsign = COALESCE(hangar_profiles.callsign, excluded.callsign),
-                    display_name = COALESCE(hangar_profiles.display_name, excluded.display_name),
-                    updated_at = excluded.updated_at
-                """,
-                (owner_key, ts_nickname, display_name, now),
-            )
-        else:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO hangar_profiles (owner_key, updated_at)
-                VALUES (?, ?)
-                """,
-                (owner_key, now),
-            )
+        ship_owner = _existing_hangar_owner(conn, ts_nickname) or owner_key
+        if ship_owner == owner_key:
+            if matched_user:
+                display_name = ts_nickname or _username
+                conn.execute(
+                    """
+                    INSERT INTO hangar_profiles (owner_key, callsign, display_name, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(owner_key) DO UPDATE SET
+                        callsign = COALESCE(hangar_profiles.callsign, excluded.callsign),
+                        display_name = COALESCE(hangar_profiles.display_name, excluded.display_name),
+                        updated_at = excluded.updated_at
+                    """,
+                    (owner_key, ts_nickname, display_name, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO hangar_profiles (owner_key, updated_at)
+                    VALUES (?, ?)
+                    """,
+                    (owner_key, now),
+                )
 
         aggregated: dict[str, dict[str, Any]] = {}
         for ship in payload.get("ships", []):
@@ -754,7 +847,7 @@ def commit_canonical_payload(
                     updated_at = excluded.updated_at
                 """,
                 (
-                    owner_key,
+                    ship_owner,
                     ship_id,
                     info["ship_name"],
                     info["qty"],
@@ -768,57 +861,99 @@ def commit_canonical_payload(
     if kind == ScreenshotKind.REFINERY_ORDER:
         created_jobs: list[int] = []
         station = payload["station_name"]
+        now = _unix_now()
         for order in payload.get("orders", []):
-            wo_cur = conn.execute(
-                """
-                INSERT INTO work_orders (item_name, qty, lines_json, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    f"Refined {order['ore_type']} ({station})",
-                    int(round(order.get("yield_scu") or 0)),
-                    json.dumps([order]),
-                    actor_name,
-                    _unix_now(),
-                ),
+            title = f"Refined {order['ore_type']} ({station})"
+            stamped = dict(order)
+            stamped["ingest_job_id"] = ingest_job_id
+            wo_id = _matching_work_order_id(
+                conn,
+                item_name=title,
+                created_by=actor_name,
+                ingest_job_id=ingest_job_id,
+                now=now,
             )
-            if order.get("ready_for_pickup"):
-                lj_cur = conn.execute(
+            if wo_id is None:
+                wo_cur = conn.execute(
                     """
-                    INSERT INTO logistics_jobs (
-                        job_type, title, status, priority, work_order_id, ingest_job_id,
-                        commodity, qty_scu, origin_terminal, min_cargo_scu, created_by
-                    )
-                    VALUES ('REFINERY_PICKUP', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO work_orders (item_name, qty, lines_json, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
                     (
-                        f"Refinery Pickup: {order['yield_scu']:.0f} SCU {order['ore_type']} @ {station}",
-                        wo_cur.lastrowid,
-                        ingest_job_id,
-                        order["ore_type"],
-                        order["yield_scu"],
-                        station,
-                        int(round(order["yield_scu"])),
+                        title,
+                        int(round(order.get("yield_scu") or 0)),
+                        json.dumps([stamped]),
                         actor_name,
+                        now,
                     ),
                 )
-                if lj_cur.lastrowid is not None:
-                    created_jobs.append(lj_cur.lastrowid)
+                wo_id = int(wo_cur.lastrowid or 0)
+            if order.get("ready_for_pickup"):
+                pickup_title = (
+                    f"Refinery Pickup: {order['yield_scu']:.0f} SCU {order['ore_type']} @ {station}"
+                )
+                existing_job = _matching_open_logistics_id(
+                    conn,
+                    job_type="REFINERY_PICKUP",
+                    title=pickup_title,
+                    created_by=actor_name,
+                    ingest_job_id=ingest_job_id,
+                    now=now,
+                    origin=station,
+                    destination=None,
+                )
+                if existing_job is None:
+                    lj_cur = conn.execute(
+                        """
+                        INSERT INTO logistics_jobs (
+                            job_type, title, status, priority, work_order_id, ingest_job_id,
+                            commodity, qty_scu, origin_terminal, min_cargo_scu, created_by, created_at
+                        )
+                        VALUES ('REFINERY_PICKUP', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            pickup_title,
+                            wo_id,
+                            ingest_job_id,
+                            order["ore_type"],
+                            order["yield_scu"],
+                            station,
+                            int(round(order["yield_scu"])),
+                            actor_name,
+                            now,
+                        ),
+                    )
+                    if lj_cur.lastrowid is not None:
+                        created_jobs.append(int(lj_cur.lastrowid))
         return {"table": "work_orders", "created_logistics_jobs": created_jobs}
 
     if kind == ScreenshotKind.CONTRACT_HAULING:
         qty = payload.get("qty_scu")
+        now = _unix_now()
+        title = payload["title"]
+        existing_job = _matching_open_logistics_id(
+            conn,
+            job_type="COMMODITY_HAUL",
+            title=title,
+            created_by=actor_name,
+            ingest_job_id=ingest_job_id,
+            now=now,
+            origin=payload.get("origin_terminal"),
+            destination=payload.get("destination_terminal"),
+        )
+        if existing_job is not None:
+            return {"table": "logistics_jobs", "inserted_id": existing_job, "deduplicated": True}
         cur = conn.execute(
             """
             INSERT INTO logistics_jobs (
                 job_type, title, status, priority, ingest_job_id, commodity, qty_scu,
                 origin_terminal, destination_terminal, payout_auec, min_cargo_scu,
-                max_box_size_scu, notes, created_by
+                max_box_size_scu, notes, created_by, created_at
             )
-            VALUES ('COMMODITY_HAUL', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ('COMMODITY_HAUL', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                payload["title"],
+                title,
                 ingest_job_id,
                 payload.get("commodity"),
                 qty,
@@ -829,6 +964,7 @@ def commit_canonical_payload(
                 payload.get("max_box_size_scu"),
                 payload.get("notes"),
                 actor_name,
+                now,
             ),
         )
         return {"table": "logistics_jobs", "inserted_id": cur.lastrowid}
@@ -872,7 +1008,7 @@ class OcrIngestWorker:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA busy_timeout = 30000")
             if not self._schema_ensured:
                 conn.execute("PRAGMA journal_mode = WAL")
                 ensure_ingest_schema(conn)
@@ -926,11 +1062,36 @@ class OcrIngestWorker:
         batch_id: str | None = None,
     ) -> IngestUploadResponse:
         """Persist upload, deduplicate non-FAILED jobs by owner+SHA-256, and enqueue."""
+        response, should_queue = await asyncio.to_thread(
+            self._enqueue_file_sync,
+            owner_key,
+            source_channel,
+            file_bytes,
+            filename,
+            uploads_dir,
+            batch_id,
+        )
+        if should_queue:
+            await self._queue.put(response.ingest_job_id)
+        return response
+
+    def _enqueue_file_sync(
+        self,
+        owner_key: str,
+        source_channel: str,
+        file_bytes: bytes,
+        filename: str,
+        uploads_dir: Path,
+        batch_id: str | None,
+    ) -> tuple[IngestUploadResponse, bool]:
+        """Hash, validate, and write the upload off the event loop. Returns (response, queue?)."""
         ext = Path(filename).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             raise ValueError(f"Unsupported screenshot extension: {ext}")
         if not file_bytes:
             raise ValueError("Screenshot file is empty.")
+        if not _has_valid_image_magic(file_bytes):
+            raise ValueError("Invalid or unsupported image file header.")
 
         sha256 = hashlib.sha256(file_bytes).hexdigest()
         uploads_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -948,12 +1109,15 @@ class OcrIngestWorker:
                 (sha256, owner_key),
             ).fetchone()
             if existing and str(existing["status"]) != IngestStatus.FAILED.value:
-                return IngestUploadResponse(
-                    ingest_job_id=int(existing["id"]),
-                    batch_id=existing["batch_id"],
-                    screenshot_sha256=sha256,
-                    status=IngestStatus(existing["status"]),
-                    deduplicated=True,
+                return (
+                    IngestUploadResponse(
+                        ingest_job_id=int(existing["id"]),
+                        batch_id=existing["batch_id"],
+                        screenshot_sha256=sha256,
+                        status=IngestStatus(existing["status"]),
+                        deduplicated=True,
+                    ),
+                    False,
                 )
 
             _atomic_write_if_missing(dest_path, file_bytes)
@@ -967,6 +1131,12 @@ class OcrIngestWorker:
                         source_channel = ?,
                         file_path = ?,
                         status = 'PENDING',
+                        detected_kind = NULL,
+                        environment = NULL,
+                        classifier_conf = NULL,
+                        flags_json = NULL,
+                        raw_json = NULL,
+                        canonical_json = NULL,
                         error_message = NULL,
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                     WHERE id = ?
@@ -985,13 +1155,15 @@ class OcrIngestWorker:
                 )
                 job_id = int(cur.lastrowid or 0)
 
-        await self._queue.put(job_id)
-        return IngestUploadResponse(
-            ingest_job_id=job_id,
-            batch_id=batch_id,
-            screenshot_sha256=sha256,
-            status=IngestStatus.PENDING,
-            deduplicated=False,
+        return (
+            IngestUploadResponse(
+                ingest_job_id=job_id,
+                batch_id=batch_id,
+                screenshot_sha256=sha256,
+                status=IngestStatus.PENDING,
+                deduplicated=False,
+            ),
+            True,
         )
 
     async def _run_loop(self) -> None:
@@ -1005,25 +1177,16 @@ class OcrIngestWorker:
                 self._queue.task_done()
 
     async def _process_job(self, job_id: int) -> None:
-        with self._connect() as conn:
-            job = conn.execute("SELECT * FROM ingest_jobs WHERE id = ?", (job_id,)).fetchone()
-            if not job or job["status"] != IngestStatus.PENDING:
-                return
-            conn.execute(
-                """
-                UPDATE ingest_jobs
-                SET status = 'PROCESSING', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE id = ?
-                """,
-                (job_id,),
-            )
+        job = await asyncio.to_thread(self._claim_pending_job, job_id)
+        if job is None:
+            return
 
         image_path = Path(job["file_path"])
         try:
             # Stage 1: Fast Classification
             cls = await self._runner.classify(image_path)
             if cls.kind == ScreenshotKind.UNKNOWN:
-                self._mark_job(
+                await self._mark_job_async(
                     job_id,
                     status=IngestStatus.NEEDS_REVIEW,
                     kind=cls.kind,
@@ -1044,41 +1207,22 @@ class OcrIngestWorker:
                 cls.confidence >= self._runner._cfg.auto_commit_threshold and not flags
             )
             if should_auto_commit:
-                with self._connect() as conn:
-                    commit_info = commit_canonical_payload(
-                        conn,
-                        ingest_job_id=job_id,
-                        owner_key=job["owner_key"],
-                        kind=cls.kind,
-                        payload=canonical,
-                        screenshot_sha256=job["screenshot_sha256"],
-                        batch_id=job["batch_id"],
-                        verified_status="auto_committed",
-                    )
-                    conn.execute(
-                        """
-                        UPDATE ingest_jobs
-                        SET detected_kind = ?, environment = ?, classifier_conf = ?,
-                            status = 'AUTO_COMMITTED', flags_json = '[]',
-                            raw_json = ?, canonical_json = ?,
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                        WHERE id = ?
-                        """,
-                        (
-                            cls.kind,
-                            cls.environment,
-                            cls.confidence,
-                            extracted.model_dump_json(),
-                            json.dumps(canonical),
-                            job_id,
-                        ),
-                    )
+                commit_info = await asyncio.to_thread(
+                    self._auto_commit_extracted,
+                    job,
+                    job_id,
+                    cls.kind,
+                    cls.environment,
+                    cls.confidence,
+                    extracted.model_dump_json(),
+                    canonical,
+                )
                 await self._emit(
                     "ingest_committed",
                     {"ingest_job_id": job_id, "kind": cls.kind, **commit_info},
                 )
             else:
-                self._mark_job(
+                await self._mark_job_async(
                     job_id,
                     status=IngestStatus.NEEDS_REVIEW,
                     kind=cls.kind,
@@ -1094,7 +1238,7 @@ class OcrIngestWorker:
                 )
 
         except (httpx.HTTPError, ValidationError, ValueError, OSError, RuntimeError) as exc:
-            self._mark_job(
+            await self._mark_job_async(
                 job_id,
                 status=IngestStatus.FAILED,
                 error_message=str(exc)[:500],
@@ -1102,12 +1246,71 @@ class OcrIngestWorker:
             await self._emit("ingest_failed", {"ingest_job_id": job_id, "error": str(exc)})
         except Exception as exc:
             logger.exception("Unexpected OCR failure for ingest_job_id=%s", job_id)
-            self._mark_job(
+            await self._mark_job_async(
                 job_id,
                 status=IngestStatus.FAILED,
                 error_message=str(exc)[:500],
             )
             await self._emit("ingest_failed", {"ingest_job_id": job_id, "error": str(exc)})
+
+    def _claim_pending_job(self, job_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            job = conn.execute("SELECT * FROM ingest_jobs WHERE id = ?", (job_id,)).fetchone()
+            if not job or job["status"] != IngestStatus.PENDING:
+                return None
+            conn.execute(
+                """
+                UPDATE ingest_jobs
+                SET status = 'PROCESSING', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                """,
+                (job_id,),
+            )
+            return dict(job)
+
+    def _auto_commit_extracted(
+        self,
+        job: dict[str, Any],
+        job_id: int,
+        kind: ScreenshotKind,
+        environment: GameEnvironment,
+        confidence: float,
+        raw_json: str,
+        canonical: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self._connect() as conn:
+            commit_info = commit_canonical_payload(
+                conn,
+                ingest_job_id=job_id,
+                owner_key=job["owner_key"],
+                kind=kind,
+                payload=canonical,
+                screenshot_sha256=job["screenshot_sha256"],
+                batch_id=job["batch_id"],
+                verified_status="auto_committed",
+            )
+            conn.execute(
+                """
+                UPDATE ingest_jobs
+                SET detected_kind = ?, environment = ?, classifier_conf = ?,
+                    status = 'AUTO_COMMITTED', flags_json = '[]',
+                    raw_json = ?, canonical_json = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE id = ?
+                """,
+                (
+                    kind,
+                    environment,
+                    confidence,
+                    raw_json,
+                    json.dumps(canonical),
+                    job_id,
+                ),
+            )
+            return commit_info
+
+    async def _mark_job_async(self, *args: Any, **kwargs: Any) -> None:
+        await asyncio.to_thread(self._mark_job, *args, **kwargs)
 
     def _mark_job(
         self,
@@ -1160,16 +1363,34 @@ class OcrIngestWorker:
 # ---------------------------------------------------------------------------
 
 
-async def apply_ingest_review(
+def _prune_unreferenced_blob(worker: OcrIngestWorker, sha256: str, file_path: str) -> None:
+    """Delete a rejected upload when no live job still references that blob."""
+    if not file_path:
+        return
+    with worker._connect() as conn:
+        live = conn.execute(
+            """
+            SELECT 1 FROM ingest_jobs
+            WHERE screenshot_sha256 = ? AND status != 'REJECTED'
+            LIMIT 1
+            """,
+            (sha256,),
+        ).fetchone()
+    if live is None:
+        Path(file_path).unlink(missing_ok=True)
+
+
+def _apply_ingest_review_sync(
     worker: OcrIngestWorker,
     ingest_job_id: int,
     decision: IngestReviewDecision,
     reviewer_key: str,
-) -> dict[str, Any]:
-    """Atomically approve or reject a ``NEEDS_REVIEW`` ingest job."""
+) -> tuple[dict[str, Any], str, dict[str, Any], tuple[str, str] | None]:
+    """Atomically approve or reject a ``NEEDS_REVIEW`` ingest job. Runs off the event loop."""
     result: dict[str, Any]
     event_name: str
     event_payload: dict[str, Any]
+    prune: tuple[str, str] | None = None
 
     with worker._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1202,6 +1423,7 @@ async def apply_ingest_review(
             event_name = "ingest_rejected"
             event_payload = {"ingest_job_id": ingest_job_id}
             result = {"ingest_job_id": ingest_job_id, "status": IngestStatus.REJECTED}
+            prune = (str(job["screenshot_sha256"] or ""), str(job["file_path"] or ""))
         else:
             try:
                 kind = decision.corrected_kind or ScreenshotKind(str(job["detected_kind"] or ""))
@@ -1230,12 +1452,16 @@ async def apply_ingest_review(
                         detail="Stored payload is not valid JSON.",
                     ) from exc
             try:
-                payload = model_cls.model_validate(raw_payload).model_dump(mode="json")
+                validated = model_cls.model_validate(raw_payload)
             except ValidationError as exc:
                 raise HTTPException(
                     status_code=400,
                     detail="Payload does not match the screenshot kind.",
                 ) from exc
+            canonical, _flags = canonicalize_and_validate(
+                validated, worker._dictionaries_provider()
+            )
+            payload = canonical
 
             commit_info = commit_canonical_payload(
                 conn,
@@ -1266,19 +1492,45 @@ async def apply_ingest_review(
             event_payload = {"ingest_job_id": ingest_job_id, **commit_info}
             result = {"ingest_job_id": ingest_job_id, "status": IngestStatus.VERIFIED, **commit_info}
 
+    return result, event_name, event_payload, prune
+
+
+async def apply_ingest_review(
+    worker: OcrIngestWorker,
+    ingest_job_id: int,
+    decision: IngestReviewDecision,
+    reviewer_key: str,
+) -> dict[str, Any]:
+    """Approve or reject a ``NEEDS_REVIEW`` job without blocking the event loop."""
+    result, event_name, event_payload, prune = await asyncio.to_thread(
+        _apply_ingest_review_sync,
+        worker,
+        ingest_job_id,
+        decision,
+        reviewer_key,
+    )
+    if prune is not None:
+        await asyncio.to_thread(_prune_unreferenced_blob, worker, prune[0], prune[1])
     await worker._emit(event_name, event_payload)
     return result
 
 
 def create_ingest_router(
     *,
-    worker: OcrIngestWorker,
+    worker: OcrIngestWorker | None = None,
+    get_worker: Callable[[], OcrIngestWorker | None] | None = None,
     uploads_dir: Path,
     get_current_owner_key: Callable[..., str],
     require_analyst_owner_key: Callable[..., str],
 ) -> APIRouter:
     """Build the `/api/v1/ingest` FastAPI router using Moneypenny's auth deps."""
     router = APIRouter(prefix="/api/v1/ingest", tags=["ocr-ingest"])
+
+    def _resolve_worker() -> OcrIngestWorker:
+        current = get_worker() if get_worker is not None else worker
+        if current is None or (current._task is not None and current._task.done()):
+            raise HTTPException(status_code=503, detail="OCR ingest worker is unavailable.")
+        return current
 
     @router.post(
         "/screenshot",
@@ -1300,7 +1552,9 @@ def create_ingest_router(
         clean_channel = (source_channel or "").strip() or "operator_console"
         resolved_batch = clean_batch or (uuid.uuid4().hex if len(files) > 1 else None)
 
+        current = _resolve_worker()
         staged: list[tuple[str, bytes]] = []
+        total_bytes = 0
         for upload in files:
             filename = upload.filename or "upload.png"
             ext = Path(filename).suffix.lower()
@@ -1317,12 +1571,23 @@ def create_ingest_router(
                 )
             if not content:
                 raise HTTPException(status_code=400, detail="Screenshot file is empty.")
+            if not _has_valid_image_magic(content):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Screenshot is not a valid PNG, JPEG, or WEBP file.",
+                )
+            total_bytes += len(content)
+            if total_bytes > MAX_BATCH_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Screenshot batch exceeds 64 MB.",
+                )
             staged.append((filename, content))
 
         responses: list[IngestUploadResponse] = []
         for filename, content in staged:
             try:
-                res = await worker.enqueue_file(
+                res = await current.enqueue_file(
                     owner_key=owner_key,
                     source_channel=clean_channel,
                     file_bytes=content,
@@ -1341,6 +1606,6 @@ def create_ingest_router(
         decision: IngestReviewDecision,
         reviewer_key: str = Depends(require_analyst_owner_key),
     ) -> dict[str, Any]:
-        return await apply_ingest_review(worker, ingest_job_id, decision, reviewer_key)
+        return await apply_ingest_review(_resolve_worker(), ingest_job_id, decision, reviewer_key)
 
     return router

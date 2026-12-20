@@ -37,8 +37,10 @@ from moneypenny.ingest_schemas import IngestReviewDecision
 from moneypenny.mcp_server import build_mcp_router
 from moneypenny.ocr_ingest import (
     ALLOWED_EXTENSIONS,
+    MAX_BATCH_BYTES,
     MAX_BATCH_FILES,
     MAX_SCREENSHOT_BYTES,
+    _has_valid_image_magic,
     apply_ingest_review,
     create_ingest_router,
 )
@@ -896,7 +898,19 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                     '<div class="flash error">Screenshot file is empty.</div>',
                     status_code=400,
                 )
+            if not _has_valid_image_magic(content):
+                return HTMLResponse(
+                    '<div class="flash error">Screenshot file is not a valid image.</div>',
+                    status_code=400,
+                )
             staged.append((filename, content))
+
+        total_bytes = sum(len(c) for _, c in staged)
+        if total_bytes > MAX_BATCH_BYTES:
+            return HTMLResponse(
+                '<div class="flash error">Batch exceeds 64 MB limit.</div>',
+                status_code=413,
+            )
 
         owner_key = str(sess.get("user_id") or sess.get("username") or "")
         queued = 0
@@ -965,7 +979,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         job_id_esc = html.escape(str(int(ingest_job_id)), quote=True)
         status_label = "VERIFIED" if res.get("status") == "VERIFIED" else "REJECTED"
         return HTMLResponse(
-            f'<div class="flash">Job <strong>#{job_id_esc}</strong> marked <strong>{status_label}</strong>.</div>'
+            f'<div id="ingest-review-out" hx-swap-oob="innerHTML"><div class="flash">Job <strong>#{job_id_esc}</strong> marked <strong>{status_label}</strong>.</div></div>',
+            status_code=200,
         )
 
     @app.post("/actions/economy/crew", response_class=HTMLResponse)
@@ -1278,6 +1293,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
     if runtime.ocr_worker is not None:
         ingest_router = create_ingest_router(
             worker=runtime.ocr_worker,
+            get_worker=lambda: runtime.ocr_worker,
             uploads_dir=runtime.paths.data_dir / "ingest_uploads",
             get_current_owner_key=get_current_owner_key,
             require_analyst_owner_key=require_analyst_owner_key,

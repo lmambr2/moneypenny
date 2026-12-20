@@ -74,7 +74,7 @@
   {% if ocr_ingest_available %}
   <h3 style="margin-top:1rem">Multi-File Ingest (background worker)</h3>
   <p class="muted">Queues screenshots to the OCR ingest worker for canonical commodity/terminal extraction. Requires Trade rights.</p>
-  <form hx-post="/actions/economy/ingest-screenshots" hx-encoding="multipart/form-data" hx-target="#ingest-out" class="stack" style="margin-bottom:0.75rem">
+  <form hx-post="/actions/economy/ingest-screenshots" hx-encoding="multipart/form-data" hx-target="#ingest-out" hx-disabled-elt="find button" class="stack" style="margin-bottom:0.75rem" hx-on::htmx:response-error="document.getElementById('ingest-out').innerHTML = event.detail.xhr.responseText">
     <input type="file" name="files" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple required>
     <div class="row">
       <input type="text" name="batch_id" placeholder="batch_id (optional)" style="flex:1">
@@ -90,20 +90,29 @@
   <h3 style="margin-top:1rem">OCR Jobs Awaiting Review</h3>
   <div id="ingest-review-out"></div>
   <table>
-    <thead><tr><th>#</th><th>Kind</th><th>Flags</th><th>Action</th></tr></thead>
+    <thead><tr><th>#</th><th>Kind</th><th>Flags</th><th>Submitter</th><th>Payload</th><th>Action</th></tr></thead>
     <tbody>
       {% for job in pending_ingest_reviews %}
+      {% set detected = job.detected_kind or 'UNKNOWN' %}
+      {% set canonical = job.canonical_json or '' %}
+      {% set approve_disabled = (detected == 'UNKNOWN') or (not canonical) %}
       <tr id="ingest-job-{{ job.id }}">
         <td class="mono">#{{ job.id }}</td>
-        <td><span class="badge">{{ job.detected_kind or 'UNKNOWN' }}</span></td>
+        <td><span class="badge">{{ detected }}</span></td>
         <td class="muted">{{ (job.flags or []) | join(', ') }}</td>
+        <td class="muted">{{ job.owner_key or 'unknown' }}</td>
+        <td>
+          {% if canonical %}<pre style="max-height:6rem;overflow:auto;font-size:0.75rem;margin:0">{{ canonical[:400] }}</pre>{% else %}<span class="muted">no canonical payload</span>{% endif %}
+        </td>
         <td class="row" style="gap:0.4rem">
-          <form hx-post="/actions/economy/ingest-review/{{ job.id }}" hx-target="#ingest-review-out" style="margin:0">
+          <form hx-post="/actions/economy/ingest-review/{{ job.id }}" hx-target="#ingest-job-{{ job.id }}" hx-swap="outerHTML" hx-disabled-elt="find button" style="margin:0" hx-on::htmx:response-error="document.getElementById('ingest-review-out').innerHTML = event.detail.xhr.responseText">
             <input type="hidden" name="decision" value="approve">
-            <button type="submit" class="primary">Approve</button>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="primary" {% if approve_disabled %}disabled title="Approve unavailable: detected_kind is UNKNOWN or canonical_json is empty"{% endif %}>Approve</button>
           </form>
-          <form hx-post="/actions/economy/ingest-review/{{ job.id }}" hx-target="#ingest-review-out" style="margin:0">
+          <form hx-post="/actions/economy/ingest-review/{{ job.id }}" hx-target="#ingest-job-{{ job.id }}" hx-swap="outerHTML" hx-disabled-elt="find button" style="margin:0" hx-on::htmx:response-error="document.getElementById('ingest-review-out').innerHTML = event.detail.xhr.responseText">
             <input type="hidden" name="decision" value="reject">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit">Reject</button>
           </form>
         </td>

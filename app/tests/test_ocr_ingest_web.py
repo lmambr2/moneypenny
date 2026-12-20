@@ -388,11 +388,83 @@ def test_reload_settings_updates_ocr_worker_config(tmp_path: Path) -> None:
         updated.llm.enabled = False
         updated.llm.vision_url = "http://127.0.0.1:9999"
         updated.llm.vision_model = "custom-vision-v2"
+        client = runtime.ocr_worker._runner._client
         runtime.reload_settings(updated)
         cfg = runtime.ocr_worker._runner._cfg
         assert cfg.enabled is False
         assert cfg.llm_base_url == "http://127.0.0.1:9999"
         assert cfg.vision_model == "custom-vision-v2"
-        assert str(runtime.ocr_worker._runner._client.base_url).rstrip("/") == "http://127.0.0.1:9999/v1"
+        assert runtime.ocr_worker._runner._client is client
+    finally:
+        runtime.db.close()
+
+
+def test_htmx_bad_magic_returns_400_and_writes_nothing(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        uploads = runtime.paths.data_dir / "ingest_uploads"
+        resp = client.post(
+            "/actions/economy/ingest-screenshots",
+            headers={"X-CSRF-Token": sess["csrf_token"]},
+            files={"files": ("fake.png", b"not-a-real-png-header", "image/png")},
+        )
+        assert resp.status_code == 400
+        assert "not a valid image" in resp.text
+        assert not uploads.exists() or list(uploads.iterdir()) == []
+    finally:
+        runtime.db.close()
+
+
+def test_htmx_batch_over_64mb_returns_413(tmp_path: Path, monkeypatch) -> None:
+    import moneypenny.web.app as web_app
+
+    monkeypatch.setattr(web_app, "MAX_BATCH_BYTES", 8)
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+
+        async def fake_enqueue_file(**kwargs):
+            raise AssertionError("enqueue_file must not run when the batch is over the cap")
+
+        assert runtime.ocr_worker is not None
+        runtime.ocr_worker.enqueue_file = fake_enqueue_file  # type: ignore[method-assign]
+        resp = client.post(
+            "/actions/economy/ingest-screenshots",
+            headers={"X-CSRF-Token": sess["csrf_token"]},
+            files=[
+                ("files", ("a.png", PNG_1X1, "image/png")),
+                ("files", ("b.png", PNG_1X1, "image/png")),
+            ],
+        )
+        assert resp.status_code == 413
+        assert "64 MB" in resp.text
+    finally:
+        runtime.db.close()
+
+
+def test_economy_unknown_review_disables_approve_and_targets_row(tmp_path: Path) -> None:
+    runtime, _, client = _build(tmp_path)
+    try:
+        user, sess = _seed_user(runtime, "analyst", role="analyst")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        with runtime.db._lock:
+            runtime.db._conn.execute(
+                "INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, "
+                "status, detected_kind) VALUES (?, 'test', 'x.png', 'sha-page', 'NEEDS_REVIEW', 'UNKNOWN')",
+                (user["id"],),
+            )
+            runtime.db._conn.commit()
+            job_id = int(runtime.db._conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        resp = client.get("/economy")
+        assert resp.status_code == 200, resp.text
+        body = resp.text
+        assert f'id="ingest-job-{job_id}"' in body
+        assert f'hx-target="#ingest-job-{job_id}"' in body
+        assert "disabled" in body
+        assert "no canonical payload" in body
+        assert user["id"] in body
     finally:
         runtime.db.close()
