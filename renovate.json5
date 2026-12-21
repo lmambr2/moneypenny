@@ -14,7 +14,7 @@
   "schedule": ["before 6am on monday"],
   "rangeStrategy": "bump",
   "constraints": {
-    "python": "3.12"
+    "python": "3.15.3"
   },
   "lockFileMaintenance": {
     "enabled": true,
