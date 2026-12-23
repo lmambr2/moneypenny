@@ -879,6 +879,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         clean_batch = (batch_id or "").strip() or None
         clean_channel = (source_channel or "").strip() or "operator_console"
         staged: list[tuple[str, bytes]] = []
+        total_bytes = 0
         for upload in files:
             filename = upload.filename or "upload.png"
             ext = Path(filename).suffix.lower()
@@ -903,14 +904,13 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                     '<div class="flash error">Screenshot file is not a valid image.</div>',
                     status_code=400,
                 )
+            total_bytes += len(content)
+            if total_bytes > MAX_BATCH_BYTES:
+                return HTMLResponse(
+                    '<div class="flash error">Batch exceeds 64 MB limit.</div>',
+                    status_code=413,
+                )
             staged.append((filename, content))
-
-        total_bytes = sum(len(c) for _, c in staged)
-        if total_bytes > MAX_BATCH_BYTES:
-            return HTMLResponse(
-                '<div class="flash error">Batch exceeds 64 MB limit.</div>',
-                status_code=413,
-            )
 
         owner_key = str(sess.get("user_id") or sess.get("username") or "")
         queued = 0
@@ -979,7 +979,9 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         job_id_esc = html.escape(str(int(ingest_job_id)), quote=True)
         status_label = "VERIFIED" if res.get("status") == "VERIFIED" else "REJECTED"
         return HTMLResponse(
-            f'<div id="ingest-review-out" hx-swap-oob="innerHTML"><div class="flash">Job <strong>#{job_id_esc}</strong> marked <strong>{status_label}</strong>.</div></div>',
+            '<div id="ingest-review-out" hx-swap-oob="innerHTML">'
+            f'<div class="flash">Job <strong>#{job_id_esc}</strong> marked <strong>{status_label}</strong>.</div>'
+            "</div>",
             status_code=200,
         )
 

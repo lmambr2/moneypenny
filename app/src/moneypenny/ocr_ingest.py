@@ -632,7 +632,9 @@ def _matching_work_order_id(
     item_name: str,
     created_by: str,
     ingest_job_id: int,
+    order_index: int,
     now: int,
+    exclude_ids: set[int],
 ) -> int | None:
     rows = conn.execute(
         """
@@ -644,12 +646,9 @@ def _matching_work_order_id(
         (item_name, created_by),
     ).fetchall()
     for row in rows:
-        try:
-            recent = int(row["created_at"]) >= now - _MERGE_WINDOW_S
-        except (TypeError, ValueError):
-            recent = False
-        if recent:
-            return int(row["id"])
+        row_id = int(row["id"])
+        if row_id in exclude_ids:
+            continue
         try:
             lines = json.loads(row["lines_json"] or "[]")
         except json.JSONDecodeError:
@@ -657,7 +656,20 @@ def _matching_work_order_id(
         if isinstance(lines, list) and any(
             isinstance(item, dict) and item.get("ingest_job_id") == ingest_job_id for item in lines
         ):
-            return int(row["id"])
+            if any(
+                isinstance(item, dict)
+                and item.get("ingest_job_id") == ingest_job_id
+                and int(item.get("order_index", 0)) == order_index
+                for item in lines
+            ):
+                return row_id
+            continue
+        try:
+            recent = int(row["created_at"]) >= now - _MERGE_WINDOW_S
+        except (TypeError, ValueError):
+            recent = False
+        if recent:
+            return row_id
     return None
 
 
@@ -668,24 +680,44 @@ def _matching_open_logistics_id(
     title: str,
     created_by: str,
     ingest_job_id: int,
-    now: int,
+    now_window_expr: str,
     origin: str | None,
     destination: str | None,
+    work_order_id: int | None = None,
+    exclude_ids: set[int] | None = None,
 ) -> int | None:
-    row = conn.execute(
+    rows = conn.execute(
         """
         SELECT id FROM logistics_jobs
         WHERE job_type = ? AND title = ? AND status = 'OPEN'
           AND COALESCE(created_by, '') = ?
           AND COALESCE(origin_terminal, '') = COALESCE(?, '')
           AND COALESCE(destination_terminal, '') = COALESCE(?, '')
-          AND (ingest_job_id = ? OR CAST(created_at AS INTEGER) >= ?)
+          AND (
+              (ingest_job_id = ? AND (? IS NULL OR work_order_id = ?))
+              OR created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)
+          )
         ORDER BY id DESC
-        LIMIT 1
+        LIMIT 10
         """,
-        (job_type, title, created_by, origin, destination, ingest_job_id, now - _MERGE_WINDOW_S),
-    ).fetchone()
-    return int(row["id"]) if row else None
+        (
+            job_type,
+            title,
+            created_by,
+            origin,
+            destination,
+            ingest_job_id,
+            work_order_id,
+            work_order_id,
+            now_window_expr,
+        ),
+    ).fetchall()
+    blocked = exclude_ids or set()
+    for row in rows:
+        row_id = int(row["id"])
+        if row_id not in blocked:
+            return row_id
+    return None
 
 
 def commit_canonical_payload(
@@ -862,16 +894,23 @@ def commit_canonical_payload(
         created_jobs: list[int] = []
         station = payload["station_name"]
         now = _unix_now()
-        for order in payload.get("orders", []):
+        window_expr = f"-{_MERGE_WINDOW_S} seconds"
+        claimed_wo_ids: set[int] = set()
+        claimed_lj_ids: set[int] = set()
+        for order_idx, order in enumerate(payload.get("orders", [])):
             title = f"Refined {order['ore_type']} ({station})"
             stamped = dict(order)
             stamped["ingest_job_id"] = ingest_job_id
+            stamped["order_index"] = order_idx
+            yield_scu = int(round(order.get("yield_scu") or 0))
             wo_id = _matching_work_order_id(
                 conn,
                 item_name=title,
                 created_by=actor_name,
                 ingest_job_id=ingest_job_id,
+                order_index=order_idx,
                 now=now,
+                exclude_ids=claimed_wo_ids,
             )
             if wo_id is None:
                 wo_cur = conn.execute(
@@ -881,13 +920,23 @@ def commit_canonical_payload(
                     """,
                     (
                         title,
-                        int(round(order.get("yield_scu") or 0)),
+                        yield_scu,
                         json.dumps([stamped]),
                         actor_name,
                         now,
                     ),
                 )
                 wo_id = int(wo_cur.lastrowid or 0)
+            else:
+                conn.execute(
+                    """
+                    UPDATE work_orders
+                    SET qty = ?, lines_json = ?
+                    WHERE id = ?
+                    """,
+                    (yield_scu, json.dumps([stamped]), wo_id),
+                )
+            claimed_wo_ids.add(wo_id)
             if order.get("ready_for_pickup"):
                 pickup_title = (
                     f"Refinery Pickup: {order['yield_scu']:.0f} SCU {order['ore_type']} @ {station}"
@@ -898,18 +947,20 @@ def commit_canonical_payload(
                     title=pickup_title,
                     created_by=actor_name,
                     ingest_job_id=ingest_job_id,
-                    now=now,
+                    now_window_expr=window_expr,
                     origin=station,
                     destination=None,
+                    work_order_id=wo_id,
+                    exclude_ids=claimed_lj_ids,
                 )
                 if existing_job is None:
                     lj_cur = conn.execute(
                         """
                         INSERT INTO logistics_jobs (
                             job_type, title, status, priority, work_order_id, ingest_job_id,
-                            commodity, qty_scu, origin_terminal, min_cargo_scu, created_by, created_at
+                            commodity, qty_scu, origin_terminal, min_cargo_scu, created_by
                         )
-                        VALUES ('REFINERY_PICKUP', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES ('REFINERY_PICKUP', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             pickup_title,
@@ -918,39 +969,86 @@ def commit_canonical_payload(
                             order["ore_type"],
                             order["yield_scu"],
                             station,
-                            int(round(order["yield_scu"])),
+                            yield_scu,
                             actor_name,
-                            now,
                         ),
                     )
                     if lj_cur.lastrowid is not None:
-                        created_jobs.append(int(lj_cur.lastrowid))
+                        lj_id = int(lj_cur.lastrowid)
+                        created_jobs.append(lj_id)
+                        claimed_lj_ids.add(lj_id)
+                else:
+                    conn.execute(
+                        """
+                        UPDATE logistics_jobs
+                        SET work_order_id = ?, ingest_job_id = ?, commodity = ?,
+                            qty_scu = ?, origin_terminal = ?, min_cargo_scu = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            wo_id,
+                            ingest_job_id,
+                            order["ore_type"],
+                            order["yield_scu"],
+                            station,
+                            yield_scu,
+                            existing_job,
+                        ),
+                    )
+                    claimed_lj_ids.add(existing_job)
         return {"table": "work_orders", "created_logistics_jobs": created_jobs}
 
     if kind == ScreenshotKind.CONTRACT_HAULING:
         qty = payload.get("qty_scu")
-        now = _unix_now()
+        window_expr = f"-{_MERGE_WINDOW_S} seconds"
         title = payload["title"]
+        min_cargo = int(round(qty)) if qty is not None else None
         existing_job = _matching_open_logistics_id(
             conn,
             job_type="COMMODITY_HAUL",
             title=title,
             created_by=actor_name,
             ingest_job_id=ingest_job_id,
-            now=now,
+            now_window_expr=window_expr,
             origin=payload.get("origin_terminal"),
             destination=payload.get("destination_terminal"),
         )
         if existing_job is not None:
-            return {"table": "logistics_jobs", "inserted_id": existing_job, "deduplicated": True}
+            conn.execute(
+                """
+                UPDATE logistics_jobs
+                SET ingest_job_id = ?, commodity = ?, qty_scu = ?, origin_terminal = ?,
+                    destination_terminal = ?, payout_auec = ?, min_cargo_scu = ?,
+                    max_box_size_scu = ?, notes = ?
+                WHERE id = ?
+                """,
+                (
+                    ingest_job_id,
+                    payload.get("commodity"),
+                    qty,
+                    payload.get("origin_terminal"),
+                    payload.get("destination_terminal"),
+                    payload.get("payout_auec"),
+                    min_cargo,
+                    payload.get("max_box_size_scu"),
+                    payload.get("notes"),
+                    existing_job,
+                ),
+            )
+            return {
+                "table": "logistics_jobs",
+                "inserted_id": existing_job,
+                "merged_id": existing_job,
+                "deduplicated": True,
+            }
         cur = conn.execute(
             """
             INSERT INTO logistics_jobs (
                 job_type, title, status, priority, ingest_job_id, commodity, qty_scu,
                 origin_terminal, destination_terminal, payout_auec, min_cargo_scu,
-                max_box_size_scu, notes, created_by, created_at
+                max_box_size_scu, notes, created_by
             )
-            VALUES ('COMMODITY_HAUL', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ('COMMODITY_HAUL', ?, 'OPEN', 'NORMAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 title,
@@ -960,11 +1058,10 @@ def commit_canonical_payload(
                 payload.get("origin_terminal"),
                 payload.get("destination_terminal"),
                 payload.get("payout_auec"),
-                int(round(qty)) if qty is not None else None,
+                min_cargo,
                 payload.get("max_box_size_scu"),
                 payload.get("notes"),
                 actor_name,
-                now,
             ),
         )
         return {"table": "logistics_jobs", "inserted_id": cur.lastrowid}
@@ -996,8 +1093,10 @@ class OcrIngestWorker:
         self._queue: asyncio.Queue[int] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
         self._schema_ensured = False
+        self._allowed_upload_roots: set[Path] = {self._runner._cfg.uploads_dir.resolve()}
 
     def update_runner_config(self, config: VisionOcrConfig) -> None:
+        self._allowed_upload_roots.add(config.uploads_dir.resolve())
         updater = getattr(self._runner, "update_config", None)
         if callable(updater):
             updater(config)
@@ -1023,8 +1122,7 @@ class OcrIngestWorker:
         finally:
             conn.close()
 
-    async def start(self) -> None:
-        """Recover stale PROCESSING / unfinished PENDING jobs and start the worker loop."""
+    def _recover_pending_ids_sync(self) -> list[int]:
         with self._connect() as conn:
             conn.execute(
                 """
@@ -1036,9 +1134,13 @@ class OcrIngestWorker:
             rows = conn.execute(
                 "SELECT id FROM ingest_jobs WHERE status = 'PENDING' ORDER BY id ASC"
             ).fetchall()
+        return [int(row["id"]) for row in rows]
+
+    async def start(self) -> None:
+        """Recover stale PROCESSING / unfinished PENDING jobs and start the worker loop."""
+        pending_ids = await asyncio.to_thread(self._recover_pending_ids_sync)
         existing_queued = set(self._queue._queue)  # type: ignore[attr-defined]
-        for row in rows:
-            job_id = int(row["id"])
+        for job_id in pending_ids:
             if job_id not in existing_queued:
                 await self._queue.put(job_id)
                 existing_queued.add(job_id)
@@ -1095,9 +1197,11 @@ class OcrIngestWorker:
 
         sha256 = hashlib.sha256(file_bytes).hexdigest()
         uploads_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._allowed_upload_roots.add(uploads_dir.resolve())
         dest_path = uploads_dir / f"{sha256}{ext}"
 
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 """
                 SELECT id, batch_id, status
@@ -1363,21 +1467,22 @@ class OcrIngestWorker:
 # ---------------------------------------------------------------------------
 
 
-def _prune_unreferenced_blob(worker: OcrIngestWorker, sha256: str, file_path: str) -> None:
-    """Delete a rejected upload when no live job still references that blob."""
-    if not file_path:
-        return
-    with worker._connect() as conn:
-        live = conn.execute(
-            """
-            SELECT 1 FROM ingest_jobs
-            WHERE screenshot_sha256 = ? AND status != 'REJECTED'
-            LIMIT 1
-            """,
-            (sha256,),
-        ).fetchone()
-    if live is None:
-        Path(file_path).unlink(missing_ok=True)
+def _safe_unlink_upload(worker: OcrIngestWorker, sha256: str, file_path: str) -> bool:
+    """Delete an unreferenced upload blob only if it resides in an allowed uploads root."""
+    if not file_path or not sha256:
+        return False
+    try:
+        target = Path(file_path).resolve()
+    except OSError:
+        return False
+    ext = target.suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS or target.name != f"{sha256}{ext}":
+        return False
+    if not any(target.is_relative_to(root) for root in worker._allowed_upload_roots):
+        logger.warning("Refusing to unlink upload outside allowed roots: %s", target)
+        return False
+    target.unlink(missing_ok=True)
+    return True
 
 
 def _apply_ingest_review_sync(
@@ -1385,12 +1490,11 @@ def _apply_ingest_review_sync(
     ingest_job_id: int,
     decision: IngestReviewDecision,
     reviewer_key: str,
-) -> tuple[dict[str, Any], str, dict[str, Any], tuple[str, str] | None]:
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """Atomically approve or reject a ``NEEDS_REVIEW`` ingest job. Runs off the event loop."""
     result: dict[str, Any]
     event_name: str
     event_payload: dict[str, Any]
-    prune: tuple[str, str] | None = None
 
     with worker._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1420,10 +1524,21 @@ def _apply_ingest_review_sync(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Ingest job is not awaiting review.",
                 )
+            sha256 = str(job["screenshot_sha256"] or "")
+            file_path = str(job["file_path"] or "")
+            live = conn.execute(
+                """
+                SELECT 1 FROM ingest_jobs
+                WHERE screenshot_sha256 = ? AND status != 'REJECTED'
+                LIMIT 1
+                """,
+                (sha256,),
+            ).fetchone()
+            if live is None:
+                _safe_unlink_upload(worker, sha256, file_path)
             event_name = "ingest_rejected"
             event_payload = {"ingest_job_id": ingest_job_id}
             result = {"ingest_job_id": ingest_job_id, "status": IngestStatus.REJECTED}
-            prune = (str(job["screenshot_sha256"] or ""), str(job["file_path"] or ""))
         else:
             try:
                 kind = decision.corrected_kind or ScreenshotKind(str(job["detected_kind"] or ""))
@@ -1492,7 +1607,7 @@ def _apply_ingest_review_sync(
             event_payload = {"ingest_job_id": ingest_job_id, **commit_info}
             result = {"ingest_job_id": ingest_job_id, "status": IngestStatus.VERIFIED, **commit_info}
 
-    return result, event_name, event_payload, prune
+    return result, event_name, event_payload
 
 
 async def apply_ingest_review(
@@ -1502,15 +1617,13 @@ async def apply_ingest_review(
     reviewer_key: str,
 ) -> dict[str, Any]:
     """Approve or reject a ``NEEDS_REVIEW`` job without blocking the event loop."""
-    result, event_name, event_payload, prune = await asyncio.to_thread(
+    result, event_name, event_payload = await asyncio.to_thread(
         _apply_ingest_review_sync,
         worker,
         ingest_job_id,
         decision,
         reviewer_key,
     )
-    if prune is not None:
-        await asyncio.to_thread(_prune_unreferenced_blob, worker, prune[0], prune[1])
     await worker._emit(event_name, event_payload)
     return result
 

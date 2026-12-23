@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+import moneypenny.ocr_ingest as ocr_ingest
 from moneypenny.db.store import Database, ensure_ingest_schema
 from moneypenny.economy import plan_wing_composition
 from moneypenny.ingest_schemas import (
@@ -37,7 +38,6 @@ from moneypenny.ocr_ingest import (
     canonicalize_and_validate,
     commit_canonical_payload,
 )
-import moneypenny.ocr_ingest as ocr_ingest
 
 _APP_DIR = Path(__file__).resolve().parents[1]
 _SCHEMA_PATH = _APP_DIR / "src" / "moneypenny" / "db" / "schema.sql"
@@ -1022,3 +1022,197 @@ def test_connect_busy_timeout_matches_sqlite_timeout(tmp_path):
     with worker._connect() as conn:
         timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     assert timeout == 30000
+
+
+def test_multi_order_refinery_preserved_updates_on_merge_and_iso_timestamps(tmp_path):
+    db_file = _make_db(tmp_path)
+    db = Database(db_file)
+    try:
+        user = db.create_user("refiner", "StrongPass123!", role="member", ts_nickname="Silo")
+        initial = RefineryOrderExtraction(
+            station_name="CRU-L1",
+            orders=[
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 16.0,
+                    "ready_for_pickup": False,
+                },
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 24.0,
+                    "ready_for_pickup": True,
+                },
+            ],
+        ).model_dump(mode="json")
+        updated = RefineryOrderExtraction(
+            station_name="CRU-L1",
+            orders=[
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 18.0,
+                    "ready_for_pickup": True,
+                },
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 24.0,
+                    "ready_for_pickup": True,
+                },
+            ],
+        ).model_dump(mode="json")
+        haul_v1 = ContractHaulingExtraction(
+            title="Medical Supply Run",
+            commodity="Medical Supplies",
+            qty_scu=10.0,
+            origin_terminal="Everus Harbor",
+            destination_terminal="Lorville CBD",
+            payout_auec=20000.0,
+        ).model_dump(mode="json")
+        haul_v2 = ContractHaulingExtraction(
+            title="Medical Supply Run",
+            commodity="Medical Supplies",
+            qty_scu=12.0,
+            origin_terminal="Everus Harbor",
+            destination_terminal="Lorville CBD",
+            payout_auec=25000.0,
+        ).model_dump(mode="json")
+
+        with db._lock:
+            commit_canonical_payload(
+                db._conn,
+                ingest_job_id=50,
+                owner_key=user["id"],
+                kind=ScreenshotKind.REFINERY_ORDER,
+                payload=initial,
+                screenshot_sha256="ref-multi-1",
+                batch_id=None,
+                verified_status="auto_committed",
+            )
+            assert db._conn.execute("SELECT COUNT(*) FROM work_orders").fetchone()[0] == 2
+            assert (
+                db._conn.execute(
+                    "SELECT COUNT(*) FROM logistics_jobs WHERE job_type = 'REFINERY_PICKUP'"
+                ).fetchone()[0]
+                == 1
+            )
+
+            commit_canonical_payload(
+                db._conn,
+                ingest_job_id=50,
+                owner_key=user["id"],
+                kind=ScreenshotKind.REFINERY_ORDER,
+                payload=updated,
+                screenshot_sha256="ref-multi-2",
+                batch_id=None,
+                verified_status="verified",
+            )
+            wo_rows = db._conn.execute(
+                "SELECT id, qty, lines_json FROM work_orders ORDER BY id ASC"
+            ).fetchall()
+            assert len(wo_rows) == 2
+            assert wo_rows[0]["qty"] == 18
+            assert json.loads(wo_rows[0]["lines_json"])[0]["ready_for_pickup"] is True
+            assert wo_rows[1]["qty"] == 24
+            assert (
+                db._conn.execute(
+                    "SELECT COUNT(*) FROM logistics_jobs WHERE job_type = 'REFINERY_PICKUP'"
+                ).fetchone()[0]
+                == 2
+            )
+
+            commit_canonical_payload(
+                db._conn,
+                ingest_job_id=51,
+                owner_key=user["id"],
+                kind=ScreenshotKind.CONTRACT_HAULING,
+                payload=haul_v1,
+                screenshot_sha256="haul-1",
+                batch_id=None,
+                verified_status="auto_committed",
+            )
+            merge_info = commit_canonical_payload(
+                db._conn,
+                ingest_job_id=52,
+                owner_key=user["id"],
+                kind=ScreenshotKind.CONTRACT_HAULING,
+                payload=haul_v2,
+                screenshot_sha256="haul-2",
+                batch_id=None,
+                verified_status="verified",
+            )
+            db._conn.commit()
+            assert merge_info["deduplicated"] is True
+            haul_rows = db._conn.execute(
+                "SELECT qty_scu, payout_auec, created_at FROM logistics_jobs WHERE job_type = 'COMMODITY_HAUL'"
+            ).fetchall()
+            assert len(haul_rows) == 1
+            assert haul_rows[0]["qty_scu"] == 12.0
+            assert haul_rows[0]["payout_auec"] == 25000.0
+            ts = str(haul_rows[0]["created_at"])
+            assert "T" in ts and ts.endswith("Z")
+    finally:
+        db.close()
+
+
+def test_reject_blob_pruning_respects_live_refs_and_path_containment(tmp_path):
+    db_file = _make_db(tmp_path)
+    uploads = tmp_path / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    outside_blob = outside / "shaext.png"
+    outside_blob.write_bytes(_PNG_1X1)
+
+    async def _go():
+        worker = OcrIngestWorker(
+            db_path=db_file,
+            runner=_make_runner(
+                ScreenshotClassification(),
+                CommodityTerminalExtraction(terminal_name="Test"),
+            ),
+            dictionaries_provider=CanonicalDictionaries,
+        )
+        j1 = await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=uploads,
+        )
+        j2 = await worker.enqueue_file(
+            owner_key="owner-b",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="b.png",
+            uploads_dir=uploads,
+        )
+        blob = uploads / f"{j1.screenshot_sha256}.png"
+        assert blob.exists()
+        worker._mark_job(j1.ingest_job_id, status=IngestStatus.NEEDS_REVIEW)
+        worker._mark_job(j2.ingest_job_id, status=IngestStatus.NEEDS_REVIEW)
+
+        # Rejecting j1 keeps the blob because j2 is still non-REJECTED.
+        await apply_ingest_review(worker, j1.ingest_job_id, IngestReviewDecision(action="reject"), "analyst")
+        assert blob.exists()
+
+        # Rejecting j2 removes the now-unreferenced blob inside uploads_dir.
+        await apply_ingest_review(worker, j2.ingest_job_id, IngestReviewDecision(action="reject"), "analyst")
+        assert not blob.exists()
+
+        # Rejecting a job pointing outside allowed upload roots refuses to unlink.
+        with worker._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, status)
+                VALUES ('owner-c', 'test', ?, 'shaext', 'NEEDS_REVIEW')
+                """,
+                (str(outside_blob),),
+            )
+            outside_id = int(cur.lastrowid or 0)
+        await apply_ingest_review(worker, outside_id, IngestReviewDecision(action="reject"), "analyst")
+        assert outside_blob.exists()
+
+    _run(_go())

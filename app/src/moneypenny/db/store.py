@@ -1350,13 +1350,16 @@ class Database:
             if status:
                 rows = self._conn.execute(
                     """
-                    SELECT id, batch_id, owner_key, source_channel, file_path, screenshot_sha256,
-                           status, detected_kind, environment, classifier_conf, flags_json,
-                           raw_json, canonical_json, error_message, reviewed_by, reviewed_at,
-                           created_at, updated_at
-                    FROM ingest_jobs
-                    WHERE status = ?
-                    ORDER BY id DESC
+                    SELECT j.id, j.batch_id, j.owner_key,
+                           COALESCE(u.ts_nickname, u.username, j.owner_key) AS submitter_name,
+                           j.source_channel, j.file_path, j.screenshot_sha256,
+                           j.status, j.detected_kind, j.environment, j.classifier_conf, j.flags_json,
+                           j.raw_json, j.canonical_json, j.error_message, j.reviewed_by, j.reviewed_at,
+                           j.created_at, j.updated_at
+                    FROM ingest_jobs j
+                    LEFT JOIN users u ON u.id = j.owner_key
+                    WHERE j.status = ?
+                    ORDER BY j.id DESC
                     LIMIT ?
                     """,
                     (status, max(1, limit)),
@@ -1364,12 +1367,15 @@ class Database:
             else:
                 rows = self._conn.execute(
                     """
-                    SELECT id, batch_id, owner_key, source_channel, file_path, screenshot_sha256,
-                           status, detected_kind, environment, classifier_conf, flags_json,
-                           raw_json, canonical_json, error_message, reviewed_by, reviewed_at,
-                           created_at, updated_at
-                    FROM ingest_jobs
-                    ORDER BY id DESC
+                    SELECT j.id, j.batch_id, j.owner_key,
+                           COALESCE(u.ts_nickname, u.username, j.owner_key) AS submitter_name,
+                           j.source_channel, j.file_path, j.screenshot_sha256,
+                           j.status, j.detected_kind, j.environment, j.classifier_conf, j.flags_json,
+                           j.raw_json, j.canonical_json, j.error_message, j.reviewed_by, j.reviewed_at,
+                           j.created_at, j.updated_at
+                    FROM ingest_jobs j
+                    LEFT JOIN users u ON u.id = j.owner_key
+                    ORDER BY j.id DESC
                     LIMIT ?
                     """,
                     (max(1, limit),),

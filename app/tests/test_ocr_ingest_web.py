@@ -463,8 +463,62 @@ def test_economy_unknown_review_disables_approve_and_targets_row(tmp_path: Path)
         body = resp.text
         assert f'id="ingest-job-{job_id}"' in body
         assert f'hx-target="#ingest-job-{job_id}"' in body
+        assert "hx-on::response-error=" in body
+        assert "hx-on::htmx:response-error" not in body
         assert "disabled" in body
         assert "no canonical payload" in body
+        assert "analyst" in body
         assert user["id"] in body
+    finally:
+        runtime.db.close()
+
+
+def test_htmx_batch_cap_stops_reading_early(tmp_path: Path, monkeypatch) -> None:
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    import moneypenny.web.app as web_app
+
+    monkeypatch.setattr(web_app, "MAX_BATCH_BYTES", len(PNG_1X1))
+    runtime, _, client = _build(tmp_path)
+    try:
+        _, sess = _seed_user(runtime, "member", role="member")
+        client.cookies.set(SESSION_COOKIE, sess["id"])
+        assert runtime.ocr_worker is not None
+        seen_filenames: list[str] = []
+
+        orig_read = StarletteUploadFile.read
+
+        async def tracking_read(self, size: int = -1):
+            seen_filenames.append(str(self.filename))
+            return await orig_read(self, size)
+
+        monkeypatch.setattr(StarletteUploadFile, "read", tracking_read)
+        resp = client.post(
+            "/actions/economy/ingest-screenshots",
+            headers={"X-CSRF-Token": sess["csrf_token"]},
+            files=[
+                ("files", ("first.png", PNG_1X1, "image/png")),
+                ("files", ("second.png", PNG_1X1, "image/png")),
+                ("files", ("third.png", PNG_1X1, "image/png")),
+            ],
+        )
+        assert resp.status_code == 413
+        assert seen_filenames == ["first.png", "second.png"]
+    finally:
+        runtime.db.close()
+
+
+def test_ts_file_drop_enqueues_into_ocr_worker(tmp_path: Path) -> None:
+    runtime, _, _ = _build(tmp_path)
+    try:
+        assert runtime.ocr_worker is not None
+        res = asyncio.run(runtime._on_screenshot_drop(PNG_1X1, "image/png", "drop.png"))
+        assert res is not None
+        assert "ingest_job_id" in res
+        jobs = runtime.db.list_ingest_jobs(limit=5)
+        assert len(jobs) == 1
+        assert jobs[0]["owner_key"] == "ts_drop"
+        assert jobs[0]["source_channel"] == "ts_drop:drop.png"
+        assert jobs[0]["status"] == "PENDING"
     finally:
         runtime.db.close()

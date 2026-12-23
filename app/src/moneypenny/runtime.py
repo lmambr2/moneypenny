@@ -28,6 +28,7 @@ from moneypenny.music import LocalLibrary, MusicController, Track, fetch_lyrics,
 from moneypenny.ocr_ingest import (
     DEFAULT_SC_COMMODITIES,
     DEFAULT_SC_TERMINALS,
+    MAX_SCREENSHOT_BYTES,
     CanonicalDictionaries,
     OcrIngestWorker,
     VisionOcrConfig,
@@ -352,6 +353,21 @@ class AppRuntime:
                 await asyncio.sleep(15.0)
 
     async def _on_screenshot_drop(self, img_bytes: bytes, mime_type: str, filename: str) -> dict[str, Any] | None:
+        if self.ocr_worker is not None:
+            if not (0 < len(img_bytes) <= MAX_SCREENSHOT_BYTES):
+                return None
+            try:
+                res = await self.ocr_worker.enqueue_file(
+                    owner_key="ts_drop",
+                    source_channel=f"ts_drop:{filename}",
+                    file_bytes=img_bytes,
+                    filename=filename,
+                    uploads_dir=self.paths.data_dir / "ingest_uploads",
+                )
+            except ValueError:
+                log.debug("TS file-drop screenshot rejected by ingest worker: %s", filename)
+                return None
+            return {"ingest_job_id": res.ingest_job_id, "terminal_name": f"ingest_job:{res.ingest_job_id}"}
         return await self.economy.ingest_terminal_screenshot(
             img_bytes,
             mime_type,

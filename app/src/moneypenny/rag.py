@@ -403,6 +403,8 @@ class FileDropWatcher:
                 self.db.mark_ingested_file(file_key, name, "audio", str(dest.name))
                 processed.append({"name": name, "kind": "audio"})
             elif ext in IMAGE_MIME_TYPES and self.on_screenshot is not None:
+                if not (0 < stat.st_size <= 16 * 1024 * 1024):
+                    continue
                 img_bytes = resolved.read_bytes()
                 ocr_res = await self.on_screenshot(img_bytes, IMAGE_MIME_TYPES[ext], name)
                 if ocr_res:
