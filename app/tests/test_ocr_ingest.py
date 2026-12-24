@@ -1216,3 +1216,85 @@ def test_reject_blob_pruning_respects_live_refs_and_path_containment(tmp_path):
         assert outside_blob.exists()
 
     _run(_go())
+
+
+def test_vision_ocr_runner_mock_http_and_400_fallback(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img_path = tmp_path / "kiosk.png"
+    Image.new("RGB", (64, 48), color=(20, 40, 60)).save(img_path, format="PNG")
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            # Stage 1 classify succeeds directly with structured response_format
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "kind": "COMMODITY_TERMINAL",
+                                        "environment": "LIVE",
+                                        "confidence": 0.94,
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        if len(seen_payloads) == 2:
+            # Stage 2 extract triggers HTTP 400 when response_format is rejected by backend
+            assert "response_format" in body
+            return httpx.Response(400, json={"error": "response_format unsupported"})
+        # Stage 2 fallback omits response_format and returns fenced JSON
+        assert "response_format" not in body
+        fenced = (
+            "```json\n"
+            + json.dumps(
+                {
+                    "terminal_name": "TDD Orison",
+                    "terminal_type": "commodity",
+                    "environment": "LIVE",
+                    "prices": [
+                        {
+                            "commodity": "Laranite",
+                            "price_buy": 25.0,
+                            "price_sell": 31.0,
+                            "scu_stock": 200,
+                            "row_confidence": 0.9,
+                        }
+                    ],
+                }
+            )
+            + "\n```"
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": fenced}}]})
+
+    async def _go() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            runner = VisionOcrRunner(
+                VisionOcrConfig(
+                    enabled=True,
+                    llm_base_url="http://127.0.0.1:11434/v1",
+                    vision_model="mock-vlm",
+                ),
+                client=client,
+            )
+            cls_res = await runner.classify(img_path)
+            assert cls_res.kind == ScreenshotKind.COMMODITY_TERMINAL
+            ext_res = await runner.extract(img_path, cls_res.kind)
+            assert isinstance(ext_res, CommodityTerminalExtraction)
+            assert ext_res.terminal_name == "TDD Orison"
+            assert ext_res.prices[0].commodity == "Laranite"
+            assert len(seen_payloads) == 3
+
+    _run(_go())
+

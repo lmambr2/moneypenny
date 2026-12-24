@@ -43,9 +43,26 @@
     </form>
     <div id="crew-out"></div>
 
-    <h3 style="margin-top:1rem">Active Work Orders</h3>
+    <div class="row between" style="margin-top:1rem">
+      <h3 style="margin:0">Active Work Orders</h3>
+      <div class="row" style="gap:0.4rem">
+        {% if is_analyst %}
+        <form hx-post="/actions/economy/patchdiff" hx-target="#patchdiff-out" style="margin:0">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit">Run Patch Diff</button>
+        </form>
+        {% endif %}
+        {% if user.role == 'admin' and work_orders %}
+        <form method="post" action="/actions/economy/workorders/clear" style="margin:0">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="danger">Clear All</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+    <div id="patchdiff-out" style="margin-top:0.5rem"></div>
     <table>
-      <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>Requested By</th></tr></thead>
+      <thead><tr><th>#</th><th>Item</th><th>Qty</th><th>Requested By</th><th>Action</th></tr></thead>
       <tbody>
         {% for wo in work_orders %}
         <tr>
@@ -53,9 +70,15 @@
           <td>{{ wo.item_name }}</td>
           <td>{{ wo.qty }}</td>
           <td class="muted">{{ wo.created_by or 'org' }}</td>
+          <td>
+            <form method="post" action="/actions/economy/workorder/{{ wo.id }}/done" style="margin:0">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit">Done</button>
+            </form>
+          </td>
         </tr>
         {% else %}
-        <tr><td colspan="4" class="muted">No work orders logged. Use <code>!workorder &lt;item&gt; &lt;qty&gt;</code>.</td></tr>
+        <tr><td colspan="5" class="muted">No work orders logged. Use <code>!workorder &lt;item&gt; &lt;qty&gt;</code>.</td></tr>
         {% endfor %}
       </tbody>
     </table>
