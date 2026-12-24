@@ -22,6 +22,11 @@
   </div>
 
   <div class="card">
+    <h2>Tidal HiFi Session</h2>
+    <pre class="mono">{{ tidal_diag | tojson(indent=2) }}</pre>
+  </div>
+
+  <div class="card">
     <div class="row between">
       <h2>Operator Skills ({{ skills_diag.loaded_count }})</h2>
       {% if user.role == 'admin' %}

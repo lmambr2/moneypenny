@@ -1,0 +1,33 @@
+# Opt-in Podman Quadlet for the local AMD ROCm full-duplex S2S WebSocket bridge.
+# Serves http://127.0.0.1:8999/health and ws://127.0.0.1:8999/v1/duplex.
+# Quadlet install (Podman): ~/.config/containers/systemd/duplex-s2s.container
+# Or via deploy script:     ./deploy/deploy-server.sh --with-quadlet-duplex
+
+[Unit]
+Description=Moneypenny v2 Full-Duplex S2S WebSocket Server (ROCm)
+After=network-online.target
+
+[Container]
+Image=localhost/moneypenny-duplex-s2s:latest
+ContainerName=moneypenny-duplex-s2s
+PublishPort=127.0.0.1:8999:8999
+# Preserve host render/video supplementary groups in rootless Podman for ROCm access
+GroupAdd=keep-groups
+# Pass compute GPU ONLY (renderD129 on bigboi workstation; never the display card renderD128)
+AddDevice=/dev/dri/renderD129:/dev/dri/renderD129
+AddDevice=/dev/kfd:/dev/kfd
+Volume=/opt/moneypenny/models:/opt/moneypenny/models:ro
+Environment=DUPLEX_HOST=0.0.0.0
+Environment=DUPLEX_PORT=8999
+Environment=DUPLEX_LLM_URL=http://host.containers.internal:11434/v1
+Environment=DUPLEX_STT_URL=http://host.containers.internal:9000
+HealthCmd=curl -fsS http://127.0.0.1:8999/health
+HealthInterval=30s
+HealthRetries=3
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

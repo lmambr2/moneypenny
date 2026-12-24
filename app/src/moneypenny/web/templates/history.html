@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}History &amp; Lyrics — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="grid">
+  <div class="card">
+    <h2>LRCLIB Lyrics Lookup</h2>
+    <form hx-post="/actions/lyrics" hx-target="#lyrics-out" class="stack">
+      <div class="row">
+        <input name="title" placeholder="Track title (blank = currently playing)" style="flex:1">
+        <input name="artist" placeholder="Artist (optional)" style="flex:1">
+      </div>
+      <button type="submit" class="primary" style="width:fit-content">Fetch Lyrics</button>
+    </form>
+    <div id="lyrics-out" style="margin-top:0.75rem"></div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Playback History ({{ history | length }} recent tracks)</h2>
+  <div id="hist-flash"></div>
+  <table>
+    <thead><tr><th>Track</th><th>Artist</th><th>Platform</th><th>Played</th><th>Actions</th></tr></thead>
+    <tbody>
+      {% for h in history %}
+      <tr>
+        <td><strong>{{ h.song_name or h.song_id }}</strong></td>
+        <td class="muted">{{ h.artist or '—' }}</td>
+        <td><span class="badge">{{ h.platform or 'local' }}</span></td>
+        <td class="mono muted">{{ h.played_at }}</td>
+        <td class="row">
+          <form hx-post="/actions/command" hx-target="#hist-flash" hx-swap="innerHTML" style="margin:0">
+            <input type="hidden" name="command" value="!play {{ h.song_id }}">
+            <button type="submit">Play</button>
+          </form>
+          <form hx-post="/actions/command" hx-target="#hist-flash" hx-swap="innerHTML" style="margin:0">
+            <input type="hidden" name="command" value="!add {{ h.song_id }}">
+            <button type="submit">Queue</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">No tracks played yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
