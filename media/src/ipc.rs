@@ -43,6 +43,10 @@ pub enum IpcFrame {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Control commands sent from `moneypenny-app` (Python) to `moneypenny-media` (Rust).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -54,21 +58,58 @@ pub enum IpcCommand {
         id: Option<String>,
     },
     SendChat {
-        target: String, // "channel" | "client" | "poke"
+        #[serde(default)]
+        id: Option<String>,
+        target: String, // "channel" | "client" | "poke" | "server"
         target_id: Option<i32>,
         body: String,
     },
     JoinChannel {
+        #[serde(default)]
+        id: Option<String>,
         channel_id: Option<u64>,
         channel_name: Option<String>,
     },
     MoveClient {
+        #[serde(default)]
+        id: Option<String>,
         client_id: i32,
         channel_id: u64,
     },
     KickClient {
+        #[serde(default)]
+        id: Option<String>,
         client_id: i32,
+        #[serde(default = "default_true")]
+        from_server: bool,
         message: String,
+    },
+    BanClient {
+        #[serde(default)]
+        id: Option<String>,
+        client_id: Option<i32>,
+        uid: Option<String>,
+        #[serde(default)]
+        duration_seconds: u64,
+        reason: String,
+    },
+    UnbanClient {
+        #[serde(default)]
+        id: Option<String>,
+        ban_id: i64,
+    },
+    ListBans {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    ModifyServerGroup {
+        #[serde(default)]
+        id: Option<String>,
+        sgid: i64,
+        #[serde(default)]
+        client_db_id: i64,
+        client_id: Option<i32>,
+        add: bool,
     },
     ListClients {
         id: Option<String>,
@@ -154,6 +195,20 @@ pub enum IpcEvent {
         id: Option<String>,
         groups: Vec<ServerGroupInfo>,
     },
+    AdminResult {
+        id: Option<String>,
+        ok: bool,
+        message: String,
+        #[serde(default)]
+        ban_id: Option<i64>,
+    },
+    Bans {
+        id: Option<String>,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        bans: Vec<BanInfo>,
+    },
     TsConnected,
     TsDisconnected {
         reason: String,
@@ -205,11 +260,26 @@ pub enum IpcEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientInfo {
     pub id: i32,
+    #[serde(default)]
+    pub database_id: i64,
     pub uid: String,
     pub nickname: String,
     pub channel_id: u64,
     pub client_type: u8,
     pub server_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BanInfo {
+    pub ban_id: i64,
+    pub ip: String,
+    pub name: String,
+    pub uid: String,
+    pub last_nickname: String,
+    pub created: i64,
+    pub duration: i64,
+    pub invoker_name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

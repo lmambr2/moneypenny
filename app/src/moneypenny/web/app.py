@@ -32,6 +32,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from moneypenny import __version__
+from moneypenny.config import RightsRule
+from moneypenny.control import ALIASES
 from moneypenny.economy import ORE_CATALOG, REFINERY_METHODS, calculate_refinery, sync_ship_list_to_db
 from moneypenny.mcp_server import build_mcp_router
 from moneypenny.rag import export_markdown_document
@@ -105,6 +107,47 @@ def _parse_user_aliases_text(raw: str) -> dict[str, str]:
                 t_clean = f"!{t_clean}"
             out[p_clean] = t_clean
     return out
+
+
+_VALID_OVERRIDE_ROLES = ("guest", "member", "dj", "analyst", "admin")
+
+
+def _parse_command_overrides_text(raw: str) -> dict[str, RightsRule]:
+    """Parse `command = min_role [| sgid1, sgid2] [| uid1, uid2]` lines safely."""
+    out: dict[str, RightsRule] = {}
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        cmd_raw, rhs = s.split("=", 1)
+        cmd_clean = cmd_raw.strip().lower().lstrip("!")
+        cmd = ALIASES.get(cmd_clean, cmd_clean)
+        if not cmd:
+            continue
+        parts = [p.strip() for p in rhs.split("|")]
+        role_tok = parts[0].lower() if parts and parts[0] else "admin"
+        min_role = role_tok if role_tok in _VALID_OVERRIDE_ROLES else "admin"
+        sgids = _split_csv(parts[1]) if len(parts) >= 2 else []
+        uids = _split_csv(parts[2]) if len(parts) >= 3 else []
+        out[cmd] = RightsRule(
+            min_role=min_role,  # type: ignore[arg-type]
+            allowed_server_groups=sgids,
+            allowed_uids=uids,
+        )
+    return out
+
+
+def _format_command_overrides_text(overrides: dict[str, RightsRule]) -> str:
+    lines: list[str] = []
+    for cmd in sorted(overrides.keys()):
+        rule = overrides[cmd]
+        parts = [rule.min_role]
+        if rule.allowed_server_groups or rule.allowed_uids:
+            parts.append(", ".join(rule.allowed_server_groups))
+        if rule.allowed_uids:
+            parts.append(", ".join(rule.allowed_uids))
+        lines.append(f"{cmd} = {' | '.join(parts)}")
+    return "\n".join(lines)
 
 
 def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI:
@@ -870,6 +913,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             await runtime.ipc.list_server_groups() if (runtime.ipc.connected and runtime.ipc.ts_connected) else []
         )
         aliases_text = "\n".join(f"{k} = {v}" for k, v in sorted(runtime.settings.voice.user_aliases.items()))
+        command_overrides_text = _format_command_overrides_text(runtime.settings.rights.command_overrides)
         return _TEMPLATES.TemplateResponse(
             request,
             "settings.html",
@@ -879,6 +923,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 "settings",
                 cfg=runtime.settings,
                 aliases_text=aliases_text,
+                command_overrides_text=command_overrides_text,
                 ts_server_groups=ts_groups,
                 secrets_status=runtime.secrets.status_summary(),
                 users=runtime.db.list_users() if is_admin else [],
@@ -987,6 +1032,12 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             updated.music.crossfade_ms = max(0, min(5000, int(float(str(form.get("music_crossfade_ms"))))))
         if "music_allowed_stream_hosts" in form:
             updated.music.allowed_stream_hosts = _split_csv(str(form.get("music_allowed_stream_hosts") or ""))
+        if "music_tidal_bridge_url" in form:
+            updated.music.tidal_bridge_url = str(form.get("music_tidal_bridge_url") or "").strip()
+        if "music_tidal_quality" in form:
+            tq = str(form.get("music_tidal_quality") or "").strip().upper()
+            if tq in ("LOSSLESS", "HIGH", "LOW", "HI_RES_LOSSLESS"):
+                updated.music.tidal_quality = tq  # type: ignore[assignment]
 
         if "radio_station_name" in form and str(form.get("radio_station_name")).strip():
             updated.radio.station_name = str(form.get("radio_station_name")).strip()
@@ -1045,6 +1096,10 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         ):
             if src_key in form:
                 updated.rights.classification_groups[cls_key] = _split_csv(str(form.get(src_key) or ""))
+        if "rights_command_overrides" in form:
+            updated.rights.command_overrides = _parse_command_overrides_text(
+                str(form.get("rights_command_overrides") or "")
+            )
 
         ver = runtime.reload_settings(updated)
         return HTMLResponse(f'<div class="flash">Settings saved &amp; hot-reloaded (version {ver}).</div>')
@@ -1082,6 +1137,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         llm_health = await runtime.llm.health()
         voice_diag = runtime.voice.diagnostics()
         skills_diag = runtime.skills.diagnostics()
+        tidal_diag = await runtime.tidal.diagnostics()
         return _TEMPLATES.TemplateResponse(
             request,
             "diagnostics.html",
@@ -1093,9 +1149,34 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 llm_health=llm_health,
                 voice_diag=voice_diag,
                 skills_diag=skills_diag,
+                tidal_diag=tidal_diag,
                 secrets_status=runtime.secrets.status_summary(),
             ),
         )
+
+    @app.post("/actions/tidal/login", response_class=HTMLResponse)
+    async def action_tidal_login(_sess: dict[str, Any] = Depends(_require_admin_csrf)) -> HTMLResponse:
+        res = await runtime.tidal.start_device_login()
+        if not res.get("ok"):
+            err_esc = html.escape(str(res.get("error") or "Tidal login failed."), quote=True)
+            return HTMLResponse(f'<div class="flash error">{err_esc}</div>', status_code=502)
+        raw_url = str(res.get("url") or "")
+        safe_url = raw_url if raw_url.startswith(("https://", "http://")) else ""
+        url_esc = html.escape(safe_url, quote=True)
+        code_esc = html.escape(str(res.get("user_code") or ""), quote=True)
+        exp_sec = int(res.get("expires_in_sec") or 300)
+        link_html = (
+            f'<a href="{url_esc}" target="_blank" rel="noopener noreferrer">{url_esc}</a>' if safe_url else code_esc
+        )
+        return HTMLResponse(
+            f'<div class="flash">Open {link_html} (code <code>{code_esc}</code>, expires in {exp_sec}s) '
+            "to complete Tidal HiFi pairing.</div>"
+        )
+
+    @app.post("/actions/tidal/logout", response_class=HTMLResponse)
+    async def action_tidal_logout(_sess: dict[str, Any] = Depends(_require_admin_csrf)) -> HTMLResponse:
+        await runtime.tidal.logout()
+        return HTMLResponse('<div class="flash">Tidal session cleared.</div>')
 
     @app.post("/actions/skills/reload", response_class=HTMLResponse)
     async def action_skills_reload(sess: dict[str, Any] = Depends(_require_admin_csrf)) -> HTMLResponse:

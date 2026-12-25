@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import httpx
@@ -22,6 +22,9 @@ import httpx
 from moneypenny.config import AppSettings
 from moneypenny.db.store import Database
 from moneypenny.ipc_client import MediaIpcClient
+
+if TYPE_CHECKING:
+    from moneypenny.tidal import TidalBridge
 
 log = logging.getLogger(__name__)
 
@@ -589,10 +592,6 @@ async def resolve_youtube(query_or_url: str, *, requested_by: str = "") -> Track
     return None
 
 
-_SPOTIFY_HOSTS = {"open.spotify.com"}
-_TIDAL_HOSTS = {"tidal.com", "www.tidal.com", "listen.tidal.com"}
-
-
 def _url_host_and_path(url: str) -> tuple[str, str]:
     try:
         parsed = urlparse(url.strip())
@@ -603,62 +602,46 @@ def _url_host_and_path(url: str) -> tuple[str, str]:
     return (parsed.hostname or "").lower(), parsed.path or ""
 
 
-def _resolve_tidal_sync(track_id: int, tidal_token: str) -> tuple[str, str, str, float] | None:
-    import tidalapi  # type: ignore[import-untyped]
-
-    session = tidalapi.Session()
-    session.load_oauth_session("Bearer", tidal_token, None, None)
-    t = session.track(track_id)
-    stream_url = t.get_url()
-    if not stream_url:
-        return None
-    return str(stream_url), str(t.name), str(getattr(t.artist, "name", "")), float(t.duration or 0.0)
-
-
 async def resolve_spotify_or_tidal(
     url: str,
     *,
     requested_by: str = "",
     tidal_token: str = "",
+    tidal: TidalBridge | None = None,
 ) -> Track | None:
-    """Resolve Spotify or Tidal track URLs in-process (`B8` non-blocking thread offload)."""
-    cleaned = url.strip()
-    host, path = _url_host_and_path(cleaned)
-    if host in _SPOTIFY_HOSTS and path.startswith("/track/"):
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                res = await client.get("https://open.spotify.com/oembed", params={"url": cleaned})
-                if res.status_code == 200:
-                    data = res.json()
-                    title = str(data.get("title") or "").strip()
-                    if title:
-                        return await resolve_youtube(title, requested_by=requested_by)
-        except Exception as exc:
-            log.warning("Spotify oEmbed resolve failed: %s", exc)
+    """Resolve Spotify or Tidal track URLs/URIs non-blockingly via oEmbed/TidalBridge."""
+    from moneypenny.config import MusicSettings
+    from moneypenny.tidal import TidalBridge, is_spotify_url_or_ref, is_tidal_url_or_ref
+
+    cleaned = unwrap_chat_url(url)
+    if is_spotify_url_or_ref(cleaned):
+        spotify_url = cleaned
+        if cleaned.lower().startswith("spotify:track:"):
+            sid = cleaned.split(":", 2)[2].strip()
+            if sid:
+                spotify_url = f"https://open.spotify.com/track/{sid}"
+        host, path = _url_host_and_path(spotify_url)
+        if host.endswith("spotify.com") and path.startswith("/track/"):
+            try:
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    res = await client.get("https://open.spotify.com/oembed", params={"url": spotify_url})
+                    if res.status_code == 200:
+                        data = res.json()
+                        title = str(data.get("title") or "").strip()
+                        if title:
+                            return await resolve_youtube(title, requested_by=requested_by)
+            except Exception as exc:
+                log.warning("Spotify oEmbed resolve failed: %s", exc)
         return None
 
-    if host in _TIDAL_HOSTS:
-        if tidal_token:
-            try:
-                m = re.search(r"/track/(\d+)", path)
-                if m:
-                    tid = int(m.group(1))
-                    resolved = await asyncio.to_thread(_resolve_tidal_sync, tid, tidal_token)
-                    if resolved is not None:
-                        stream_url, name, artist, dur = resolved
-                        if await is_safe_public_url_async(stream_url):
-                            return Track(
-                                track_key=f"stream:tidal:{tid}",
-                                platform="stream",
-                                source=stream_url,
-                                title=name,
-                                artist=artist,
-                                duration_sec=dur,
-                                requested_by=requested_by,
-                            )
-            except Exception as exc:
-                log.warning("Tidal HiFi resolve failed, falling back to search: %s", exc)
-        return None
+    if is_tidal_url_or_ref(cleaned):
+        if tidal is not None:
+            return await tidal.resolve_track(cleaned, requested_by=requested_by)
+        tmp_bridge = TidalBridge(Path.cwd() / "data", MusicSettings, tidal_token=tidal_token)
+        try:
+            return await tmp_bridge.resolve_track(cleaned, requested_by=requested_by)
+        finally:
+            await tmp_bridge.close()
     return None
 
 
@@ -690,11 +673,13 @@ class MusicController:
         library: LocalLibrary,
         *,
         get_settings: Callable[[], AppSettings] | None = None,
+        tidal: TidalBridge | None = None,
     ) -> None:
         self.db = db
         self.ipc = ipc
         self.library = library
         self._get_settings = get_settings or db.get_settings
+        self.tidal = tidal
         self.queue: deque[Track] = deque()
         self.current: Track | None = None
         self.paused: bool = False
@@ -743,7 +728,43 @@ class MusicController:
             return False, f"Track `{track.title}` skipped (blocked genre: `{hit}`)."
         return True, ""
 
+    async def resolve_tracks(self, query: str, *, requested_by: str = "", tidal_token: str = "") -> list[Track]:
+        from moneypenny.tidal import is_spotify_url_or_ref, is_tidal_url_or_ref, parse_tidal_ref
+
+        raw_unwrapped = unwrap_chat_url(query)
+        if not raw_unwrapped:
+            return []
+        if is_tidal_url_or_ref(raw_unwrapped):
+            parsed = parse_tidal_ref(raw_unwrapped)
+            if parsed is not None and parsed[0] in ("album", "playlist"):
+                if self.tidal is not None:
+                    return await self.tidal.resolve_collection(raw_unwrapped, requested_by=requested_by)
+                return []
+            if parsed is not None and parsed[0] == "track":
+                t = await resolve_spotify_or_tidal(
+                    raw_unwrapped,
+                    requested_by=requested_by,
+                    tidal_token=tidal_token,
+                    tidal=self.tidal,
+                )
+                return [t] if t is not None else []
+            return []
+        if is_spotify_url_or_ref(raw_unwrapped):
+            t = await resolve_spotify_or_tidal(
+                raw_unwrapped,
+                requested_by=requested_by,
+                tidal_token=tidal_token,
+                tidal=self.tidal,
+            )
+            return [t] if t is not None else []
+        t = await self._resolve_non_drm_query(raw_unwrapped, requested_by=requested_by)
+        return [t] if t is not None else []
+
     async def resolve_query(self, query: str, *, requested_by: str = "", tidal_token: str = "") -> Track | None:
+        tracks = await self.resolve_tracks(query, requested_by=requested_by, tidal_token=tidal_token)
+        return tracks[0] if tracks else None
+
+    async def _resolve_non_drm_query(self, query: str, *, requested_by: str = "") -> Track | None:
         q = normalize_x_twitter_url(unwrap_chat_url(query))
         if not q:
             return None
@@ -764,10 +785,6 @@ class MusicController:
                 )
         music_cfg = self._get_settings().music
         host, _path = _url_host_and_path(q)
-        if host in _SPOTIFY_HOSTS or host in _TIDAL_HOSTS:
-            t = await resolve_spotify_or_tidal(q, requested_by=requested_by, tidal_token=tidal_token)
-            if t:
-                return t
         if host:
             if host in _YOUTUBE_HOSTS or _is_x_twitter_host(host) or _is_bandcamp_host(host):
                 return await resolve_youtube(q, requested_by=requested_by)
@@ -835,6 +852,21 @@ class MusicController:
         return True, f"Queued (#{len(self.queue)}): **{track.title}**"
 
     async def _start_track(self, track: Track, *, had_previous: bool = False) -> None:
+        from moneypenny.tidal import is_tidal_url_or_ref
+
+        play_source = track.source
+        if track.platform == "tidal" or is_tidal_url_or_ref(play_source):
+            resolved_url = await self.tidal.resolve_playback_url(track) if self.tidal is not None else None
+            if not resolved_url:
+                log.warning(
+                    "Could not resolve playable Tidal stream for %s (%s); advancing queue",
+                    track.title,
+                    track.track_key,
+                )
+                await self.play_next()
+                return
+            play_source = resolved_url
+
         music_cfg = self._get_settings().music
         audio_filter = "loudnorm=I=-16:TP=-1.5:LRA=11" if music_cfg.loudnorm else None
         crossfade = music_cfg.crossfade_ms if had_previous else 0
@@ -843,7 +875,7 @@ class MusicController:
         await self.ipc.set_volume(self.volume)
         await self.ipc.play(
             track.track_key,
-            track.source,
+            play_source,
             audio_filter=audio_filter,
             crossfade_ms=crossfade,
         )

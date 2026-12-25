@@ -329,6 +329,9 @@ def _tool_to_command(name: str, args: dict[str, Any]) -> str:
         scu = args.get("scu", 1)
         method = args.get("method", "dinyx")
         return f"!refine {ore} {scu} {method}".strip()
+    if name == "kick":
+        val = args.get("target") or args.get("nickname") or ""
+        return f"!kick {val}".strip()
     if name in single_arg_map:
         val = args.get(single_arg_map[name], "")
         return f"!{name} {val}".strip()

@@ -165,6 +165,18 @@
           <input name="music_allowed_stream_hosts" value="{{ cfg.music.allowed_stream_hosts | join(', ') }}">
         </div>
         <div>
+          <label>Tidal Bridge URL (optional external :8081; blank = native)</label>
+          <input name="music_tidal_bridge_url" value="{{ cfg.music.tidal_bridge_url }}" placeholder="http://127.0.0.1:8081">
+        </div>
+        <div>
+          <label>Tidal HiFi Quality</label>
+          <select name="music_tidal_quality">
+            {% for opt in ['LOSSLESS', 'HIGH', 'LOW', 'HI_RES_LOSSLESS'] %}
+            <option value="{{ opt }}" {{ 'selected' if cfg.music.tidal_quality == opt else '' }}>{{ opt }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
           <label>Radio Station Name</label>
           <input name="radio_station_name" value="{{ cfg.radio.station_name }}">
         </div>
@@ -276,6 +288,10 @@
           <label>Doctrine Classified Group IDs (sgid, comma-separated)</label>
           <input name="rights_class_classified_groups" value="{{ cfg.rights.classification_groups.get('classified', []) | join(', ') }}">
         </div>
+      </div>
+      <div>
+        <label>Per-Command Rank &amp; Server Group Overrides (one <code>command = min_role | sgids | uids</code> per line)</label>
+        <textarea name="rights_command_overrides" rows="3" placeholder="kick = admin | 8&#10;moveclient = analyst | 8, 9">{{ command_overrides_text }}</textarea>
       </div>
       <label class="row"><input type="checkbox" name="rights_default_deny" {{ 'checked' if cfg.rights.default_deny else '' }} style="width:auto"> Enforce Default-Deny Rank Gating</label>
       {% if is_admin %}

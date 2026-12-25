@@ -424,3 +424,105 @@ class MediaIpcClient:
 
     async def kick_client(self, client_id: int, message: str = "Kicked by Moneypenny") -> bool:
         return await self.send_cmd({"cmd": "kick_client", "client_id": int(client_id), "message": message})
+
+    async def _admin_rpc(self, cmd: dict[str, Any], *, timeout: float = 5.0) -> tuple[bool, str, dict[str, Any]]:
+        if not self.connected:
+            return False, "Media appliance IPC is offline.", {}
+        res = await self.request(cmd, timeout=timeout)
+        if res is None:
+            return False, "Timed out waiting for media appliance response.", {}
+        return bool(res.get("ok")), str(res.get("message") or ""), res
+
+    async def send_chat_rpc(
+        self, body: str, *, target: str = "channel", target_id: int | None = None
+    ) -> tuple[bool, str]:
+        ok, msg, _ = await self._admin_rpc(
+            {"cmd": "send_chat", "target": target, "target_id": target_id, "body": body}
+        )
+        return ok, msg
+
+    async def join_channel_rpc(
+        self, *, channel_id: int | None = None, channel_name: str | None = None
+    ) -> tuple[bool, str]:
+        ok, msg, _ = await self._admin_rpc(
+            {"cmd": "join_channel", "channel_id": channel_id, "channel_name": channel_name}
+        )
+        return ok, msg
+
+    async def move_client_rpc(self, client_id: int, channel_id: int) -> tuple[bool, str]:
+        ok, msg, _ = await self._admin_rpc(
+            {"cmd": "move_client", "client_id": int(client_id), "channel_id": int(channel_id)}
+        )
+        return ok, msg
+
+    async def kick_client_rpc(
+        self,
+        client_id: int,
+        message: str = "Kicked by Colonel Moneypenny",
+        *,
+        from_server: bool = True,
+    ) -> tuple[bool, str]:
+        ok, msg, _ = await self._admin_rpc(
+            {
+                "cmd": "kick_client",
+                "client_id": int(client_id),
+                "from_server": bool(from_server),
+                "message": message,
+            }
+        )
+        return ok, msg
+
+    async def ban_client_rpc(
+        self,
+        *,
+        client_id: int | None = None,
+        uid: str | None = None,
+        duration_seconds: int = 0,
+        reason: str = "Banned by Colonel Moneypenny",
+    ) -> tuple[bool, str, int | None]:
+        ok, msg, res = await self._admin_rpc(
+            {
+                "cmd": "ban_client",
+                "client_id": int(client_id) if client_id is not None else None,
+                "uid": uid or None,
+                "duration_seconds": max(0, int(duration_seconds)),
+                "reason": reason,
+            }
+        )
+        raw_ban_id = res.get("ban_id")
+        ban_id = int(raw_ban_id) if isinstance(raw_ban_id, (int, str)) and str(raw_ban_id).isdigit() else None
+        return ok, msg, ban_id
+
+    async def unban_client_rpc(self, ban_id: int) -> tuple[bool, str]:
+        ok, msg, _ = await self._admin_rpc({"cmd": "unban_client", "ban_id": int(ban_id)})
+        return ok, msg
+
+    async def list_bans(self) -> tuple[bool, list[dict[str, Any]], str]:
+        if not self.connected:
+            return False, [], "Media appliance IPC is offline."
+        res = await self.request({"cmd": "list_bans"}, timeout=5.0)
+        if res is None:
+            return False, [], "Timed out waiting for media appliance response."
+        ok = bool(res.get("ok"))
+        bans = list(res.get("bans") or [])
+        err = str(res.get("error") or "")
+        return ok, bans, err
+
+    async def modify_server_group_rpc(
+        self,
+        sgid: int,
+        *,
+        client_db_id: int = 0,
+        client_id: int | None = None,
+        add: bool = True,
+    ) -> tuple[bool, str]:
+        ok, msg, _ = await self._admin_rpc(
+            {
+                "cmd": "modify_server_group",
+                "sgid": int(sgid),
+                "client_db_id": max(0, int(client_db_id)),
+                "client_id": int(client_id) if client_id is not None else None,
+                "add": bool(add),
+            }
+        )
+        return ok, msg

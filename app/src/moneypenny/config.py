@@ -159,6 +159,8 @@ class MusicSettings(BaseModel):
     crossfade_ms: int = Field(default=2000, ge=0, le=5000)
     allow_lan_streams: bool = False
     allowed_stream_hosts: list[str] = Field(default_factory=list)
+    tidal_bridge_url: str = ""
+    tidal_quality: Literal["LOSSLESS", "HIGH", "LOW", "HI_RES_LOSSLESS"] = "LOSSLESS"
 
 
 class RadioSettings(BaseModel):

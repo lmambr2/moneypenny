@@ -78,6 +78,8 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "doctrine": Role.MEMBER,
     "skills": Role.MEMBER,
     "valheim-mods": Role.MEMBER,
+    "clients": Role.MEMBER,
+    "channels": Role.MEMBER,
     # Music / DJ transport
     "play": Role.DJ,
     "add": Role.DJ,
@@ -89,6 +91,7 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "vol": Role.DJ,
     "rate": Role.MEMBER,
     "radio": Role.DJ,
+    "tidal": Role.DJ,
     # Analyst / intel
     "analyst": Role.ANALYST,
     "export": Role.ANALYST,
@@ -97,10 +100,16 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "blacklist": Role.ADMIN,
     "follow": Role.DJ,
     "move": Role.DJ,
+    "poke": Role.DJ,
     "moveclient": Role.ADMIN,
     "moveall": Role.ADMIN,
     "kick": Role.ADMIN,
-    "poke": Role.DJ,
+    "channelkick": Role.ADMIN,
+    "ban": Role.ADMIN,
+    "unban": Role.ADMIN,
+    "banlist": Role.ADMIN,
+    "servergroup": Role.ADMIN,
+    "broadcast": Role.ADMIN,
     "voice": Role.ADMIN,
 }
 

@@ -29,7 +29,7 @@ def _make_runtime(tmp_path: Path) -> AppRuntime:
         ts_identity="",
         llm_api_key="SUPER_SECRET_LLM_KEY",
         uex_api_key="",
-        tidal_token="",
+        tidal_token="SUPER_SECRET_TIDAL_TOKEN",
         spotify_client_id="",
         spotify_client_secret="",
         mcp_token="SUPER_SECRET_MCP_TOKEN",
@@ -105,6 +105,7 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
             "SUPER_SECRET_LLM_KEY",
             "SUPER_SECRET_MCP_TOKEN",
             "SUPER_SECRET_STT_KEY",
+            "SUPER_SECRET_TIDAL_TOKEN",
         ):
             assert leaked not in resp.text
 
@@ -156,6 +157,7 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
         data={"bot_nickname": "Hacked"},
     )
     assert r_forbid_settings.status_code == 403
+    assert member_client.post("/actions/tidal/logout", headers={"X-CSRF-Token": m_csrf}).status_code == 403
     for cmd in ("!kick Boss", "!doctrine reindex", "!playlist play ops"):
         r_forbid = member_client.post(
             "/actions/command",
@@ -198,6 +200,49 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
     assert runtime.settings.rights.dj_server_groups == ["7", "103"]
     assert runtime.voice.diagnostics()["mode"] == "duplex"
     assert runtime.voice.diagnostics()["engine"] == "duplex"
+
+    # Saving & clearing per-command rank/group overrides hot-reloads SQLite and RightsEvaluator
+    r_ovr = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={"rights_command_overrides": "kick = analyst | 8, 9\nckick = dj | 10"},
+    )
+    assert r_ovr.status_code == 200
+    assert "kick" in runtime.settings.rights.command_overrides
+    assert runtime.settings.rights.command_overrides["kick"].min_role == "analyst"
+    assert runtime.settings.rights.command_overrides["kick"].allowed_server_groups == ["8", "9"]
+    assert runtime.settings.rights.command_overrides["channelkick"].min_role == "dj"
+    assert runtime.db.get_settings().rights.command_overrides["kick"].allowed_server_groups == ["8", "9"]
+
+    r_ovr_clear = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={"rights_command_overrides": ""},
+    )
+    assert r_ovr_clear.status_code == 200
+    assert runtime.settings.rights.command_overrides == {}
+
+    # Saving & clearing Tidal bridge settings and admin-only logout
+    r_tidal = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "music_tidal_bridge_url": "http://127.0.0.1:8081",
+            "music_tidal_quality": "HIGH",
+        },
+    )
+    assert r_tidal.status_code == 200
+    assert runtime.settings.music.tidal_bridge_url == "http://127.0.0.1:8081"
+    assert runtime.settings.music.tidal_quality == "HIGH"
+    r_tidal_clear = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={"music_tidal_bridge_url": "", "music_tidal_quality": "LOSSLESS"},
+    )
+    assert r_tidal_clear.status_code == 200
+    assert runtime.settings.music.tidal_bridge_url == ""
+    assert runtime.settings.music.tidal_quality == "LOSSLESS"
+    assert client.post("/actions/tidal/logout", headers={"X-CSRF-Token": csrf}).status_code == 200
     runtime.db.close()
 
 
