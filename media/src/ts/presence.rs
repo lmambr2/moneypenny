@@ -6,6 +6,7 @@
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PresenceClient {
     pub id: i32,
+    pub database_id: i64,
     pub channel_id: u64,
     pub client_type: i32,
     pub nickname: String,
@@ -151,6 +152,7 @@ mod tests {
     fn c(id: i32, channel: u64, typ: i32) -> PresenceClient {
         PresenceClient {
             id,
+            database_id: 0,
             channel_id: channel,
             client_type: typ,
             nickname: format!("u{id}"),

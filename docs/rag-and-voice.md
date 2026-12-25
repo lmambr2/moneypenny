@@ -23,6 +23,7 @@ All retrieval runs inside `moneypenny.db` (zero external vector DB containers):
 During org operations, Colonel Moneypenny passively taps per-speaker Whisper transcripts (zero extra GPU cost) to compile After-Action Reports:
 - `!op start <operation name>` — begin recording speaker-attributed comms and timeline markers.
 - `!op note <observation>` — bookmark key kills, losses, or objectives.
+- `!op broadcast <message>` — log a marker (if active) and send a server-wide `[OP BROADCAST]` message.
 - `!op status` — check elapsed time and logged comms count.
 - `!op end` — synthesize a structured Markdown AAR via LLM, index it under `doctrine/aars/` (`classification: org`), and render a formatted PDF into `EXPORTS_DIR` via Pandoc + Typst.
 
@@ -32,7 +33,7 @@ During org operations, Colonel Moneypenny passively taps per-speaker Whisper tra
 
 Configure under **Settings -> Voice Pipeline** or via `!voice <off|cascaded|duplex>`:
 - **`cascaded` (Default):** Per-speaker 512-sample rolling buffer -> ONNX Silero VAD -> resident STT HTTP client supporting both `whisper.cpp` (`/inference`) and OpenAI `/v1/audio/transcriptions` (`max_utterance_sec=45.0`, optional `voice.whisper_model` + `STT_API_KEY`) -> wake-word guard (`moneypenny`, `penny`, `colonel`) -> deterministic transport command OR SSE sentence-streamed LLM tokens into resident `PiperVoice` on Mixer Bus B while Bus A music smoothly cosine-ducks.
-- **`duplex`:** Connects to a local full-duplex S2S WebSocket endpoint (`voice.duplex_ws_url`), streaming 16 kHz RX PCM frames, playing TX PCM on Bus B with `<200 ms` barge-in (`flush_voice`), and routing model tool calls through `BrainDisposer`.
+- **`duplex`:** Connects to a local full-duplex S2S WebSocket endpoint (`voice.duplex_ws_url`, e.g. the built-in `moneypenny serve-duplex` server or `duplex-s2s.container` Quadlet on `renderD129`), streaming 16 kHz RX PCM frames, playing TX PCM on Bus B with `<200 ms` barge-in (`flush_voice` / `response.cancel`), and routing model tool calls through `BrainDisposer`.
 - **Operator Voice Macros (`voice.user_aliases`):** Optional `phrase = !command` mappings editable in Settings (never hardcoded in source).
 
 ---

@@ -5,14 +5,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlparse
 
 from moneypenny.brain import LlmClient
 from moneypenny.config import AppSettings, RuntimePaths, Secrets
-from moneypenny.control import BrainDisposer, CommandResult, CommandRouter, ParsedCommand
+from moneypenny.control import (
+    LLM_SAFE_COMMANDS,
+    BrainDisposer,
+    CommandResult,
+    CommandRouter,
+    ParsedCommand,
+)
 from moneypenny.db.store import Database
 from moneypenny.economy import (
     ORE_CATALOG,
@@ -24,7 +32,27 @@ from moneypenny.economy import (
     sync_ship_list_to_db,
 )
 from moneypenny.ipc_client import MediaIpcClient
-from moneypenny.music import LocalLibrary, MusicController, Track, fetch_lyrics, format_now_playing_line
+from moneypenny.music import (
+    LocalLibrary,
+    MusicController,
+    TidalSessionManager,
+    Track,
+    fetch_lyrics,
+    format_now_playing_line,
+    parse_tidal_ref,
+    resolve_spotify_collection,
+    resolve_tidal_collection,
+    unwrap_chat_url,
+)
+from moneypenny.ocr_ingest import (
+    DEFAULT_SC_COMMODITIES,
+    DEFAULT_SC_TERMINALS,
+    MAX_SCREENSHOT_BYTES,
+    CanonicalDictionaries,
+    OcrIngestWorker,
+    VisionOcrConfig,
+    VisionOcrRunner,
+)
 from moneypenny.ops import OpsScribe, TsHudSynchronizer, pick_autofollow_target
 from moneypenny.radio import RadioDirector
 from moneypenny.rag import (
@@ -36,6 +64,7 @@ from moneypenny.rag import (
 from moneypenny.rights import Identity, RightsEvaluator, Role
 from moneypenny.roast import RoastService
 from moneypenny.skills import OperatorSkill, SkillRegistry
+from moneypenny.tidal import is_tidal_url_or_ref
 from moneypenny.valheim import ValheimModService
 from moneypenny.voice import (
     CascadedVoiceEngine,
@@ -45,6 +74,160 @@ from moneypenny.voice import (
 )
 
 log = logging.getLogger(__name__)
+
+_BAN_DURATION_RE = re.compile(
+    r"^(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks)$",
+    re.IGNORECASE,
+)
+_DURATION_MULTIPLIERS: dict[str, int] = {
+    "s": 1,
+    "sec": 1,
+    "secs": 1,
+    "m": 60,
+    "min": 60,
+    "mins": 60,
+    "h": 3600,
+    "hr": 3600,
+    "hrs": 3600,
+    "d": 86400,
+    "day": 86400,
+    "days": 86400,
+    "w": 604800,
+    "wk": 604800,
+    "wks": 604800,
+}
+
+
+def parse_ban_duration(token: str) -> int | None:
+    """Parse a ban duration token (`15m`, `2h`, `7d`, `perm`, `0`, or seconds). Returns None for non-durations."""
+    s = token.strip().lower()
+    if not s:
+        return None
+    if s in ("0", "perm", "permanent", "forever"):
+        return 0
+    if s.isdigit():
+        return int(s)
+    m = _BAN_DURATION_RE.match(s)
+    if not m:
+        return None
+    return int(m.group(1)) * _DURATION_MULTIPLIERS[m.group(2).lower()]
+
+
+def format_ban_duration(seconds: int) -> str:
+    """Render a ban duration in seconds as human-readable text."""
+    if seconds <= 0:
+        return "permanently"
+    if seconds % 604800 == 0:
+        return f"for {seconds // 604800}w"
+    if seconds % 86400 == 0:
+        return f"for {seconds // 86400}d"
+    if seconds % 3600 == 0:
+        return f"for {seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"for {seconds // 60}m"
+    return f"for {seconds}s"
+
+
+def resolve_ts_client_target(
+    clients: list[dict[str, Any]],
+    query: str,
+    *,
+    self_client_id: int = 0,
+    exclude_self: bool = True,
+) -> tuple[dict[str, Any] | None, str]:
+    """Resolve an online human TeamSpeak client by clid, uid, or exact/prefix/substring nickname."""
+    q = query.strip()
+    if not q:
+        return None, "Target client nickname, `#id`, or UID is required."
+    humans = [c for c in clients if int(c.get("client_type", 0)) == 0]
+    q_low = q.lower()
+    q_id = q[5:].strip() if q_low.startswith("clid:") else q.lstrip("#")
+
+    if exclude_self and self_client_id > 0:
+        self_rows = [c for c in humans if int(c.get("id", 0)) == self_client_id]
+        pool = [c for c in humans if int(c.get("id", 0)) != self_client_id]
+        if q_id.isdigit() and int(q_id) == self_client_id:
+            return None, "Refusing to target Moneypenny herself."
+        other_hit = any(
+            str(c.get("uid") or "") == q or q_low in str(c.get("nickname") or "").lower() for c in pool
+        )
+        self_hit = any(
+            str(c.get("uid") or "") == q or q_low in str(c.get("nickname") or "").lower() for c in self_rows
+        )
+        if self_hit and not other_hit:
+            return None, "Refusing to target Moneypenny herself."
+    else:
+        pool = humans
+
+    if q_id.isdigit():
+        target_id = int(q_id)
+        for c in pool:
+            if int(c.get("id", -1)) == target_id:
+                return c, ""
+
+    for c in pool:
+        if str(c.get("uid") or "") == q:
+            return c, ""
+
+    def _pick(matches: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str] | None:
+        if len(matches) == 1:
+            return matches[0], ""
+        if len(matches) > 1:
+            sample = ", ".join(f"{m.get('nickname', '?')} (#{m.get('id', '?')})" for m in matches[:6])
+            return None, f"Ambiguous client `{q}` matches: {sample}."
+        return None
+
+    for matcher in (
+        lambda c: str(c.get("nickname") or "") == q,
+        lambda c: str(c.get("nickname") or "").lower() == q_low,
+        lambda c: str(c.get("nickname") or "").lower().startswith(q_low),
+        lambda c: q_low in str(c.get("nickname") or "").lower(),
+    ):
+        res = _pick([c for c in pool if matcher(c)])
+        if res is not None:
+            return res
+
+    return None, f"Client `{q}` not found online."
+
+
+def resolve_ts_channel_target(
+    channels: list[dict[str, Any]],
+    query: str,
+) -> tuple[dict[str, Any] | None, str]:
+    """Resolve a TeamSpeak channel by `#id`, numeric id, or exact/prefix/substring name."""
+    q = query.strip()
+    if not q:
+        return None, "Target channel name or numeric id is required."
+    q_id = q.lstrip("#")
+    if q_id.isdigit():
+        cid = int(q_id)
+        for ch in channels:
+            if int(ch.get("id", -1)) == cid:
+                return ch, ""
+        if not channels:
+            return {"id": cid, "name": f"#{cid}"}, ""
+        return None, f"Channel #{cid} not found."
+
+    q_low = q.lower()
+
+    def _pick(matches: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str] | None:
+        if len(matches) == 1:
+            return matches[0], ""
+        if len(matches) > 1:
+            sample = ", ".join(f"{m.get('name', '?')} (#{m.get('id', '?')})" for m in matches[:6])
+            return None, f"Ambiguous channel `{q}` matches: {sample}."
+        return None
+
+    for matcher in (
+        lambda ch: str(ch.get("name") or "").lower() == q_low,
+        lambda ch: str(ch.get("name") or "").lower().startswith(q_low),
+        lambda ch: q_low in str(ch.get("name") or "").lower(),
+    ):
+        res = _pick([ch for ch in channels if matcher(ch)])
+        if res is not None:
+            return res
+
+    return None, f"Channel `{q}` not found."
 
 
 class EventHub:
@@ -93,9 +276,21 @@ class AppRuntime:
 
         self.ipc = ipc or MediaIpcClient(paths.media_socket)
         self.ipc.set_handlers(on_event=self._on_ipc_event, on_rx_voice=self._on_rx_voice)
+        self.ocr_worker = None
 
         self.library = LocalLibrary(paths.music_dir)
-        self.music = MusicController(self.db, self.ipc, self.library, get_settings=lambda: self.settings)
+        self.tidal = TidalSessionManager(
+            paths.data_dir / ".tidal-session.json",
+            get_music_settings=lambda: self.settings.music,
+        )
+        self.music = MusicController(
+            self.db,
+            self.ipc,
+            self.library,
+            get_settings=lambda: self.settings,
+            tidal_manager=self.tidal,
+            get_secrets=lambda: self.secrets,
+        )
         self.llm = LlmClient(self.settings.llm, secrets)
         self.doctrine = DoctrineStore(paths.doctrine_dir, self.db, self.rights, self.settings.rag, self.llm)
         self.economy = EconomyService(self.db, self.settings.economy, secrets)
@@ -111,6 +306,14 @@ class AppRuntime:
             self.settings.radio,
             speak_callback=self._speak_via_active_voice,
             llm=self.llm,
+            external_resolver=lambda q: self.music.resolve_query(
+                q,
+                requested_by="RadioDirector",
+                tidal_token=self.secrets.tidal_token,
+                tidal_refresh_token=self.secrets.tidal_refresh_token,
+                spotify_client_id=self.secrets.spotify_client_id,
+                spotify_client_secret=self.secrets.spotify_client_secret,
+            ),
         )
         self.file_drop = FileDropWatcher(
             paths.ts_files_dir,
@@ -125,6 +328,9 @@ class AppRuntime:
         self.music.on_change(self._on_player_changed)
         self.music.on_idle(self._fill_radio_when_ready)
         self._announced_track_key = ""
+        self._last_synced_nickname = ""
+        self._radio_paused_alone = False
+        self._alone_stop_task: asyncio.Task[None] | None = None
         self._library_ready = False
         self._radio_pending = False
         self._bg_tasks: list[asyncio.Task[None]] = []
@@ -132,6 +338,99 @@ class AppRuntime:
         self.skills.update_reserved_commands(set(self.router.registered_commands))
         self.skills.reload()
         self.router.set_skill_dispatcher(self._dispatch_skill_command)
+        self._build_ocr_worker()
+
+    # ── OCR Ingest (owned by moneypenny.ocr_ingest) ───────────────────────
+
+    def _ocr_dictionaries_provider(self) -> CanonicalDictionaries:
+        commodities: list[str] = []
+        seen_comm: set[str] = set()
+        for name in [*(o.name for o in ORE_CATALOG), *DEFAULT_SC_COMMODITIES]:
+            key = name.strip().lower()
+            if key and key not in seen_comm:
+                commodities.append(name)
+                seen_comm.add(key)
+
+        terminals: list[str] = []
+        seen_term: set[str] = set()
+        for name in DEFAULT_SC_TERMINALS:
+            key = name.strip().lower()
+            if key and key not in seen_term:
+                terminals.append(name)
+                seen_term.add(key)
+
+        ships: list[str] = []
+        seen_ships: set[str] = set()
+        try:
+            snaps = self.db.list_terminal_snapshots(limit=50)
+            for snap in snaps:
+                name = str(snap.get("terminal_name") or "").strip()
+                if name and name.lower() not in seen_term:
+                    terminals.append(name)
+                    seen_term.add(name.lower())
+                for price in snap.get("prices") or []:
+                    comm = str(price.get("commodity") or "").strip()
+                    if comm and comm.lower() not in seen_comm:
+                        commodities.append(comm)
+                        seen_comm.add(comm.lower())
+        except Exception:  # noqa: BLE001
+            log.debug("OCR dictionaries: snapshots unavailable")
+        try:
+            fleet = self.db.list_fleet()
+            for row in fleet:
+                ship = str(row.get("ship_name") or "").strip()
+                if ship and ship.lower() not in seen_ships:
+                    ships.append(ship)
+                    seen_ships.add(ship.lower())
+        except Exception:  # noqa: BLE001
+            log.debug("OCR dictionaries: fleet unavailable")
+        uex_medians: dict[str, float] = {}
+        try:
+            uex_medians = self.db.cached_uex_median_prices()
+        except Exception:  # noqa: BLE001
+            log.debug("OCR dictionaries: UEX median cache unavailable")
+        return CanonicalDictionaries(
+            commodities=commodities,
+            terminals=terminals,
+            ships=ships,
+            uex_median_prices=uex_medians,
+        )
+
+    async def _on_ocr_event(self, event_name: str, payload: dict) -> None:
+        try:
+            self.events.publish(f"ocr_ingest:{event_name}", payload)
+        except Exception:  # noqa: BLE001
+            log.debug("OCR ingest event publish failed")
+
+    def _make_vision_ocr_config(self) -> VisionOcrConfig:
+        llm = self.settings.llm
+        vision_url = (llm.vision_url or "").strip() or llm.primary_url
+        vision_model = (llm.vision_model or "").strip() or llm.primary_model
+        uploads_dir = self.paths.data_dir / "ingest_uploads"
+        return VisionOcrConfig(
+            enabled=llm.enabled,
+            llm_base_url=vision_url,
+            vision_model=vision_model,
+            llm_api_key=self.secrets.llm_api_key or None,
+            uploads_dir=uploads_dir,
+        )
+
+    def _build_ocr_worker(self) -> None:
+        try:
+            runner = VisionOcrRunner(self._make_vision_ocr_config())
+            self.ocr_worker = OcrIngestWorker(
+                db_path=self.paths.db_path,
+                runner=runner,
+                dictionaries_provider=self._ocr_dictionaries_provider,
+                on_event=self._on_ocr_event,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the app booting if worker init fails
+            self.ocr_worker = None
+            log.warning("OCR ingest worker disabled: %s", exc)
+
+    @property
+    def ocr_ingest_available(self) -> bool:
+        return self.ocr_worker is not None
 
     async def _speak_via_active_voice(self, text: str) -> bool:
         return await self.voice.speak(text)
@@ -165,6 +464,8 @@ class AppRuntime:
         self.valheim.settings = new_settings.valheim
         self.radio.settings = new_settings.radio
         self.radio.enabled = new_settings.radio.enabled
+        if self.ocr_worker is not None:
+            self.ocr_worker.update_runner_config(self._make_vision_ocr_config())
 
         voice_rebuild_keys = (
             "mode",
@@ -188,6 +489,17 @@ class AppRuntime:
         if old_icecast != new_settings.radio.icecast_url and self.ipc.connected:
             with contextlib.suppress(RuntimeError):
                 asyncio.get_running_loop().create_task(self.ipc.set_icecast(new_settings.radio.icecast_url))
+        if (
+            new_settings.bot_nickname.strip() != self._last_synced_nickname
+            and self.ipc.connected
+            and self.ipc.ts_connected
+        ):
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self._sync_bot_nickname())
+        if new_settings.radio.empty_channel_stop_sec < 0 and self._alone_stop_task is not None:
+            self._alone_stop_task.cancel()
+            self._alone_stop_task = None
+            self._radio_paused_alone = False
         self._schedule_hud_sync()
         self.events.publish("activity", {"kind": "settings", "msg": f"Settings updated (v{version})"})
         return version
@@ -199,22 +511,61 @@ class AppRuntime:
         if isinstance(self.voice, DuplexVoiceEngine):
             self.voice.start()
         await asyncio.to_thread(self.library.scan)
+        await asyncio.to_thread(self.library.sync_tags_to_db, self.db)
         self._library_ready = True
-        if self._radio_pending and self.music.current is None:
+        if (self._radio_pending or self.radio.enabled) and self.music.current is None:
             self._radio_pending = False
             await self.radio.on_player_idle()
         if self.settings.rag.auto_watch_file_drop and self.paths.ts_files_dir:
             self._bg_tasks.append(asyncio.create_task(self._file_drop_loop(), name="file-drop"))
+        if self.settings.economy.enabled and self.settings.economy.patch_diff_interval_hours > 0:
+            self._bg_tasks.append(asyncio.create_task(self._patch_diff_loop(), name="patch-diff"))
+        if self.ocr_worker is not None:
+            try:
+                (self.paths.data_dir / "ingest_uploads").mkdir(parents=True, exist_ok=True, mode=0o700)
+                await self.ocr_worker.start()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("OCR ingest worker failed to start: %s", exc)
+                self.ocr_worker = None
 
     async def stop(self) -> None:
+        if self._alone_stop_task is not None:
+            self._alone_stop_task.cancel()
+            self._alone_stop_task = None
         for task in self._bg_tasks:
             task.cancel()
         self._bg_tasks.clear()
+        if self.ocr_worker is not None:
+            try:
+                await self.ocr_worker.stop()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("OCR ingest worker stop failed: %s", exc)
+            self.ocr_worker = None
         await self.ipc.stop()
         await self.voice.close()
+        await self.tidal.close()
         await self.llm.close()
         await self.economy.close()
         self.db.close()
+
+    async def _patch_diff_loop(self) -> None:
+        while True:
+            interval_h = max(0.0, float(self.settings.economy.patch_diff_interval_hours))
+            if interval_h <= 0.0:
+                await asyncio.sleep(300.0)
+                continue
+            await asyncio.sleep(interval_h * 3600.0)
+            if not self.settings.economy.enabled:
+                continue
+            try:
+                res = await self.economy.run_patch_diff(llm=self.llm)
+                if res.get("kg_facts_added"):
+                    self.events.publish(
+                        "activity",
+                        {"kind": "patchdiff", "msg": f"Patch diff recorded {res['kg_facts_added']} change(s)."},
+                    )
+            except Exception as exc:
+                log.warning("patch-diff loop failed: %s", exc)
 
     async def _file_drop_loop(self) -> None:
         while True:
@@ -235,6 +586,21 @@ class AppRuntime:
                 await asyncio.sleep(15.0)
 
     async def _on_screenshot_drop(self, img_bytes: bytes, mime_type: str, filename: str) -> dict[str, Any] | None:
+        if self.ocr_worker is not None:
+            if not (0 < len(img_bytes) <= MAX_SCREENSHOT_BYTES):
+                return None
+            try:
+                res = await self.ocr_worker.enqueue_file(
+                    owner_key="ts_drop",
+                    source_channel=f"ts_drop:{filename}",
+                    file_bytes=img_bytes,
+                    filename=filename,
+                    uploads_dir=self.paths.data_dir / "ingest_uploads",
+                )
+            except ValueError:
+                log.debug("TS file-drop screenshot rejected by ingest worker: %s", filename)
+                return None
+            return {"ingest_job_id": res.ingest_job_id, "terminal_name": f"ingest_job:{res.ingest_job_id}"}
         return await self.economy.ingest_terminal_screenshot(
             img_bytes,
             mime_type,
@@ -367,6 +733,71 @@ class AppRuntime:
         elif target_name is not None:
             await self.ipc.join_channel(channel_name=target_name)
 
+    async def _sync_bot_nickname(self) -> None:
+        nick = self.settings.bot_nickname.strip()[:30]
+        if not nick or not self.ipc.connected or not self.ipc.ts_connected:
+            return
+        if nick == self._last_synced_nickname:
+            return
+        if await self.ipc.set_nickname(nick):
+            self._last_synced_nickname = nick
+
+    async def _maybe_radio_presence_gate(self) -> None:
+        grace = int(self.settings.radio.empty_channel_stop_sec)
+        if grace < 0 or not self.ipc.connected or not self.ipc.ts_connected:
+            return
+        own_cid = self.ipc.ts_channel_id
+        if own_cid <= 0:
+            return
+        clients = await self.ipc.list_clients()
+        humans = [
+            c
+            for c in clients
+            if int(c.get("client_type", 0)) == 0
+            and int(c.get("id", 0)) != self.ipc.ts_client_id
+            and int(c.get("channel_id", 0)) == own_cid
+        ]
+        if humans:
+            if self._alone_stop_task is not None:
+                self._alone_stop_task.cancel()
+                self._alone_stop_task = None
+            if self._radio_paused_alone:
+                self._radio_paused_alone = False
+                if self.music.current is not None and self.music.paused:
+                    await self.music.resume()
+                elif self.radio.enabled and self.music.current is None:
+                    await self.radio.on_player_idle()
+            return
+
+        if self.music.current is None or self.music.paused or self._radio_paused_alone:
+            return
+        if self._alone_stop_task is not None and not self._alone_stop_task.done():
+            return
+
+        async def _pause_later() -> None:
+            try:
+                if grace > 0:
+                    await asyncio.sleep(grace)
+                if self.music.current is not None and not self.music.paused:
+                    self._radio_paused_alone = True
+                    await self.music.pause()
+                    self.events.publish(
+                        "activity",
+                        {"kind": "radio", "msg": "Paused playback while channel is empty."},
+                    )
+            except asyncio.CancelledError:
+                return
+
+        if grace == 0:
+            self._radio_paused_alone = True
+            await self.music.pause()
+            self.events.publish(
+                "activity",
+                {"kind": "radio", "msg": "Paused playback while channel is empty."},
+            )
+        else:
+            self._alone_stop_task = asyncio.create_task(_pause_later(), name="radio-alone-stop")
+
     # ── IPC & Voice Event Handling ───────────────────────────────────────────
 
     async def _on_ipc_event(self, ev: dict[str, Any]) -> None:
@@ -376,7 +807,9 @@ class AppRuntime:
                 await self.ipc.set_icecast(self.settings.radio.icecast_url.strip())
             await self._adopt_live_playback()
             if self.ipc.ts_connected:
+                await self._sync_bot_nickname()
                 await self._maybe_autofollow()
+                await self._maybe_radio_presence_gate()
                 self._schedule_hud_sync()
                 await self._announce_now_playing()
         elif etype == "player_track_ended":
@@ -417,7 +850,9 @@ class AppRuntime:
                 self.roast.maybe_capture(invoker_uid, invoker_name, body)
         elif etype == "ts_connected":
             self.events.publish("activity", {"kind": etype, "msg": "TeamSpeak session connected"})
+            await self._sync_bot_nickname()
             await self._maybe_autofollow()
+            await self._maybe_radio_presence_gate()
             self._schedule_hud_sync()
             await self._announce_now_playing()
         elif etype == "ts_client_enter":
@@ -427,12 +862,15 @@ class AppRuntime:
                 self._speaker_names[cid] = nick
             self.events.publish("activity", {"kind": etype, "msg": f"Client entered: {nick} (#{cid})"})
             await self._maybe_autofollow()
+            await self._maybe_radio_presence_gate()
         elif etype in ("ts_client_leave", "ts_client_moved"):
             if etype == "ts_client_leave":
                 self._speaker_names.pop(int(ev.get("client_id", 0)), None)
             self.events.publish("activity", {"kind": etype, "msg": str(ev)})
             await self._maybe_autofollow()
+            await self._maybe_radio_presence_gate()
         elif etype == "ts_disconnected":
+            self._last_synced_nickname = ""
             self.events.publish("activity", {"kind": etype, "msg": str(ev.get("reason") or "disconnected")})
         elif etype == "error":
             log.warning("media error: %s", ev.get("message"))
@@ -512,8 +950,16 @@ class AppRuntime:
         self.router.register("help", self._cmd_help)
         self.router.register("status", self._cmd_status)
         self.router.register("play", self._cmd_play)
+        self.router.register("playnext", self._cmd_playnext)
         self.router.register("add", self._cmd_add)
         self.router.register("skip", self._cmd_skip)
+        self.router.register("jump", self._cmd_jump)
+        self.router.register("prev", self._cmd_prev)
+        self.router.register("clear", self._cmd_clear)
+        self.router.register("remove", self._cmd_remove)
+        self.router.register("mode", self._cmd_mode)
+        self.router.register("album", self._cmd_album)
+        self.router.register("artist", self._cmd_artist)
         self.router.register("stop", self._cmd_stop)
         self.router.register("pause", self._cmd_pause)
         self.router.register("resume", self._cmd_resume)
@@ -524,7 +970,15 @@ class AppRuntime:
         self.router.register("playlist", self._cmd_playlist)
         self.router.register("playlists", self._cmd_playlist)
         self.router.register("rate", self._cmd_rate)
+        self.router.register("unrate", self._cmd_unrate)
+        self.router.register("vote", self._cmd_vote)
+        self.router.register("karaoke", self._cmd_karaoke)
+        self.router.register("test", self._cmd_test)
+        self.router.register("tags", self._cmd_tags)
+        self.router.register("saveyt", self._cmd_saveyt)
         self.router.register("blacklist", self._cmd_blacklist)
+        self.router.register("unban", self._cmd_unban)
+        self.router.register("tidal", self._cmd_tidal)
         self.router.register("lyrics", self._cmd_lyrics)
         self.router.register("radio", self._cmd_radio)
         self.router.register("ask", self._cmd_ask)
@@ -539,12 +993,20 @@ class AppRuntime:
         self.router.register("kg", self._cmd_kg)
         self.router.register("diary", self._cmd_diary)
         self.router.register("op", self._cmd_op)
+        self.router.register("clients", self._cmd_clients)
+        self.router.register("channels", self._cmd_channels)
         self.router.register("follow", self._cmd_follow)
         self.router.register("move", self._cmd_move)
         self.router.register("moveclient", self._cmd_moveclient)
         self.router.register("moveall", self._cmd_moveall)
         self.router.register("kick", self._cmd_kick)
+        self.router.register("channelkick", self._cmd_channelkick)
+        self.router.register("ban", self._cmd_ban)
+        self.router.register("banlist", self._cmd_banlist)
+        self.router.register("servergroup", self._cmd_servergroup)
+        self.router.register("broadcast", self._cmd_broadcast)
         self.router.register("poke", self._cmd_poke)
+        self.router.register("whisper", self._cmd_whisper)
         self.router.register("mine", self._cmd_mine)
         self.router.register("refine", self._cmd_refine)
         self.router.register("craft", self._cmd_workorder)
@@ -553,8 +1015,10 @@ class AppRuntime:
         self.router.register("ships", self._cmd_ships)
         self.router.register("hangar", self._cmd_ships)
         self.router.register("crew", self._cmd_crew)
+        self.router.register("patchdiff", self._cmd_patchdiff)
         self.router.register("roast", self._cmd_roast)
         self.router.register("roastoptout", self._cmd_roast_optout)
+        self.router.register("roastin", self._cmd_roast_in)
         self.router.register("voice", self._cmd_voice)
         self.router.register("valheim-mods", self._cmd_valheim_mods)
 
@@ -577,37 +1041,410 @@ class AppRuntime:
         return CommandResult(
             True,
             f"Moneypenny v2 | IPC: {ipc_state} | TS: {ts_state} | Opus: {self.ipc.native_opus} "
-            f"| Now: {now_p} | Queue: {len(self.music.queue)} | Radio: {radio_state} "
+            f"| Now: {now_p} | Queue: {len(self.music.queue)} | Mode: {self.music.mode} | Radio: {radio_state} "
             f"| Voice: {self.settings.voice.mode} | Model: {self.settings.llm.primary_model}{skills_part}{op_part}",
+        )
+
+    async def _enqueue_resolved_tracks(
+        self, tracks: list[Track], *, play_now: bool, start_if_idle: bool = False
+    ) -> CommandResult:
+        if len(tracks) == 1:
+            should_play = play_now or (start_if_idle and self.music.current is None)
+            ok, msg = await self.music.enqueue(tracks[0], play_now=should_play)
+            return CommandResult(ok, msg)
+        loaded = 0
+        first_msg = ""
+        last_err = ""
+        for idx, track in enumerate(tracks):
+            should_play = (play_now and idx == 0) or (start_if_idle and idx == 0 and self.music.current is None)
+            ok, msg = await self.music.enqueue(track, play_now=should_play)
+            if ok:
+                if not first_msg:
+                    first_msg = msg
+                loaded += 1
+            else:
+                last_err = msg
+        if loaded == 0:
+            return CommandResult(False, last_err or "No playable tracks could be queued.")
+        if (play_now or (start_if_idle and self.music.current is not None and loaded == 1)) and first_msg:
+            extra = f" (+{loaded - 1} more track(s) queued)." if loaded > 1 else ""
+            return CommandResult(True, f"{first_msg}{extra}")
+        return CommandResult(True, f"Queued {loaded} track(s) from collection.")
+
+    async def _resolve_single_or_collection(self, raw: str, ident: Identity) -> list[Track]:
+        cleaned = unwrap_chat_url(raw) or raw.strip()
+        t_ref = parse_tidal_ref(cleaned)
+        if t_ref and t_ref[0] in ("album", "playlist", "mix"):
+            return await resolve_tidal_collection(
+                cleaned,
+                requested_by=ident.name,
+                tidal_token=self.secrets.tidal_token,
+                tidal_refresh_token=self.secrets.tidal_refresh_token,
+                tidal_quality=self.settings.music.tidal_quality,
+                tidal_manager=self.tidal,
+            )
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").lower()
+        if host in {"open.spotify.com", "spotify.com", "www.spotify.com"} and parsed.path.startswith(
+            ("/album/", "/playlist/")
+        ):
+            col = await resolve_spotify_collection(
+                cleaned,
+                requested_by=ident.name,
+                spotify_client_id=self.secrets.spotify_client_id,
+                spotify_client_secret=self.secrets.spotify_client_secret,
+                library=self.library,
+            )
+            if col:
+                return col
+        track = await self.music.resolve_query(
+            cleaned,
+            requested_by=ident.name,
+            tidal_token=self.secrets.tidal_token,
+            tidal_refresh_token=self.secrets.tidal_refresh_token,
+            spotify_client_id=self.secrets.spotify_client_id,
+            spotify_client_secret=self.secrets.spotify_client_secret,
+        )
+        return [track] if track is not None else []
+
+    async def _cmd_tidal(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        sub = cmd.args[0].lower() if cmd.args else "status"
+        if sub == "status":
+            st = await self.tidal.check_status_live(
+                tidal_token=self.secrets.tidal_token,
+                tidal_refresh_token=self.secrets.tidal_refresh_token,
+                quality=self.settings.music.tidal_quality,
+            )
+            mode = str(st.get("mode") or "native")
+            state = "connected" if st["logged_in"] else "not connected"
+            country = st["country_code"] or "-"
+            bridge_part = f" | External: {st['bridge_url']}" if st.get("bridge_url") else ""
+            pending_part = (
+                f" | Pending login: {st['pending_login_url']} (code: {st['pending_user_code']})"
+                if st.get("pending_login_url")
+                else ""
+            )
+            return CommandResult(
+                True,
+                f"Tidal HiFi ({mode}): {state} | quality={st['quality']} | country={country} "
+                f"| session_file={st['session_file_present']}{bridge_part}{pending_part}",
+                data=st,
+            )
+        if sub == "login":
+            if self.rights.effective_role(ident) < Role.ADMIN:
+                return CommandResult(False, "Denied: `!tidal login` requires role `admin`.")
+            try:
+                info = await self.tidal.start_device_login(quality=self.settings.music.tidal_quality)
+            except Exception as exc:  # noqa: BLE001 - never leak auth error details
+                log.warning("Tidal device login start failed (%s)", type(exc).__name__)
+                return CommandResult(False, "Failed to start Tidal device login.")
+            return CommandResult(
+                True,
+                f"Authorize Tidal at {info['verification_url']} with code **{info['user_code']}** "
+                f"(expires in {info['expires_in']}s).",
+                data=info,
+            )
+        if sub == "logout":
+            if self.rights.effective_role(ident) < Role.ADMIN:
+                return CommandResult(False, "Denied: `!tidal logout` requires role `admin`.")
+            res = self.tidal.logout()
+            if asyncio.iscoroutine(res):
+                await res
+            return CommandResult(True, "Tidal session cleared.")
+        if sub == "search":
+            query = " ".join(cmd.args[1:]).strip()
+            if not query:
+                return CommandResult(False, "Usage: `!tidal search <query>`")
+            hits = await self.tidal.search_tracks(
+                query,
+                requested_by=ident.name,
+                tidal_token=self.secrets.tidal_token,
+                tidal_refresh_token=self.secrets.tidal_refresh_token,
+                quality=self.settings.music.tidal_quality,
+                limit=5,
+            )
+            if not hits:
+                return CommandResult(False, f"No Tidal results found for `{query}`.")
+            lines = [
+                f"{idx + 1}. **{t.title}**"
+                + (f" — {t.artist}" if t.artist else "")
+                + (f" [{t.album}]" if t.album else "")
+                + f" (`{t.track_key}`)"
+                for idx, t in enumerate(hits)
+            ]
+            return CommandResult(True, "Tidal HiFi results:\n" + "\n".join(lines))
+
+        play_now = sub != "add"
+        query = " ".join(cmd.args[1:]).strip() if sub in ("play", "add") else cmd.raw_args.strip()
+        if not query:
+            return CommandResult(
+                False,
+                "Usage: `!tidal [status | login | logout | search <q> | play <q|url> | add <q|url>]`",
+            )
+        if parse_tidal_ref(query) is not None or is_tidal_url_or_ref(query):
+            tracks = await self._resolve_single_or_collection(query, ident)
+        else:
+            tracks = await self.tidal.search_tracks(
+                query,
+                requested_by=ident.name,
+                tidal_token=self.secrets.tidal_token,
+                tidal_refresh_token=self.secrets.tidal_refresh_token,
+                quality=self.settings.music.tidal_quality,
+                limit=1,
+            )
+        if not tracks:
+            return CommandResult(False, f"Could not resolve Tidal track for `{query}`.")
+        return await self._enqueue_resolved_tracks(
+            tracks, play_now=play_now, start_if_idle=(not play_now and len(tracks) > 1)
         )
 
     async def _cmd_play(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if not cmd.raw_args:
             return CommandResult(False, "Usage: `!play <track, YouTube query, or URL>`")
+        tracks = await self._resolve_single_or_collection(cmd.raw_args, ident)
+        if not tracks:
+            return CommandResult(False, f"Could not resolve playable track for `{cmd.raw_args}`.")
+        return await self._enqueue_resolved_tracks(tracks, play_now=True)
+
+    async def _cmd_playnext(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not cmd.raw_args:
+            return CommandResult(False, "Usage: `!playnext <track, YouTube query, or URL>`")
         track = await self.music.resolve_query(
-            cmd.raw_args, requested_by=ident.name, tidal_token=self.secrets.tidal_token
+            cmd.raw_args,
+            requested_by=ident.name,
+            tidal_token=self.secrets.tidal_token,
+            tidal_refresh_token=self.secrets.tidal_refresh_token,
+            spotify_client_id=self.secrets.spotify_client_id,
+            spotify_client_secret=self.secrets.spotify_client_secret,
         )
         if track is None:
             return CommandResult(False, f"Could not resolve playable track for `{cmd.raw_args}`.")
-        ok, msg = await self.music.enqueue(track, play_now=True)
+        ok, msg = await self.music.enqueue(track, play_next=True)
         return CommandResult(ok, msg)
 
     async def _cmd_add(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if not cmd.raw_args:
             return CommandResult(False, "Usage: `!add <track, YouTube query, or URL>`")
-        track = await self.music.resolve_query(
-            cmd.raw_args, requested_by=ident.name, tidal_token=self.secrets.tidal_token
-        )
-        if track is None:
+        tracks = await self._resolve_single_or_collection(cmd.raw_args, ident)
+        if not tracks:
             return CommandResult(False, f"Could not resolve playable track for `{cmd.raw_args}`.")
-        ok, msg = await self.music.enqueue(track, play_now=False)
-        return CommandResult(ok, msg)
+        return await self._enqueue_resolved_tracks(tracks, play_now=False, start_if_idle=(len(tracks) > 1))
 
     async def _cmd_skip(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
-        nxt = await self.music.play_next()
+        nxt = await self.music.play_next(force_skip=True)
         if nxt:
             return CommandResult(True, f"Skipped -> Now playing: **{nxt.title}**")
         return CommandResult(True, "Skipped. Queue is now empty.")
+
+    async def _cmd_jump(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        if not cmd.args or not cmd.args[0].isdigit():
+            return CommandResult(False, "Usage: `!jump <queue_position>`")
+        pos = int(cmd.args[0])
+        target = await self.music.jump_to(pos)
+        if target is None:
+            return CommandResult(False, f"Queue position #{pos} is out of range.")
+        return CommandResult(True, f"Jumped to #{pos}: **{target.title}**")
+
+    async def _cmd_prev(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        prev = await self.music.play_previous()
+        if prev is None:
+            return CommandResult(False, "No previous track in history.")
+        return CommandResult(True, f"Playing previous track: **{prev.title}**")
+
+    async def _cmd_clear(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        removed = self.music.clear_queue()
+        return CommandResult(True, f"Cleared {removed} track(s) from the queue.")
+
+    async def _cmd_remove(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        if not cmd.args or not cmd.args[0].isdigit():
+            return CommandResult(False, "Usage: `!remove <queue_position>`")
+        pos = int(cmd.args[0])
+        removed = self.music.remove_from_queue(pos)
+        if removed is None:
+            return CommandResult(False, f"Queue position #{pos} is out of range.")
+        return CommandResult(True, f"Removed #{pos} from queue: **{removed.title}**")
+
+    async def _cmd_mode(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        if not cmd.args:
+            return CommandResult(True, f"Playback mode: `{self.music.mode}` (seq | loop | random | rloop).")
+        if not self.music.set_mode(cmd.args[0]):
+            return CommandResult(False, "Usage: `!mode <seq|loop|random|rloop>`")
+        return CommandResult(True, f"Playback mode set to `{self.music.mode}`.")
+
+    async def _cmd_album(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        q = cmd.raw_args.strip().lower()
+        if not q:
+            return CommandResult(False, "Usage: `!album <album name>`")
+        matches = [t for t in self.library.tracks if q in t.album.lower() and not self.db.is_blacklisted(t.track_key)]
+        if not matches:
+            return CommandResult(False, f"No local tracks found for album `{cmd.raw_args}`.")
+        loaded = 0
+        for idx, t in enumerate(matches[:50]):
+            copy_t = Track(
+                track_key=t.track_key,
+                platform=t.platform,
+                source=t.source,
+                title=t.title,
+                artist=t.artist,
+                album=t.album,
+                genre=t.genre,
+                duration_sec=t.duration_sec,
+                requested_by=ident.name,
+                bpm=t.bpm,
+                musical_key=t.musical_key,
+            )
+            ok, _ = await self.music.enqueue(copy_t, play_now=(idx == 0 and self.music.current is None))
+            if ok:
+                loaded += 1
+        return CommandResult(loaded > 0, f"Queued {loaded} track(s) matching album `{cmd.raw_args}`.")
+
+    async def _cmd_artist(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        q = cmd.raw_args.strip().lower()
+        if not q:
+            return CommandResult(False, "Usage: `!artist <artist name>`")
+        matches = [t for t in self.library.tracks if q in t.artist.lower() and not self.db.is_blacklisted(t.track_key)]
+        if not matches:
+            return CommandResult(False, f"No local tracks found for artist `{cmd.raw_args}`.")
+        loaded = 0
+        for idx, t in enumerate(matches[:50]):
+            copy_t = Track(
+                track_key=t.track_key,
+                platform=t.platform,
+                source=t.source,
+                title=t.title,
+                artist=t.artist,
+                album=t.album,
+                genre=t.genre,
+                duration_sec=t.duration_sec,
+                requested_by=ident.name,
+                bpm=t.bpm,
+                musical_key=t.musical_key,
+            )
+            ok, _ = await self.music.enqueue(copy_t, play_now=(idx == 0 and self.music.current is None))
+            if ok:
+                loaded += 1
+        return CommandResult(loaded > 0, f"Queued {loaded} track(s) matching artist `{cmd.raw_args}`.")
+
+    async def _cmd_unrate(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not self.music.current:
+            return CommandResult(False, "No track is currently playing.")
+        removed = self.db.unrate_track(self.music.current.track_key, ident.uid or ident.name)
+        if not removed:
+            return CommandResult(False, "You had not rated the current track.")
+        return CommandResult(True, f"Removed your rating for **{self.music.current.title}**.")
+
+    async def _cmd_vote(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not self.music.current:
+            return CommandResult(False, "No track is currently playing to vote-skip.")
+        eligible = 1
+        if self.ipc.connected and self.ipc.ts_connected and self.ipc.ts_channel_id > 0:
+            clients = await self.ipc.list_clients()
+            humans = [
+                c
+                for c in clients
+                if int(c.get("client_type", 0)) == 0
+                and int(c.get("id", 0)) != self.ipc.ts_client_id
+                and int(c.get("channel_id", 0)) == self.ipc.ts_channel_id
+            ]
+            eligible = max(1, len(humans))
+        passed, votes, needed = self.music.register_skip_vote(ident.uid or ident.name, eligible)
+        if passed:
+            nxt = await self.music.play_next(force_skip=True)
+            if nxt:
+                return CommandResult(True, f"Vote-skip passed ({votes}/{needed}) -> Now playing: **{nxt.title}**")
+            return CommandResult(True, f"Vote-skip passed ({votes}/{needed}). Queue is now empty.")
+        return CommandResult(True, f"Vote to skip recorded ({votes}/{needed} needed).")
+
+    async def _cmd_karaoke(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        active = await self.music.toggle_karaoke()
+        return CommandResult(
+            True,
+            "Karaoke duck mode ON (music attenuated to 35% for live vocals)." if active else "Karaoke duck mode OFF.",
+        )
+
+    async def _cmd_test(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        diag = self.voice.diagnostics()
+        spoke = await self.voice.speak("Audio check. Colonel Moneypenny standing by.")
+        return CommandResult(
+            True,
+            f"Voice test: {'played' if spoke else 'queued/unavailable'} | mode={diag.get('mode')} | "
+            f"piper={diag.get('piper_loaded')} | silero={diag.get('silero_onnx_loaded')}",
+        )
+
+    async def _cmd_saveyt(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        target: Track | str | None = cmd.raw_args.strip() if cmd.raw_args.strip() else self.music.current
+        if not target:
+            return CommandResult(False, "Usage: `!saveyt <video_id_or_url>` (or play a YouTube track first).")
+        saved = await self.music.save_youtube_track(target)
+        if saved is None:
+            return CommandResult(False, "Failed to download YouTube track into library.")
+        await asyncio.to_thread(self.library.scan)
+        return CommandResult(True, f"Saved YouTube track locally as `{saved.name}`.")
+
+    async def _cmd_tags(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        args = list(cmd.args)
+        if not args or args[0].lower() == "show":
+            key = args[1] if len(args) >= 2 else (self.music.current.track_key if self.music.current else "")
+            if not key:
+                return CommandResult(False, "Usage: `!tags [show <track_key>]` or `!tags set [current|<key>] k=v ...`")
+            row = self.db.get_track_tags(key)
+            if not row:
+                return CommandResult(True, f"No tags stored for `{key}`.")
+            return CommandResult(
+                True,
+                f"Tags for `{key}`: genre={row.get('genre') or '-'}, subgenre={row.get('subgenre') or '-'}, "
+                f"mood={row.get('mood') or '-'}, bpm={row.get('bpm') or '-'}, "
+                f"key={row.get('musical_key') or '-'}, bumper={int(row.get('bumper') or 0)}",
+            )
+        if args[0].lower() == "set" and len(args) >= 2:
+            idx = 1
+            if "=" in args[1]:
+                if not self.music.current:
+                    return CommandResult(False, "No active track; pass `<track_key>` before `key=value`.")
+                key = self.music.current.track_key
+            else:
+                key = self.music.current.track_key if args[1].lower() == "current" and self.music.current else args[1]
+                idx = 2
+            existing = self.db.get_track_tags(key) or {}
+            genre = existing.get("genre")
+            subgenre = existing.get("subgenre")
+            mood = existing.get("mood")
+            bpm = existing.get("bpm")
+            musical_key = existing.get("musical_key")
+            bumper = bool(existing.get("bumper"))
+            for tok in args[idx:]:
+                if "=" not in tok:
+                    continue
+                k, v = tok.split("=", 1)
+                kl = k.strip().lower()
+                vs = v.strip()
+                if kl == "genre":
+                    genre = vs
+                elif kl == "subgenre":
+                    subgenre = vs
+                elif kl == "mood":
+                    mood = vs
+                elif kl == "bpm":
+                    bpm = int(float(vs)) if vs else None
+                elif kl in ("key", "musical_key"):
+                    musical_key = vs
+                elif kl == "bumper":
+                    bumper = vs.lower() in ("1", "true", "yes", "on")
+            self.db.upsert_track_tags(
+                key,
+                genre=genre,
+                subgenre=subgenre,
+                mood=mood,
+                bpm=bpm,
+                musical_key=musical_key,
+                bumper=bumper,
+            )
+            return CommandResult(True, f"Updated tags for `{key}`.")
+        return CommandResult(
+            False,
+            "Usage: `!tags [show <track_key>]` or "
+            "`!tags set [current|<key>] genre=.. mood=.. bpm=.. key=.. bumper=0|1`",
+        )
 
     async def _cmd_stop(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         await self.music.stop()
@@ -701,25 +1538,23 @@ class AppRuntime:
             pl_id = self.db.create_playlist(pl_name, created_by=ident.name) if not pl else int(pl["id"])
             query = " ".join(cmd.args[2:]).strip()
             if query:
-                target_track = await self.music.resolve_query(
-                    query, requested_by=ident.name, tidal_token=self.secrets.tidal_token
-                )
+                targets = await self._resolve_single_or_collection(query, ident)
             else:
-                target_track = self.music.current
-            if target_track is None:
+                targets = [self.music.current] if self.music.current else []
+            if not targets:
                 return CommandResult(
                     False,
                     "Specify a track (`!playlist add <playlist> <query>`) or play a track first.",
                 )
-            pos = self.db.add_playlist_track(
-                pl_id,
-                target_track.track_key,
-                target_track.title,
-                target_track.artist,
-                target_track.platform,
-                target_track.source,
-            )
-            return CommandResult(True, f"Added **{target_track.title}** to `{pl_name}` (#{pos + 1}).")
+            if len(targets) == 1:
+                t = targets[0]
+                pos = self.db.add_playlist_track(
+                    pl_id, t.track_key, t.title, t.artist, t.platform, t.source
+                )
+                return CommandResult(True, f"Added **{t.title}** to `{pl_name}` (#{pos + 1}).")
+            for t in targets:
+                self.db.add_playlist_track(pl_id, t.track_key, t.title, t.artist, t.platform, t.source)
+            return CommandResult(True, f"Added {len(targets)} track(s) to `{pl_name}`.")
 
         if sub in ("remove", "rm") and len(cmd.args) >= 3:
             pl_name = cmd.args[1]
@@ -780,6 +1615,12 @@ class AppRuntime:
             if not rows:
                 return CommandResult(True, "Blacklist is empty.")
             return CommandResult(True, "\n".join(f"- {r['name'] or r['track_key']}" for r in rows[:15]))
+        if cmd.args and cmd.args[0].lower() in ("remove", "rm", "del") and len(cmd.args) >= 2:
+            target = " ".join(cmd.args[1:])
+            removed = self.db.blacklist_remove_flexible(target)
+            if not removed:
+                return CommandResult(False, f"No blacklisted track matching `{target}`.")
+            return CommandResult(True, f"Removed **{removed}** from blacklist.")
         cur = self.music.current
         if not cur:
             return CommandResult(False, "Nothing playing to blacklist (or use `!blacklist list`).")
@@ -792,7 +1633,7 @@ class AppRuntime:
             reason=reason,
             created_by=ident.name,
         )
-        await self.music.play_next()
+        await self.music.play_next(force_skip=True)
         return CommandResult(True, f"Blacklisted and skipped **{cur.title}**.")
 
     async def _cmd_lyrics(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
@@ -823,10 +1664,31 @@ class AppRuntime:
             self.reload_settings(updated)
             self._schedule_hud_sync()
             return CommandResult(True, "Radio OFF.")
+        if arg in ("ops", "profile"):
+            if len(cmd.args) < 2:
+                names = ", ".join(sorted(self.settings.radio.profiles.keys()))
+                return CommandResult(
+                    True,
+                    f"Active profile: `{self.settings.radio.active_profile or 'none'}` | "
+                    f"Available: {names} (or `clear`).",
+                )
+            pname = cmd.args[1].strip().lower()
+            updated = self.settings.model_copy(deep=True)
+            self.radio.settings = updated.radio
+            if not self.radio.apply_profile(pname):
+                self.radio.settings = self.settings.radio
+                names = ", ".join(sorted(self.settings.radio.profiles.keys()))
+                return CommandResult(False, f"Unknown radio profile `{pname}`. Available: {names}, clear.")
+            self.reload_settings(updated)
+            self._schedule_hud_sync()
+            if pname in ("off", "clear", "none"):
+                return CommandResult(True, "Radio profile cleared.")
+            return CommandResult(True, f"Radio profile set to `{pname}`.")
         st = self.radio.status()
         return CommandResult(
             True,
             f"Radio: {'ON' if st['enabled'] else 'off'} | Station: {st['station_name']} "
+            f"| Profile: {st['active_profile'] or 'default'} | Bumpers: {st['bumper_tracks']} "
             f"| Library: {st['library_count']} tracks | Harmonic: {st['harmonic_mixing']}",
         )
 
@@ -900,11 +1762,15 @@ class AppRuntime:
             f"[Active Operator Skill: !{skill.name}]\n"
             f"Follow these operator skill instructions strictly:\n\n{skill.body}",
         )
-        scoped_disposer = (
-            None
-            if skill.analyst
-            else self.disposer.scoped(allowed_commands=skill.allowed_commands, max_calls=skill.max_steps)
-        )
+        if skill.analyst:
+            scoped_disposer = None
+        else:
+            effective_allowed = (
+                skill.allowed_commands
+                if skill.allowed_commands is not None
+                else (None if skill.min_role >= Role.ADMIN else frozenset(LLM_SAFE_COMMANDS))
+            )
+            scoped_disposer = self.disposer.scoped(allowed_commands=effective_allowed, max_calls=skill.max_steps)
         reply = await self.llm.chat(
             prompt,
             session_key=f"{ident.uid or ident.name}:skill:{skill.name}",
@@ -1150,6 +2016,12 @@ class AppRuntime:
                 f"Indexed AAR at `{report['doctrine_source']}` ({report['chunks']} chunks){pdf_msg}.",
                 data=report,
             )
+        if sub == "broadcast" and len(cmd.args) >= 2:
+            msg = " ".join(cmd.args[1:]).strip()
+            if self.ops_scribe.is_recording:
+                self.ops_scribe.add_note(ident.name, f"[BROADCAST] {msg}")
+            sent = await self.ipc.send_chat(f"[OP BROADCAST] {msg}", target="server")
+            return CommandResult(sent, f"Broadcasted op alert: {msg}" if sent else "Failed to send server broadcast.")
         st = self.ops_scribe.status_summary()
         if not st["active"]:
             return CommandResult(True, "Ops Scribe idle. Start recording with `!op start <operation name>`.")
@@ -1157,6 +2029,102 @@ class AppRuntime:
             True,
             f"Active Op: **{st['name']}** | Commander: {st['commander']} | "
             f"Elapsed: {st['elapsed_min']} min | Logged comms: {st['entries']}",
+        )
+
+    async def _cmd_clients(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        clients = await self.ipc.list_clients()
+        channels = await self.ipc.list_channels()
+        ch_names = {int(ch.get("id", 0)): str(ch.get("name") or f"#{ch.get('id')}") for ch in channels}
+        q = cmd.raw_args.strip().lower()
+        humans = [c for c in clients if int(c.get("client_type", 0)) == 0]
+        if q:
+            humans = [
+                c
+                for c in humans
+                if q in str(c.get("nickname") or "").lower()
+                or q == str(c.get("id") or "")
+                or q in str(c.get("uid") or "").lower()
+            ]
+        if not humans:
+            return CommandResult(True, f"No online clients matching `{cmd.raw_args}`." if q else "No online clients.")
+        lines: list[str] = []
+        for c in humans[:30]:
+            cid = int(c.get("channel_id", 0))
+            ch_label = f"{ch_names.get(cid, f'#{cid}')} (#{cid})" if cid else "unknown"
+            groups = ", ".join(str(g) for g in (c.get("server_groups") or [])) or "none"
+            lines.append(f"- {c.get('nickname', '?')} (#{c.get('id', '?')}) | {ch_label} | groups: {groups}")
+        return CommandResult(True, "Online TeamSpeak clients:\n" + "\n".join(lines))
+
+    async def _cmd_channels(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        channels = await self.ipc.list_channels()
+        clients = await self.ipc.list_clients()
+        counts: dict[int, int] = {}
+        for c in clients:
+            if int(c.get("client_type", 0)) == 0:
+                cid = int(c.get("channel_id", 0))
+                if cid > 0:
+                    counts[cid] = counts.get(cid, 0) + 1
+        q = cmd.raw_args.strip().lower()
+        if q:
+            channels = [ch for ch in channels if q in str(ch.get("name") or "").lower() or q == str(ch.get("id") or "")]
+        if not channels:
+            msg = f"No channels matching `{cmd.raw_args}`." if q else "No TeamSpeak channels found."
+            return CommandResult(True, msg)
+        lines = [
+            f"- {ch.get('name', '?')} (#{ch.get('id', '?')}) | {counts.get(int(ch.get('id', 0)), 0)} user(s)"
+            for ch in channels[:40]
+        ]
+        return CommandResult(True, "TeamSpeak channels:\n" + "\n".join(lines))
+
+    async def _cmd_whisper(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        if not cmd.args:
+            return CommandResult(
+                False,
+                "Usage: `!whisper <clear|all|channel <id...>|client <id|nick...>|group <sgid>>`",
+            )
+        sub = cmd.args[0].lower()
+        if sub in ("clear", "off", "stop", "none"):
+            ok = await self.ipc.clear_whisper_target()
+            return CommandResult(
+                ok,
+                "Voice whisper target cleared (back to channel TX)." if ok else "Media IPC offline.",
+            )
+        if sub == "all":
+            ok = await self.ipc.set_whisper_target(all_clients=True)
+            return CommandResult(ok, "Voice whisper target set to ALL clients." if ok else "Media IPC offline.")
+        if sub in ("channel", "ch") and len(cmd.args) >= 2:
+            cids = [int(a) for a in cmd.args[1:] if a.isdigit() and int(a) > 0]
+            if not cids:
+                return CommandResult(False, "Provide one or more numeric channel IDs.")
+            ok = await self.ipc.set_whisper_target(channels=cids)
+            return CommandResult(ok, f"Voice whisper target set to channel(s) {cids}." if ok else "Media IPC offline.")
+        if sub in ("group", "sgid") and len(cmd.args) >= 2 and cmd.args[1].isdigit():
+            sgid = int(cmd.args[1])
+            ok = await self.ipc.set_whisper_target(server_group_id=sgid)
+            return CommandResult(
+                ok,
+                f"Voice whisper target set to server group #{sgid}." if ok else "Media IPC offline.",
+            )
+        if sub in ("client", "cl") and len(cmd.args) >= 2:
+            clients = await self.ipc.list_clients() if self.ipc.connected else []
+            resolved_ids: list[int] = []
+            for tok in cmd.args[1:]:
+                if tok.isdigit() and int(tok) > 0:
+                    resolved_ids.append(int(tok))
+                else:
+                    match = next((c for c in clients if str(c.get("nickname", "")).lower() == tok.lower()), None)
+                    if match and match.get("id"):
+                        resolved_ids.append(int(match["id"]))
+            if not resolved_ids:
+                return CommandResult(False, "No matching client IDs or nicknames found.")
+            ok = await self.ipc.set_whisper_target(clients=resolved_ids)
+            return CommandResult(
+                ok,
+                f"Voice whisper target set to client(s) {resolved_ids}." if ok else "Media IPC offline.",
+            )
+        return CommandResult(
+            False,
+            "Usage: `!whisper <clear|all|channel <id...>|client <id|nick...>|group <sgid>>`",
         )
 
     async def _cmd_follow(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
@@ -1167,58 +2135,345 @@ class AppRuntime:
         cid = int(invoker["channel_id"])
         if cid == self.ipc.ts_channel_id:
             return CommandResult(True, "Already in your channel.")
-        await self.ipc.join_channel(channel_id=cid)
+        if hasattr(self.ipc, "join_channel_rpc"):
+            ok, err = await self.ipc.join_channel_rpc(channel_id=cid)
+        else:
+            ok = await self.ipc.join_channel(channel_id=cid)
+            err = "Media IPC offline."
+        if not ok:
+            return CommandResult(False, f"Failed to move to channel #{cid}: {err}")
         return CommandResult(True, f"Moved to channel #{cid}.")
 
     async def _cmd_move(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         if not cmd.raw_args:
             return CommandResult(False, "Usage: `!move <channel name or id>`")
-        if cmd.raw_args.isdigit():
-            await self.ipc.join_channel(channel_id=int(cmd.raw_args))
+        target_raw = cmd.raw_args.strip()
+        if target_raw.lstrip("#").isdigit():
+            cid = int(target_raw.lstrip("#"))
+            if hasattr(self.ipc, "join_channel_rpc"):
+                ok, err = await self.ipc.join_channel_rpc(channel_id=cid)
+            else:
+                ok = await self.ipc.join_channel(channel_id=cid)
+                err = "Media IPC offline."
+        elif hasattr(self.ipc, "join_channel_rpc"):
+            ok, err = await self.ipc.join_channel_rpc(channel_name=target_raw)
         else:
-            await self.ipc.join_channel(channel_name=cmd.raw_args)
-        return CommandResult(True, f"Joining channel `{cmd.raw_args}`.")
+            ok = await self.ipc.join_channel(channel_name=target_raw)
+            err = "Media IPC offline."
+        if not ok:
+            return CommandResult(False, f"Failed to join channel `{target_raw}`: {err}")
+        return CommandResult(True, f"Moved to channel `{target_raw}`.")
 
-    async def _cmd_moveclient(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+    async def _cmd_moveclient(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if len(cmd.args) < 2:
-            return CommandResult(False, "Usage: `!moveclient <nickname> <channel_id>`")
-        nick, cid_raw = cmd.args[0], cmd.args[1]
-        if not cid_raw.isdigit():
-            return CommandResult(False, "Target channel must be a numeric channel id.")
+            return CommandResult(False, "Usage: `!moveclient <nickname> <channel name or id>`")
+        nick = cmd.args[0]
+        chan_query = " ".join(cmd.args[1:])
         clients = await self.ipc.list_clients()
-        target = next((c for c in clients if str(c.get("nickname", "")).lower() == nick.lower()), None)
-        if not target:
-            return CommandResult(False, f"Client `{nick}` not found.")
-        await self.ipc.move_client(int(target["id"]), int(cid_raw))
-        return CommandResult(True, f"Moved {target['nickname']} to channel #{cid_raw}.")
+        target, c_err = resolve_ts_client_target(
+            clients, nick, self_client_id=self.ipc.ts_client_id, exclude_self=True
+        )
+        if target is None:
+            return CommandResult(False, c_err)
+        channels = await self.ipc.list_channels()
+        ch, ch_err = resolve_ts_channel_target(channels, chan_query)
+        if ch is None:
+            return CommandResult(False, ch_err)
+        target_cid = int(ch["id"])
+        if hasattr(self.ipc, "move_client_rpc"):
+            ok, err = await self.ipc.move_client_rpc(int(target["id"]), target_cid)
+        else:
+            ok = await self.ipc.move_client(int(target["id"]), target_cid)
+            err = "Media IPC offline."
+        if not ok:
+            return CommandResult(False, f"Failed to move {target['nickname']}: {err}")
+        self.events.publish(
+            "activity",
+            {"kind": "ts_admin", "msg": f"{ident.name} moved {target['nickname']} to {ch['name']} (#{target_cid})"},
+        )
+        return CommandResult(True, f"Moved {target['nickname']} to {ch['name']} (#{target_cid}).")
 
-    async def _cmd_moveall(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
-        if not cmd.args or not cmd.args[0].isdigit():
-            return CommandResult(False, "Usage: `!moveall <target_channel_id>`")
-        target_cid = int(cmd.args[0])
+    async def _cmd_moveall(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not cmd.raw_args:
+            return CommandResult(False, "Usage: `!moveall <target channel name or id>`")
+        channels = await self.ipc.list_channels()
+        ch, ch_err = resolve_ts_channel_target(channels, cmd.raw_args)
+        if ch is None:
+            return CommandResult(False, ch_err)
+        target_cid = int(ch["id"])
         clients = await self.ipc.list_clients()
         moved = 0
+        errors: list[str] = []
         for c in clients:
             if (
                 int(c.get("client_type", 0)) == 0
                 and int(c.get("id", 0)) != self.ipc.ts_client_id
                 and int(c.get("channel_id", 0)) != target_cid
             ):
-                await self.ipc.move_client(int(c["id"]), target_cid)
-                moved += 1
-        return CommandResult(True, f"Moved {moved} users to channel #{target_cid}.")
+                if hasattr(self.ipc, "move_client_rpc"):
+                    ok, err = await self.ipc.move_client_rpc(int(c["id"]), target_cid)
+                else:
+                    ok = await self.ipc.move_client(int(c["id"]), target_cid)
+                    err = "Media IPC offline."
+                if ok:
+                    moved += 1
+                else:
+                    errors.append(f"{c.get('nickname', '?')}: {err}")
+        if moved == 0 and errors:
+            return CommandResult(False, f"Moveall failed: {'; '.join(errors[:3])}")
+        self.events.publish(
+            "activity",
+            {"kind": "ts_admin", "msg": f"{ident.name} moved {moved} user(s) to {ch['name']} (#{target_cid})"},
+        )
+        err_suffix = f" ({len(errors)} failed)" if errors else ""
+        return CommandResult(True, f"Moved {moved} user(s) to {ch['name']} (#{target_cid}){err_suffix}.")
 
-    async def _cmd_kick(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+    async def _cmd_kick(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if not cmd.args:
             return CommandResult(False, "Usage: `!kick <nickname> [reason]`")
         nick = cmd.args[0]
         reason = " ".join(cmd.args[1:]) or "Kicked by Colonel Moneypenny"
         clients = await self.ipc.list_clients()
-        target = next((c for c in clients if str(c.get("nickname", "")).lower() == nick.lower()), None)
-        if not target:
-            return CommandResult(False, f"Client `{nick}` not found.")
-        await self.ipc.kick_client(int(target["id"]), reason)
-        return CommandResult(True, f"Kicked {target['nickname']}.")
+        target, c_err = resolve_ts_client_target(
+            clients, nick, self_client_id=self.ipc.ts_client_id, exclude_self=True
+        )
+        if target is None:
+            return CommandResult(False, c_err)
+        if hasattr(self.ipc, "kick_client_rpc"):
+            ok, err = await self.ipc.kick_client_rpc(int(target["id"]), reason, from_server=True)
+        else:
+            ok = await self.ipc.kick_client(int(target["id"]), reason)
+            err = "Media IPC offline."
+        if not ok:
+            return CommandResult(False, f"Failed to kick {target['nickname']}: {err}")
+        self.events.publish(
+            "activity",
+            {"kind": "ts_admin", "msg": f"{ident.name} kicked {target['nickname']} ({reason})"},
+        )
+        return CommandResult(True, f"Kicked {target['nickname']} from server ({reason}).")
+
+    async def _cmd_channelkick(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not cmd.args:
+            return CommandResult(False, "Usage: `!channelkick <nickname> [reason]`")
+        nick = cmd.args[0]
+        reason = " ".join(cmd.args[1:]) or "Kicked from channel by Colonel Moneypenny"
+        clients = await self.ipc.list_clients()
+        target, c_err = resolve_ts_client_target(
+            clients, nick, self_client_id=self.ipc.ts_client_id, exclude_self=True
+        )
+        if target is None:
+            return CommandResult(False, c_err)
+        if hasattr(self.ipc, "kick_client_rpc"):
+            ok, err = await self.ipc.kick_client_rpc(int(target["id"]), reason, from_server=False)
+        else:
+            ok = await self.ipc.kick_client(int(target["id"]), reason)
+            err = "Media IPC offline."
+        if not ok:
+            return CommandResult(False, f"Failed to channel-kick {target['nickname']}: {err}")
+        self.events.publish(
+            "activity",
+            {"kind": "ts_admin", "msg": f"{ident.name} channel-kicked {target['nickname']} ({reason})"},
+        )
+        return CommandResult(True, f"Kicked {target['nickname']} from channel ({reason}).")
+
+    async def _cmd_ban(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not cmd.args:
+            return CommandResult(False, "Usage: `!ban <nickname|uid> [duration: 15m|2h|7d|perm] [reason]`")
+        raw_target = cmd.args[0].strip()
+        duration_secs = 0
+        reason_start = 1
+        if len(cmd.args) >= 2:
+            parsed_dur = parse_ban_duration(cmd.args[1])
+            if parsed_dur is not None:
+                duration_secs = parsed_dur
+                reason_start = 2
+        reason = " ".join(cmd.args[reason_start:]).strip() or "Banned by Colonel Moneypenny"
+
+        lookup_target = raw_target[4:].strip() if raw_target.lower().startswith("uid:") else raw_target
+        clients = await self.ipc.list_clients()
+        target, c_err = resolve_ts_client_target(
+            clients, lookup_target, self_client_id=self.ipc.ts_client_id, exclude_self=True
+        )
+        ban_label = ""
+        if target is not None:
+            ban_label = str(target["nickname"])
+            ok, err, ban_id = await self.ipc.ban_client_rpc(
+                client_id=int(target["id"]),
+                duration_seconds=duration_secs,
+                reason=reason,
+            )
+        elif (
+            raw_target.lower().startswith("uid:")
+            or (len(lookup_target) >= 20 and lookup_target.endswith("="))
+        ) and "not found online" in c_err:
+            uid_val = lookup_target
+            if not uid_val:
+                return CommandResult(False, "Usage: `!ban <nickname|uid> [duration: 15m|2h|7d|perm] [reason]`")
+            ban_label = f"uid:{uid_val}"
+            ok, err, ban_id = await self.ipc.ban_client_rpc(
+                uid=uid_val,
+                duration_seconds=duration_secs,
+                reason=reason,
+            )
+        else:
+            return CommandResult(False, c_err)
+
+        if not ok:
+            return CommandResult(False, f"Failed to ban {ban_label}: {err}")
+        dur_text = format_ban_duration(duration_secs)
+        id_suffix = f" [ban #{ban_id}]" if ban_id is not None else ""
+        self.events.publish(
+            "activity",
+            {"kind": "ts_admin", "msg": f"{ident.name} banned {ban_label} {dur_text} ({reason}){id_suffix}"},
+        )
+        return CommandResult(True, f"Banned {ban_label} {dur_text} ({reason}){id_suffix}.")
+
+    async def _cmd_banlist(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        ok, bans, err = await self.ipc.list_bans()
+        if not ok:
+            return CommandResult(False, f"Failed to fetch ban list: {err}")
+        if not bans:
+            return CommandResult(True, "No active TeamSpeak bans.")
+        lines: list[str] = []
+        for b in bans[:25]:
+            who = b.get("last_nickname") or b.get("name") or b.get("uid") or b.get("ip") or "unknown"
+            dur = format_ban_duration(int(b.get("duration") or 0))
+            reason = b.get("reason") or "no reason"
+            lines.append(f"- #{b.get('ban_id', '?')}: {who} | {dur} | {reason}")
+        return CommandResult(True, "Active TeamSpeak bans:\n" + "\n".join(lines))
+
+    async def _cmd_unban(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        if not cmd.raw_args:
+            return CommandResult(False, "Usage: `!unban <ban_id|uid|nickname|track_key_or_title>`")
+        q = cmd.raw_args.strip()
+        removed = self.db.blacklist_remove_flexible(q)
+        if removed:
+            return CommandResult(True, f"Removed **{removed}** from blacklist.")
+        q_num = q.lstrip("#")
+        ban_id: int | None = None
+        if q_num.isdigit():
+            ban_id = int(q_num)
+        else:
+            ok, bans, err = await self.ipc.list_bans()
+            if not ok:
+                return CommandResult(False, f"Failed to fetch ban list: {err}")
+            q_low = q.lower()
+            exact_uid = [b for b in bans if str(b.get("uid") or "") == q]
+            if len(exact_uid) == 1:
+                ban_id = int(exact_uid[0]["ban_id"])
+            else:
+                matches = [
+                    b
+                    for b in bans
+                    if q_low in str(b.get("last_nickname") or "").lower()
+                    or q_low in str(b.get("name") or "").lower()
+                    or q_low == str(b.get("uid") or "").lower()
+                ]
+                if not matches:
+                    return CommandResult(False, f"No active ban or blacklisted track matching `{q}`.")
+                if len(matches) > 1:
+                    sample = ", ".join(
+                        f"#{m.get('ban_id')} ({m.get('last_nickname') or m.get('uid') or '?'})"
+                        for m in matches[:6]
+                    )
+                    return CommandResult(False, f"Ambiguous ban `{q}` matches: {sample}. Use `#ban_id`.")
+                ban_id = int(matches[0]["ban_id"])
+
+        ok, err = await self.ipc.unban_client_rpc(ban_id)
+        if not ok:
+            return CommandResult(False, f"Failed to remove ban #{ban_id}: {err}")
+        self.events.publish(
+            "activity",
+            {"kind": "ts_admin", "msg": f"{ident.name} removed ban #{ban_id}"},
+        )
+        return CommandResult(True, f"Removed ban #{ban_id}.")
+
+    async def _cmd_servergroup(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        groups = await self.ipc.list_server_groups()
+        if not cmd.args or cmd.args[0].lower() == "list":
+            if not groups:
+                return CommandResult(True, "No TeamSpeak server groups returned.")
+            lines = [f"- **{g.get('name', '?')}** (#{g.get('id', '?')})" for g in groups[:40]]
+            return CommandResult(True, "TeamSpeak server groups:\n" + "\n".join(lines))
+
+        sub = cmd.args[0].lower()
+        if sub not in ("add", "remove", "del", "rm") or len(cmd.args) < 3:
+            return CommandResult(
+                False,
+                "Usage: `!servergroup [list | add <nickname> <group> | remove <nickname> <group>]`",
+            )
+        is_add = sub == "add"
+        nick = cmd.args[1]
+        group_query = " ".join(cmd.args[2:]).strip()
+        clients = await self.ipc.list_clients()
+        target, c_err = resolve_ts_client_target(
+            clients, nick, self_client_id=self.ipc.ts_client_id, exclude_self=(not is_add)
+        )
+        if target is None:
+            return CommandResult(False, c_err)
+
+        g_id_str = group_query.lstrip("#")
+        matched_group: dict[str, Any] | None = None
+        if g_id_str.isdigit():
+            matched_group = next((g for g in groups if str(g.get("id")) == g_id_str), None)
+            if matched_group is None and not groups:
+                matched_group = {"id": g_id_str, "name": f"#{g_id_str}"}
+        else:
+            gq_low = group_query.lower()
+            exact = [g for g in groups if str(g.get("name") or "").lower() == gq_low]
+            if len(exact) == 1:
+                matched_group = exact[0]
+            else:
+                partial = [g for g in groups if gq_low in str(g.get("name") or "").lower()]
+                if len(partial) == 1:
+                    matched_group = partial[0]
+                elif len(partial) > 1:
+                    sample = ", ".join(f"{g.get('name')} (#{g.get('id')})" for g in partial[:6])
+                    return CommandResult(False, f"Ambiguous server group `{group_query}` matches: {sample}.")
+
+        if matched_group is None:
+            return CommandResult(False, f"Server group `{group_query}` not found.")
+
+        sgid = int(matched_group["id"])
+        ok, err = await self.ipc.modify_server_group_rpc(
+            sgid,
+            client_db_id=int(target.get("database_id") or 0),
+            client_id=int(target["id"]),
+            add=is_add,
+        )
+        if not ok:
+            verb = "add" if is_add else "remove"
+            return CommandResult(False, f"Failed to {verb} group `{matched_group['name']}`: {err}")
+        action_word = "Added" if is_add else "Removed"
+        prep = "to" if is_add else "from"
+        self.events.publish(
+            "activity",
+            {
+                "kind": "ts_admin",
+                "msg": (
+                    f"{ident.name}: {action_word} {target['nickname']} {prep} "
+                    f"group {matched_group['name']} (#{sgid})"
+                ),
+            },
+        )
+        return CommandResult(True, f"{action_word} {target['nickname']} {prep} {matched_group['name']} (#{sgid}).")
+
+    async def _cmd_broadcast(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        msg = cmd.raw_args.strip()
+        if not msg:
+            return CommandResult(False, "Usage: `!broadcast <message>`")
+        if hasattr(self.ipc, "send_chat_rpc"):
+            ok, err = await self.ipc.send_chat_rpc(msg, target="server")
+        else:
+            ok = await self.ipc.send_chat(msg, target="server")
+            err = "Media IPC offline."
+        if not ok:
+            return CommandResult(False, f"Failed to send server broadcast: {err}")
+        self.events.publish(
+            "activity",
+            {"kind": "ts_admin", "msg": f"{ident.name} broadcast: {msg[:120]}"},
+        )
+        return CommandResult(True, f"Broadcast sent to server: {msg}")
 
     async def _cmd_poke(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         if len(cmd.args) < 2:
@@ -1226,10 +2481,18 @@ class AppRuntime:
         nick = cmd.args[0]
         msg = " ".join(cmd.args[1:])
         clients = await self.ipc.list_clients()
-        target = next((c for c in clients if str(c.get("nickname", "")).lower() == nick.lower()), None)
-        if not target:
-            return CommandResult(False, f"Client `{nick}` not found.")
-        await self.ipc.send_chat(msg, target="poke", target_id=int(target["id"]))
+        target, c_err = resolve_ts_client_target(
+            clients, nick, self_client_id=self.ipc.ts_client_id, exclude_self=True
+        )
+        if target is None:
+            return CommandResult(False, c_err)
+        if hasattr(self.ipc, "send_chat_rpc"):
+            ok, err = await self.ipc.send_chat_rpc(msg, target="poke", target_id=int(target["id"]))
+        else:
+            ok = await self.ipc.send_chat(msg, target="poke", target_id=int(target["id"]))
+            err = "Media IPC offline."
+        if not ok:
+            return CommandResult(False, f"Failed to poke {target['nickname']}: {err}")
         return CommandResult(True, f"Poked {target['nickname']}.")
 
     async def _cmd_mine(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
@@ -1271,6 +2534,19 @@ class AppRuntime:
                 return CommandResult(True, "No active work orders.")
             lines = [f"#{o['id']}: {o['qty']}x {o['item_name']} (by {o['created_by'] or 'org'})" for o in orders]
             return CommandResult(True, "Work orders:\n" + "\n".join(lines))
+        sub = cmd.args[0].lower()
+        if sub == "done" and len(cmd.args) >= 2 and cmd.args[1].isdigit():
+            wo_id = int(cmd.args[1])
+            if self.db.delete_work_order(wo_id):
+                self._schedule_hud_sync()
+                return CommandResult(True, f"Completed and removed Work Order #{wo_id}.")
+            return CommandResult(False, f"Work Order #{wo_id} not found.")
+        if sub == "clear":
+            if self.rights.effective_role(ident) < Role.ADMIN:
+                return CommandResult(False, "Denied: `!workorder clear` requires role `admin`.")
+            count = self.db.clear_work_orders()
+            self._schedule_hud_sync()
+            return CommandResult(True, f"Cleared {count} work order(s).")
         qty = 1
         item_parts = cmd.args
         if cmd.args[-1].isdigit() and len(cmd.args) >= 2:
@@ -1283,7 +2559,19 @@ class AppRuntime:
 
     async def _cmd_trade(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         if not cmd.raw_args:
-            return CommandResult(False, "Usage: `!trade <commodity>`")
+            return CommandResult(False, "Usage: `!trade <commodity>` or `!trade routes [query]`")
+        if cmd.args and cmd.args[0].lower() == "routes":
+            q = " ".join(cmd.args[1:]).strip()
+            res = await self.economy.lookup_trade_routes(q, limit=5)
+            routes = res.get("routes") or []
+            if not routes:
+                return CommandResult(False, f"No trade routes available for `{q or 'all'}`.")
+            lines = [
+                f"- **{r['commodity']}**: {r['origin']} -> {r['destination']} "
+                f"(buy {r['buy']:g}, sell {r['sell']:g}, +{r['profit_per_scu']:g}/SCU)"
+                for r in routes
+            ]
+            return CommandResult(True, f"Top trade routes ({res['source']}):\n" + "\n".join(lines), data=res)
         res = await self.economy.lookup_trade_commodity(cmd.raw_args)
         prices = res.get("prices") or []
         if not prices:
@@ -1295,6 +2583,18 @@ class AppRuntime:
         return CommandResult(True, f"Trade prices for **{res['commodity']}** ({res['source']}):\n" + "\n".join(lines))
 
     async def _cmd_ships(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        if cmd.args and cmd.args[0].lower() == "specs" and len(cmd.args) >= 2:
+            hull = " ".join(cmd.args[1:]).strip()
+            specs = await self.economy.lookup_ship_specs(hull)
+            if not specs:
+                return CommandResult(False, f"No ship specs found for `{hull}`.")
+            return CommandResult(
+                True,
+                f"**{specs['name']}** ({specs.get('manufacturer') or 'Unknown'}) | Role: {specs.get('role') or '-'} "
+                f"| Cargo: {specs.get('cargo_scu')} SCU | Crew: {specs.get('crew_min')}-{specs.get('crew_max')} "
+                f"| SCM: {specs.get('scm_speed')} | Shields: {specs.get('shield_hp')} | Hull: {specs.get('hull_hp')}",
+                data=specs,
+            )
         rows = self.db.list_fleet(cmd.raw_args or None)
         if not rows:
             return CommandResult(True, f"No org ships matching `{cmd.raw_args or 'all'}`.")
@@ -1315,7 +2615,31 @@ class AppRuntime:
         plan = plan_wing_composition(self.db, mission, online_nicknames=online)
         return CommandResult(plan["ok"], plan["summary"], data=plan)
 
+    async def _cmd_patchdiff(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        res = await self.economy.run_patch_diff(patch_label=cmd.raw_args.strip(), llm=self.llm)
+        if res["kg_facts_added"]:
+            bullets = "\n".join(f"- {d['fact']}" for d in res["diffs"][:10])
+            return CommandResult(
+                True,
+                f"Patch diff `{res['patch_label']}` recorded {res['kg_facts_added']} change(s) "
+                f"(seeded {res['seeded']} new baseline(s)):\n{bullets}",
+                data=res,
+            )
+        return CommandResult(
+            True,
+            f"Patch diff `{res['patch_label']}`: no shifts detected (seeded {res['seeded']} baseline(s)).",
+            data=res,
+        )
+
     async def _cmd_roast(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        if cmd.args and cmd.args[0].lower() == "status":
+            st = self.roast.status_summary()
+            return CommandResult(
+                True,
+                f"Roast status: {st['total_roasts']} delivered | Last target: {st['last_target'] or 'none'} "
+                f"| Logged quotes: {st['quote_count']}",
+                data=st,
+            )
         reply = await self.roast.roast_target(cmd.raw_args)
         return CommandResult(True, reply, speak=True)
 
@@ -1326,6 +2650,10 @@ class AppRuntime:
             True,
             "You have opted out of roasts." if opt_out else "You have opted back in to roasts.",
         )
+
+    async def _cmd_roast_in(self, _cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        self.db.set_roast_optout(ident.uid or ident.name, False)
+        return CommandResult(True, "You have opted back in to roasts.")
 
     async def _cmd_voice(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         if cmd.args and cmd.args[0].lower() in ("off", "cascaded", "duplex"):

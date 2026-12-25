@@ -43,6 +43,10 @@ pub enum IpcFrame {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Control commands sent from `moneypenny-app` (Python) to `moneypenny-media` (Rust).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -54,21 +58,58 @@ pub enum IpcCommand {
         id: Option<String>,
     },
     SendChat {
-        target: String, // "channel" | "client" | "poke"
+        #[serde(default)]
+        id: Option<String>,
+        target: String, // "channel" | "client" | "poke" | "server"
         target_id: Option<i32>,
         body: String,
     },
     JoinChannel {
+        #[serde(default)]
+        id: Option<String>,
         channel_id: Option<u64>,
         channel_name: Option<String>,
     },
     MoveClient {
+        #[serde(default)]
+        id: Option<String>,
         client_id: i32,
         channel_id: u64,
     },
     KickClient {
+        #[serde(default)]
+        id: Option<String>,
         client_id: i32,
+        #[serde(default = "default_true")]
+        from_server: bool,
         message: String,
+    },
+    BanClient {
+        #[serde(default)]
+        id: Option<String>,
+        client_id: Option<i32>,
+        uid: Option<String>,
+        #[serde(default)]
+        duration_seconds: u64,
+        reason: String,
+    },
+    UnbanClient {
+        #[serde(default)]
+        id: Option<String>,
+        ban_id: i64,
+    },
+    ListBans {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    ModifyServerGroup {
+        #[serde(default)]
+        id: Option<String>,
+        sgid: i64,
+        #[serde(default)]
+        client_db_id: i64,
+        client_id: Option<i32>,
+        add: bool,
     },
     ListClients {
         id: Option<String>,
@@ -118,6 +159,19 @@ pub enum IpcCommand {
     SetAudioTee {
         enabled: bool,
     },
+    SetNickname {
+        nickname: String,
+    },
+    SetWhisperTarget {
+        #[serde(default)]
+        channels: Vec<u64>,
+        #[serde(default)]
+        clients: Vec<i32>,
+        #[serde(default)]
+        server_group_id: Option<u64>,
+        #[serde(default)]
+        all_clients: bool,
+    },
 }
 
 /// Control events sent from `moneypenny-media` (Rust) to `moneypenny-app` (Python).
@@ -153,6 +207,20 @@ pub enum IpcEvent {
     ServerGroups {
         id: Option<String>,
         groups: Vec<ServerGroupInfo>,
+    },
+    AdminResult {
+        id: Option<String>,
+        ok: bool,
+        message: String,
+        #[serde(default)]
+        ban_id: Option<i64>,
+    },
+    Bans {
+        id: Option<String>,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        bans: Vec<BanInfo>,
     },
     TsConnected,
     TsDisconnected {
@@ -205,11 +273,26 @@ pub enum IpcEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientInfo {
     pub id: i32,
+    #[serde(default)]
+    pub database_id: i64,
     pub uid: String,
     pub nickname: String,
     pub channel_id: u64,
     pub client_type: u8,
     pub server_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BanInfo {
+    pub ban_id: i64,
+    pub ip: String,
+    pub name: String,
+    pub uid: String,
+    pub last_nickname: String,
+    pub created: i64,
+    pub duration: i64,
+    pub invoker_name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,5 +484,39 @@ mod tests {
         tx.write_all(&huge.to_be_bytes()).await.unwrap();
         let err = read_frame(&mut rx).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn nickname_and_whisper_commands_roundtrip_json() {
+        let nick = IpcCommand::SetNickname {
+            nickname: "Col. Penny".into(),
+        };
+        let raw_nick = serde_json::to_string(&nick).unwrap();
+        match serde_json::from_str::<IpcCommand>(&raw_nick).unwrap() {
+            IpcCommand::SetNickname { nickname } => assert_eq!(nickname, "Col. Penny"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let whisper = IpcCommand::SetWhisperTarget {
+            channels: vec![10, 20],
+            clients: vec![3],
+            server_group_id: None,
+            all_clients: false,
+        };
+        let raw_w = serde_json::to_string(&whisper).unwrap();
+        match serde_json::from_str::<IpcCommand>(&raw_w).unwrap() {
+            IpcCommand::SetWhisperTarget {
+                channels,
+                clients,
+                server_group_id,
+                all_clients,
+            } => {
+                assert_eq!(channels, vec![10, 20]);
+                assert_eq!(clients, vec![3]);
+                assert_eq!(server_group_id, None);
+                assert!(!all_clients);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

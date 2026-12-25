@@ -25,14 +25,14 @@ use moneypenny_media::audio::{
 };
 use moneypenny_media::fallback::try_handle_fallback;
 use moneypenny_media::ipc::{
-    ChannelInfo, ClientInfo, IpcCommand, IpcEvent, IpcFrame, ServerGroupInfo, read_frame,
+    BanInfo, ChannelInfo, ClientInfo, IpcCommand, IpcEvent, IpcFrame, ServerGroupInfo, read_frame,
     write_frame,
 };
 use moneypenny_media::player::ffmpeg::clamp_music_opus_bitrate_kbps;
 use moneypenny_media::player::{MediaEngine, PlayerEvent};
 use moneypenny_media::ts::{
     CODEC_OPUS_MUSIC, LiveSession, OpusPacket, Target, TsConnectConfig, TsEvent, TsSession,
-    TsSessionExt, reconnect_delay_ms,
+    TsSessionExt, WhisperSpec, reconnect_delay_ms,
 };
 
 #[derive(Parser, Debug)]
@@ -596,6 +596,44 @@ async fn handle_ipc_client(
     write_task.abort();
 }
 
+fn reply_admin(
+    ctrl_tx: &mpsc::Sender<IpcFrame>,
+    id: Option<String>,
+    result: Result<Option<i64>, String>,
+    ok_msg: &str,
+) {
+    match result {
+        Ok(ban_id) => {
+            if id.is_some() {
+                send_event(
+                    ctrl_tx,
+                    &IpcEvent::AdminResult {
+                        id,
+                        ok: true,
+                        message: ok_msg.to_string(),
+                        ban_id,
+                    },
+                );
+            }
+        }
+        Err(e) => {
+            if id.is_some() {
+                send_event(
+                    ctrl_tx,
+                    &IpcEvent::AdminResult {
+                        id,
+                        ok: false,
+                        message: e,
+                        ban_id: None,
+                    },
+                );
+            } else {
+                send_event(ctrl_tx, &IpcEvent::Error { message: e });
+            }
+        }
+    }
+}
+
 async fn dispatch_command(
     cmd: IpcCommand,
     engine: &Arc<MediaEngine>,
@@ -622,11 +660,12 @@ async fn dispatch_command(
             );
         }
         IpcCommand::SendChat {
+            id,
             target,
             target_id,
             body,
         } => {
-            if let Some(ts) = session {
+            let res = if let Some(ts) = session {
                 let t = match target.as_str() {
                     "client" => Target::Client {
                         id: target_id.unwrap_or(0),
@@ -634,62 +673,168 @@ async fn dispatch_command(
                     "poke" => Target::Poke {
                         id: target_id.unwrap_or(0),
                     },
+                    "server" => Target::Server,
                     _ => Target::Channel,
                 };
-                if let Err(e) = ts.send_text(t, &body).await {
-                    send_event(
-                        ctrl_tx,
-                        &IpcEvent::Error {
-                            message: format!("send_chat failed: {e}"),
-                        },
-                    );
-                }
-            }
+                ts.send_text(t, &body)
+                    .await
+                    .map(|()| None)
+                    .map_err(|e| format!("send_chat failed: {e}"))
+            } else {
+                Err("TeamSpeak is not configured.".into())
+            };
+            reply_admin(ctrl_tx, id, res, "Sent.");
         }
         IpcCommand::JoinChannel {
+            id,
             channel_id,
             channel_name,
         } => {
-            if let Some(ts) = session {
+            let res = if let Some(ts) = session {
                 let cid = match channel_id {
-                    Some(id) if id > 0 => Some(id),
+                    Some(id_val) if id_val > 0 => Some(id_val),
                     _ => match channel_name {
                         Some(ref name) => ts.resolve_channel_id_by_name(name).await,
                         None => None,
                     },
                 };
-                if let Some(cid) = cid {
-                    let _ = ts.join_channel(cid).await;
+                match cid {
+                    Some(cid) => {
+                        if ts.join_channel(cid).await {
+                            Ok(None)
+                        } else {
+                            Err(format!("Failed to join channel #{cid}."))
+                        }
+                    }
+                    None => Err("Channel not found.".into()),
                 }
-            }
+            } else {
+                Err("TeamSpeak is not connected.".into())
+            };
+            reply_admin(ctrl_tx, id, res, "Joined channel.");
         }
         IpcCommand::MoveClient {
+            id,
             client_id,
             channel_id,
         } => {
-            if let Some(ts) = session
-                && let Some(q) = ts.query()
-                && let Err(e) = q.client_move(client_id, channel_id).await
-            {
-                send_event(
-                    ctrl_tx,
-                    &IpcEvent::Error {
-                        message: format!("move_client failed: {e}"),
-                    },
-                );
-            }
+            let res = if let Some(ts) = session {
+                ts.move_client(client_id, channel_id)
+                    .await
+                    .map(|()| None)
+                    .map_err(|e| format!("move_client failed: {e}"))
+            } else {
+                Err("TeamSpeak is not connected.".into())
+            };
+            reply_admin(ctrl_tx, id, res, "Moved client.");
         }
-        IpcCommand::KickClient { client_id, message } => {
-            if let Some(ts) = session
-                && let Err(e) = ts.kick_client(client_id, &message).await
-            {
-                send_event(
-                    ctrl_tx,
-                    &IpcEvent::Error {
-                        message: format!("kick_client failed: {e}"),
+        IpcCommand::KickClient {
+            id,
+            client_id,
+            from_server,
+            message,
+        } => {
+            let res = if let Some(ts) = session {
+                ts.kick_client_with_scope(client_id, from_server, &message)
+                    .await
+                    .map(|()| None)
+                    .map_err(|e| format!("kick_client failed: {e}"))
+            } else {
+                Err("TeamSpeak is not connected.".into())
+            };
+            reply_admin(ctrl_tx, id, res, "Kicked client.");
+        }
+        IpcCommand::BanClient {
+            id,
+            client_id,
+            uid,
+            duration_seconds,
+            reason,
+        } => {
+            let res = if let Some(ts) = session {
+                ts.ban_target(client_id, uid.as_deref(), duration_seconds, &reason)
+                    .await
+                    .map_err(|e| format!("ban_client failed: {e}"))
+            } else {
+                Err("TeamSpeak is not connected.".into())
+            };
+            reply_admin(ctrl_tx, id, res, "Banned target.");
+        }
+        IpcCommand::UnbanClient { id, ban_id } => {
+            let res = if let Some(ts) = session {
+                ts.unban(ban_id)
+                    .await
+                    .map(|()| None)
+                    .map_err(|e| format!("unban_client failed: {e}"))
+            } else {
+                Err("TeamSpeak is not connected.".into())
+            };
+            reply_admin(ctrl_tx, id, res, "Removed ban.");
+        }
+        IpcCommand::ListBans { id } => {
+            let ev = if let Some(ts) = session {
+                match ts.list_bans().await {
+                    Ok(rows) => IpcEvent::Bans {
+                        id,
+                        ok: true,
+                        error: None,
+                        bans: rows
+                            .into_iter()
+                            .map(|b| BanInfo {
+                                ban_id: b.ban_id,
+                                ip: b.ip,
+                                name: b.name,
+                                uid: b.uid,
+                                last_nickname: b.last_nickname,
+                                created: b.created,
+                                duration: b.duration,
+                                invoker_name: b.invoker_name,
+                                reason: b.reason,
+                            })
+                            .collect(),
                     },
-                );
-            }
+                    Err(e) => IpcEvent::Bans {
+                        id,
+                        ok: false,
+                        error: Some(e.to_string()),
+                        bans: Vec::new(),
+                    },
+                }
+            } else {
+                IpcEvent::Bans {
+                    id,
+                    ok: false,
+                    error: Some("TeamSpeak is not connected.".into()),
+                    bans: Vec::new(),
+                }
+            };
+            send_event(ctrl_tx, &ev);
+        }
+        IpcCommand::ModifyServerGroup {
+            id,
+            sgid,
+            client_db_id,
+            client_id,
+            add,
+        } => {
+            let res = if let Some(ts) = session {
+                ts.modify_server_group(sgid, client_db_id, client_id, add)
+                    .await
+                    .map(|()| None)
+                    .map_err(|e| format!("modify_server_group failed: {e}"))
+            } else {
+                Err("TeamSpeak is not connected.".into())
+            };
+            reply_admin(
+                ctrl_tx,
+                id,
+                res,
+                if add {
+                    "Added server group."
+                } else {
+                    "Removed server group."
+                },
+            );
         }
         IpcCommand::ListClients { id } => {
             let clients = if let Some(ts) = session {
@@ -698,6 +843,7 @@ async fn dispatch_command(
                     .into_iter()
                     .map(|c| ClientInfo {
                         id: c.id,
+                        database_id: c.database_id,
                         uid: c.uid,
                         nickname: c.nickname,
                         channel_id: c.channel_id,
@@ -711,15 +857,14 @@ async fn dispatch_command(
             send_event(ctrl_tx, &IpcEvent::Clients { id, clients });
         }
         IpcCommand::ListChannels { id } => {
-            let channels = if let Some(ts) = session
-                && let Some(q) = ts.query()
-                && let Ok(rows) = q.channel_list().await
-            {
-                rows.into_iter()
-                    .map(|c| ChannelInfo {
-                        id: c.cid,
-                        name: c.name,
-                        parent_id: 0,
+            let channels = if let Some(ts) = session {
+                ts.list_channels()
+                    .await
+                    .into_iter()
+                    .map(|(cid, parent_id, name)| ChannelInfo {
+                        id: cid,
+                        name,
+                        parent_id,
                     })
                     .collect()
             } else {
@@ -728,11 +873,10 @@ async fn dispatch_command(
             send_event(ctrl_tx, &IpcEvent::Channels { id, channels });
         }
         IpcCommand::ListServerGroups { id } => {
-            let groups = if let Some(ts) = session
-                && let Some(q) = ts.query()
-                && let Ok(rows) = q.server_group_list().await
-            {
-                rows.into_iter()
+            let groups = if let Some(ts) = session {
+                ts.list_server_groups()
+                    .await
+                    .into_iter()
                     .map(|g| ServerGroupInfo {
                         id: g.sgid,
                         name: g.name,
@@ -809,6 +953,42 @@ async fn dispatch_command(
         }
         IpcCommand::SetAudioTee { enabled } => {
             tee_enabled.store(enabled, Ordering::SeqCst);
+        }
+        IpcCommand::SetNickname { nickname } => {
+            if let Some(ts) = session
+                && let Err(e) = ts.set_nickname(&nickname).await
+            {
+                send_event(
+                    ctrl_tx,
+                    &IpcEvent::Error {
+                        message: format!("set_nickname failed: {e}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::SetWhisperTarget {
+            channels,
+            clients,
+            server_group_id,
+            all_clients,
+        } => {
+            if let Some(ts) = session {
+                let spec = WhisperSpec {
+                    channels,
+                    clients,
+                    server_group_id,
+                    all_clients,
+                };
+                let target = if spec.is_empty() { None } else { Some(spec) };
+                if let Err(e) = ts.set_whisper_target(target).await {
+                    send_event(
+                        ctrl_tx,
+                        &IpcEvent::Error {
+                            message: format!("set_whisper_target failed: {e}"),
+                        },
+                    );
+                }
+            }
         }
     }
 }

@@ -34,6 +34,7 @@ class ParsedDoc:
     tags: list[str]
     valid_until: str | None
     body: str
+    valid_from: str | None = None
 
 
 def safe_doctrine_name(name: str) -> str | None:
@@ -75,6 +76,7 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         tags = [str(t).strip() for t in raw_tags if str(t).strip()]
     else:
         tags = []
+    valid_from = str(meta["valid_from"]).strip() if meta.get("valid_from") else None
     valid_until = str(meta["valid_until"]).strip() if meta.get("valid_until") else None
     return ParsedDoc(
         title=title,
@@ -82,6 +84,7 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         tags=tags,
         valid_until=valid_until,
         body=body.strip(),
+        valid_from=valid_from,
     )
 
 
@@ -180,6 +183,7 @@ class DoctrineStore:
             title=parsed.title or rel_source,
             classification=parsed.classification,
             tags=",".join(parsed.tags),
+            valid_from=parsed.valid_from,
             valid_until=parsed.valid_until,
             content_sha256=sha,
             total_bytes=len(raw_text.encode("utf-8")),
@@ -403,6 +407,8 @@ class FileDropWatcher:
                 self.db.mark_ingested_file(file_key, name, "audio", str(dest.name))
                 processed.append({"name": name, "kind": "audio"})
             elif ext in IMAGE_MIME_TYPES and self.on_screenshot is not None:
+                if not (0 < stat.st_size <= 16 * 1024 * 1024):
+                    continue
                 img_bytes = resolved.read_bytes()
                 ocr_res = await self.on_screenshot(img_bytes, IMAGE_MIME_TYPES[ext], name)
                 if ocr_res:

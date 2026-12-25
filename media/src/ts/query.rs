@@ -253,13 +253,130 @@ impl QueryClient {
                 &serde_json::json!({ "sgid": sgid, "cldbid": cldbid }),
             )
             .await?;
-        if !(200..300).contains(&status) {
-            return Err(format!(
-                "sgid {sgid} cldbid {cldbid}: HTTP {status} {}",
-                body.chars().take(80).collect::<String>()
-            ));
+        check_query_response(status, &body, &[])
+            .map_err(|e| format!("sgid {sgid} cldbid {cldbid}: {e}"))
+    }
+
+    pub async fn server_group_add_client(&self, sgid: i64, cldbid: i64) -> Result<(), String> {
+        let (status, body) = self
+            .post_json(
+                "/1/servergroupaddclient?sid=1",
+                &serde_json::json!({ "sgid": sgid, "cldbid": cldbid }),
+            )
+            .await?;
+        check_query_response(status, &body, &[2561])
+            .map_err(|e| format!("sgid {sgid} cldbid {cldbid}: {e}"))
+    }
+
+    pub async fn client_db_id_for_clid(&self, clid: i32) -> Result<i64, String> {
+        let (status, body) = self
+            .get(&format!("/1/clientinfo?sid=1&clid={clid}"))
+            .await?;
+        check_query_response(status, &body, &[])?;
+        parse_member_db_ids(&body)
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("clientinfo missing client_database_id for clid {clid}"))
+    }
+
+    pub async fn client_kick(
+        &self,
+        clid: i32,
+        reason_id: i32,
+        reason_msg: &str,
+    ) -> Result<(), String> {
+        let (status, body) = self
+            .post_json(
+                "/1/clientkick?sid=1",
+                &serde_json::json!({
+                    "clid": clid,
+                    "reasonid": reason_id,
+                    "reasonmsg": reason_msg,
+                }),
+            )
+            .await?;
+        check_query_response(status, &body, &[])
+            .map_err(|e| format!("clientkick failed: {e}"))
+    }
+
+    pub async fn ban_client(
+        &self,
+        clid: i32,
+        duration_secs: u64,
+        reason: &str,
+    ) -> Result<Option<i64>, String> {
+        let (status, body) = self
+            .post_json(
+                "/1/banclient?sid=1",
+                &serde_json::json!({
+                    "clid": clid,
+                    "time": duration_secs,
+                    "banreason": reason,
+                }),
+            )
+            .await?;
+        check_query_response(status, &body, &[])
+            .map_err(|e| format!("banclient failed: {e}"))?;
+        Ok(parse_ban_id(&body))
+    }
+
+    pub async fn ban_add_uid(
+        &self,
+        uid: &str,
+        duration_secs: u64,
+        reason: &str,
+    ) -> Result<Option<i64>, String> {
+        let (status, body) = self
+            .post_json(
+                "/1/banadd?sid=1",
+                &serde_json::json!({
+                    "uid": uid,
+                    "time": duration_secs,
+                    "banreason": reason,
+                }),
+            )
+            .await?;
+        check_query_response(status, &body, &[])
+            .map_err(|e| format!("banadd failed: {e}"))?;
+        Ok(parse_ban_id(&body))
+    }
+
+    pub async fn ban_del(&self, ban_id: i64) -> Result<(), String> {
+        let (status, body) = self
+            .post_json(
+                "/1/bandel?sid=1",
+                &serde_json::json!({ "banid": ban_id }),
+            )
+            .await?;
+        check_query_response(status, &body, &[])
+            .map_err(|e| format!("bandel failed: {e}"))
+    }
+
+    pub async fn ban_list(&self) -> Result<Vec<QueryBanRow>, String> {
+        let (status, body) = self.get("/1/banlist?sid=1").await?;
+        check_query_response(status, &body, &[1281])
+            .map_err(|e| format!("banlist failed: {e}"))?;
+        if response_status_code(&body) == Some(1281)
+            || body.contains("database empty result set")
+        {
+            return Ok(Vec::new());
         }
-        Ok(())
+        Ok(parse_ban_list(&body))
+    }
+
+    pub async fn send_server_message(&self, message: &str) -> Result<(), String> {
+        let (status, body) = self
+            .post_json(
+                "/1/sendtextmessage?sid=1",
+                &serde_json::json!({
+                    "targetmode": 3,
+                    "target": 1,
+                    "msg": message,
+                }),
+            )
+            .await?;
+        check_query_response(status, &body, &[])
+            .map_err(|e| format!("sendtextmessage (server) failed: {e}"))
     }
 
     pub async fn channel_list(&self) -> Result<Vec<QueryChannel>, String> {
@@ -306,13 +423,8 @@ impl QueryClient {
                 &serde_json::json!({ "clid": clid, "cid": cid }),
             )
             .await?;
-        if !(200..300).contains(&status) {
-            return Err(format!(
-                "clientmove failed ({status}): {}",
-                body.chars().take(80).collect::<String>()
-            ));
-        }
-        Ok(())
+        check_query_response(status, &body, &[770])
+            .map_err(|e| format!("clientmove failed: {e}"))
     }
 
     /// GET /1/clientlist with channel ids. The UDP `clientlist` reply often omits `cid`.
@@ -382,9 +494,18 @@ impl QueryClient {
                             .collect()
                     })
                     .unwrap_or_default();
+                let database_id = row
+                    .get("client_database_id")
+                    .or_else(|| row.get("cldbid"))
+                    .and_then(|n| {
+                        n.as_i64()
+                            .or_else(|| n.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .unwrap_or(0);
                 let server_groups = expand_tokens_with_map(&raw_groups, &group_map);
                 Some(crate::ts::PresenceClient {
                     id,
+                    database_id,
                     channel_id,
                     client_type,
                     nickname,
@@ -444,6 +565,188 @@ pub struct QueryChannel {
 pub struct QueryServerGroup {
     pub sgid: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryBanRow {
+    pub ban_id: i64,
+    pub ip: String,
+    pub name: String,
+    pub uid: String,
+    pub last_nickname: String,
+    pub created: i64,
+    pub duration: i64,
+    pub invoker_name: String,
+    pub reason: String,
+}
+
+fn response_status_code(body: &str) -> Option<i32> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    let st = v.get("status")?.as_object()?;
+    st.get("code").and_then(json_i32)
+}
+
+/// Validate a TS6 HTTP WebQuery response (both HTTP status and embedded `status.code`).
+pub fn check_query_response(
+    http_status: u16,
+    body: &str,
+    allow_codes: &[i32],
+) -> Result<(), String> {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(st) = v.get("status").and_then(|s| s.as_object())
+        && let Some(code) = st.get("code").and_then(json_i32)
+    {
+        if code == 0 || allow_codes.contains(&code) {
+            if (200..300).contains(&http_status) || allow_codes.contains(&code) {
+                return Ok(());
+            }
+        } else {
+            let msg = st
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown error");
+            let extra = st
+                .get("extra_msg")
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty());
+            let detail = match extra {
+                Some(e) => format!("{msg} ({e})"),
+                None => msg.to_string(),
+            };
+            return Err(format!("TS error {code}: {detail}"));
+        }
+    }
+    if !(200..300).contains(&http_status) {
+        return Err(format!(
+            "HTTP {http_status}: {}",
+            body.chars().take(120).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
+pub fn parse_ban_id(body: &str) -> Option<i64> {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        let candidates = if let Some(arr) = v.as_array() {
+            arr.as_slice()
+        } else if let Some(arr) = v.get("body").and_then(|b| b.as_array()) {
+            arr.as_slice()
+        } else if let Some(arr) = v.get("data").and_then(|b| b.as_array()) {
+            arr.as_slice()
+        } else {
+            std::slice::from_ref(&v)
+        };
+        for row in candidates {
+            if let Some(id) = row
+                .get("banid")
+                .or_else(|| row.get("ban_id"))
+                .and_then(|x| {
+                    x.as_i64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                })
+                .filter(|&n| n > 0)
+            {
+                return Some(id);
+            }
+        }
+        return None;
+    }
+    for part in body.split(|c: char| c.is_whitespace() || c == '|') {
+        if let Some((k, val)) = part.split_once('=')
+            && k == "banid"
+            && let Ok(id) = val.parse::<i64>()
+            && id > 0
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub fn parse_ban_list(body: &str) -> Vec<QueryBanRow> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return parse_pipe_ban_list(body);
+    };
+    let arr = if let Some(a) = v.as_array() {
+        a.clone()
+    } else if let Some(a) = v.get("body").and_then(|b| b.as_array()) {
+        a.clone()
+    } else if let Some(a) = v.get("data").and_then(|b| b.as_array()) {
+        a.clone()
+    } else if v.is_object() && (v.get("banid").is_some() || v.get("ban_id").is_some()) {
+        vec![v]
+    } else {
+        return Vec::new();
+    };
+    arr.into_iter().filter_map(ban_row_from_json).collect()
+}
+
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn ban_row_from_json(v: Value) -> Option<QueryBanRow> {
+    let ban_id = v
+        .get("banid")
+        .or_else(|| v.get("ban_id"))
+        .and_then(json_i64)?;
+    if ban_id <= 0 {
+        return None;
+    }
+    let s = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    Some(QueryBanRow {
+        ban_id,
+        ip: s("ip"),
+        name: s("name"),
+        uid: s("uid"),
+        last_nickname: s("lastnickname"),
+        created: v.get("created").and_then(json_i64).unwrap_or(0),
+        duration: v.get("duration").and_then(json_i64).unwrap_or(0),
+        invoker_name: s("invokername"),
+        reason: s("reason"),
+    })
+}
+
+fn parse_pipe_ban_list(body: &str) -> Vec<QueryBanRow> {
+    body.split('|')
+        .filter_map(|chunk| {
+            let mut row = QueryBanRow {
+                ban_id: 0,
+                ip: String::new(),
+                name: String::new(),
+                uid: String::new(),
+                last_nickname: String::new(),
+                created: 0,
+                duration: 0,
+                invoker_name: String::new(),
+                reason: String::new(),
+            };
+            for part in chunk.split_whitespace() {
+                if let Some((k, val)) = part.split_once('=') {
+                    let unesc = val.replace("\\s", " ");
+                    match k {
+                        "banid" => row.ban_id = val.parse().unwrap_or(0),
+                        "ip" => row.ip = unesc,
+                        "name" => row.name = unesc,
+                        "uid" => row.uid = unesc,
+                        "lastnickname" => row.last_nickname = unesc,
+                        "created" => row.created = val.parse().unwrap_or(0),
+                        "duration" => row.duration = val.parse().unwrap_or(0),
+                        "invokername" => row.invoker_name = unesc,
+                        "reason" => row.reason = unesc,
+                        _ => {}
+                    }
+                }
+            }
+            (row.ban_id > 0).then_some(row)
+        })
+        .collect()
 }
 
 pub fn expand_tokens_with_map(
@@ -845,5 +1148,103 @@ mod tests {
         let next = client.get("/1/servergroupclientlist?sid=1&sgid=1").await;
         assert!(next.as_ref().unwrap_err().contains("cooldown"), "{next:?}");
         assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn check_query_response_validates_http_and_ts_codes() {
+        assert!(check_query_response(200, r#"{"status":{"code":0,"message":"ok"}}"#, &[]).is_ok());
+        assert!(
+            check_query_response(
+                200,
+                r#"{"status":{"code":770,"message":"already member of channel"}}"#,
+                &[770]
+            )
+            .is_ok()
+        );
+        assert!(
+            check_query_response(
+                500,
+                r#"{"status":{"code":1281,"message":"database empty result set"}}"#,
+                &[1281]
+            )
+            .is_ok()
+        );
+        let err = check_query_response(
+            200,
+            r#"{"status":{"code":2568,"message":"insufficient client permissions","extra_msg":"failed_permid=150"}}"#,
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("2568"));
+        assert!(err.contains("failed_permid=150"));
+        assert!(check_query_response(502, "bad gateway", &[]).is_err());
+    }
+
+    #[test]
+    fn parse_ban_id_and_list_support_json_and_pipe() {
+        assert_eq!(parse_ban_id(r#"{"body":[{"banid":42}]}"#), Some(42));
+        assert_eq!(parse_ban_id("banid=17"), Some(17));
+        let json_body = r#"{"body":[{"banid":"12","uid":"abc=","lastnickname":"Rowdy","duration":"3600","reason":"spam","invokername":"Boss","created":"100"}]}"#;
+        let rows = parse_ban_list(json_body);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ban_id, 12);
+        assert_eq!(rows[0].uid, "abc=");
+        assert_eq!(rows[0].last_nickname, "Rowdy");
+        assert_eq!(rows[0].duration, 3600);
+        assert_eq!(rows[0].reason, "spam");
+
+        let pipe_body =
+            "banid=9 uid=xyz= lastnickname=Bad\\sGuy duration=0 reason=griefing invokername=Admin";
+        let pipe_rows = parse_ban_list(pipe_body);
+        assert_eq!(pipe_rows.len(), 1);
+        assert_eq!(pipe_rows[0].ban_id, 9);
+        assert_eq!(pipe_rows[0].last_nickname, "Bad Guy");
+        assert_eq!(pipe_rows[0].reason, "griefing");
+    }
+
+    #[tokio::test]
+    async fn webquery_admin_endpoints_roundtrip_and_handle_empty_banlist() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/1/clientkick") {
+                        r#"{"status":{"code":0,"message":"ok"}}"#
+                    } else if first.contains("/1/banclient") {
+                        r#"{"body":[{"banid":55}],"status":{"code":0,"message":"ok"}}"#
+                    } else if first.contains("/1/banlist") {
+                        r#"{"status":{"code":1281,"message":"database empty result set"}}"#
+                    } else if first.contains("/1/bandel") {
+                        r#"{"status":{"code":0,"message":"ok"}}"#
+                    } else if first.contains("/1/servergroupaddclient") {
+                        r#"{"status":{"code":2561,"message":"duplicate entry"}}"#
+                    } else {
+                        r#"{"status":{"code":0,"message":"ok"}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = QueryClient::new(addr.ip().to_string(), addr.port(), "secret").unwrap();
+        client.client_kick(7, 5, "rule violation").await.unwrap();
+        assert_eq!(client.ban_client(7, 3600, "spam").await.unwrap(), Some(55));
+        assert!(client.ban_list().await.unwrap().is_empty());
+        client.ban_del(55).await.unwrap();
+        client.server_group_add_client(6, 42).await.unwrap();
     }
 }

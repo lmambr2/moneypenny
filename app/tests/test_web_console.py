@@ -29,7 +29,7 @@ def _make_runtime(tmp_path: Path) -> AppRuntime:
         ts_identity="",
         llm_api_key="SUPER_SECRET_LLM_KEY",
         uex_api_key="",
-        tidal_token="",
+        tidal_token="SUPER_SECRET_TIDAL_TOKEN",
         spotify_client_id="",
         spotify_client_secret="",
         mcp_token="SUPER_SECRET_MCP_TOKEN",
@@ -105,6 +105,7 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
             "SUPER_SECRET_LLM_KEY",
             "SUPER_SECRET_MCP_TOKEN",
             "SUPER_SECRET_STT_KEY",
+            "SUPER_SECRET_TIDAL_TOKEN",
         ):
             assert leaked not in resp.text
 
@@ -156,6 +157,7 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
         data={"bot_nickname": "Hacked"},
     )
     assert r_forbid_settings.status_code == 403
+    assert member_client.post("/actions/tidal/logout", headers={"X-CSRF-Token": m_csrf}).status_code == 403
     for cmd in ("!kick Boss", "!doctrine reindex", "!playlist play ops"):
         r_forbid = member_client.post(
             "/actions/command",
@@ -198,6 +200,181 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
     assert runtime.settings.rights.dj_server_groups == ["7", "103"]
     assert runtime.voice.diagnostics()["mode"] == "duplex"
     assert runtime.voice.diagnostics()["engine"] == "duplex"
+
+    # Saving & clearing per-command rank/group overrides hot-reloads SQLite and RightsEvaluator
+    r_ovr = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={"rights_command_overrides": "kick = analyst | 8, 9\nckick = dj | 10"},
+    )
+    assert r_ovr.status_code == 200
+    assert "kick" in runtime.settings.rights.command_overrides
+    assert runtime.settings.rights.command_overrides["kick"].min_role == "analyst"
+    assert runtime.settings.rights.command_overrides["kick"].allowed_server_groups == ["8", "9"]
+    assert runtime.settings.rights.command_overrides["channelkick"].min_role == "dj"
+    assert runtime.db.get_settings().rights.command_overrides["kick"].allowed_server_groups == ["8", "9"]
+
+    r_ovr_clear = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={"rights_command_overrides": ""},
+    )
+    assert r_ovr_clear.status_code == 200
+    assert runtime.settings.rights.command_overrides == {}
+
+    # Saving & clearing Tidal bridge settings and admin-only logout
+    r_tidal = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "music_tidal_bridge_url": "http://127.0.0.1:8081",
+            "music_tidal_quality": "HIGH",
+        },
+    )
+    assert r_tidal.status_code == 200
+    assert runtime.settings.music.tidal_bridge_url == "http://127.0.0.1:8081"
+    assert runtime.settings.music.tidal_quality == "HIGH"
+    r_tidal_clear = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={"music_tidal_bridge_url": "", "music_tidal_quality": "LOSSLESS"},
+    )
+    assert r_tidal_clear.status_code == 200
+    assert runtime.settings.music.tidal_bridge_url == ""
+    assert runtime.settings.music.tidal_quality == "LOSSLESS"
+    assert client.post("/actions/tidal/logout", headers={"X-CSRF-Token": csrf}).status_code == 200
+
+    # New pages render without leaking secrets or referencing external CDNs
+    for page in ("/history", "/harness"):
+        resp = client.get(page)
+        assert resp.status_code == 200, f"{page} returned {resp.status_code}"
+        assert "cdn.jsdelivr.net" not in resp.text
+        assert "SUPER_SECRET_LLM_KEY" not in resp.text
+
+    # AI Harness dry-run mode records proposed tool calls without mutating live queue/volume
+    from unittest.mock import AsyncMock
+
+    async def _fake_chat(_prompt, *, disposer=None, caller=None, **_kw):
+        assert disposer is not None and caller is not None
+        res = await disposer.dispose_tool_call("vol", "12", caller)
+        return f"Done: {res.reply}"
+
+    runtime.llm.chat = AsyncMock(side_effect=_fake_chat)  # type: ignore[method-assign]
+    prev_vol = runtime.music.volume
+    r_dry = client.post(
+        "/actions/harness/run",
+        headers={"X-CSRF-Token": csrf},
+        data={"prompt": "set vol 12", "_dry_run_present": "1", "dry_run": "on"},
+    )
+    assert r_dry.status_code == 200
+    assert "DRY-RUN" in r_dry.text
+    assert "Would execute" in r_dry.text
+    assert runtime.music.volume == prev_vol
+
+    # Live mode executes through CommandRouter
+    r_live = client.post(
+        "/actions/harness/run",
+        headers={"X-CSRF-Token": csrf},
+        data={"prompt": "set vol 12", "_dry_run_present": "1"},
+    )
+    assert r_live.status_code == 200
+    assert "LIVE TOOLS" in r_live.text
+    assert runtime.music.volume == 12.0
+
+    # Track tag editor saves and shows up in SQLite
+    r_tag = client.post(
+        "/actions/library/tags",
+        headers={"X-CSRF-Token": csrf},
+        data={"track_key": "local:demo.mp3", "genre": "Synthwave", "bpm": "118", "musical_key": "8A", "bumper": "on"},
+    )
+    assert r_tag.status_code == 200
+    saved_tags = runtime.db.get_track_tags("local:demo.mp3")
+    assert saved_tags is not None and saved_tags["bpm"] == 118 and saved_tags["bumper"] == 1
+
+    # Blacklist unblock removes entry
+    runtime.db.blacklist_add("local:bad.mp3", name="Bad Song", reason="test")
+    r_unblock = client.post(
+        "/actions/blacklist/remove",
+        headers={"X-CSRF-Token": csrf},
+        data={"track_key": "local:bad.mp3"},
+        follow_redirects=False,
+    )
+    assert r_unblock.status_code == 303
+    assert runtime.db.is_blacklisted("local:bad.mp3") is False
+
+    # Radio profile switch applies preset filters
+    r_prof = client.post(
+        "/actions/radio/profile",
+        headers={"X-CSRF-Token": csrf},
+        data={"profile": "mining"},
+        follow_redirects=False,
+    )
+    assert r_prof.status_code == 303
+    assert runtime.settings.radio.active_profile == "mining"
+
+    # Work order done & clear
+    wo1 = runtime.db.create_work_order("Quantanium", 10, [])
+    runtime.db.create_work_order("Gold", 5, [])
+    r_done = client.post(
+        f"/actions/economy/workorder/{wo1}/done",
+        headers={"X-CSRF-Token": csrf},
+        follow_redirects=False,
+    )
+    assert r_done.status_code == 303
+    assert len(runtime.db.list_work_orders()) == 1
+    r_clr = client.post("/actions/economy/workorders/clear", headers={"X-CSRF-Token": csrf}, follow_redirects=False)
+    assert r_clr.status_code == 303
+    assert runtime.db.list_work_orders() == []
+
+    # Admin password reset upgrades credential and invalidates old login
+    pilot_user = next(u for u in runtime.db.list_users() if u["username"] == "pilot")
+    r_reset = client.post(
+        f"/actions/users/{pilot_user['id']}/reset-password",
+        headers={"X-CSRF-Token": csrf},
+        data={"new_password": "NewStrongPassword99!"},
+        follow_redirects=False,
+    )
+    assert r_reset.status_code == 303
+    assert runtime.db.authenticate_user("pilot", "PilotPassword123!") is None
+    assert runtime.db.authenticate_user("pilot", "NewStrongPassword99!") is not None
+
+    # Full AppSettings advanced fields roundtrip
+    r_adv = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "llm_fallback_url": "http://127.0.0.1:11435/v1",
+            "llm_temperature": "0.65",
+            "rag_top_k": "9",
+            "voice_wake_words": "penny, colonel",
+            "voice_vad_threshold": "0.6",
+            "voice_silence_ms": "800",
+            "radio_empty_channel_stop_sec": "120",
+            "radio_youtube_seed_ratio": "0.25",
+            "radio_youtube_seed_queries": "space synthwave, ambient sci-fi",
+            "economy_patch_diff_interval_hours": "12",
+            "rights_command_overrides": "patchdiff = dj",
+            "music_save_youtube_to_library": "on",
+            "roast_capture_quotes": "false",
+            "mcp_require_confirmation_for_high_impact": "true",
+        },
+    )
+    assert r_adv.status_code == 200
+    reloaded = runtime.db.get_settings()
+    assert reloaded.llm.fallback_url == "http://127.0.0.1:11435/v1"
+    assert reloaded.llm.temperature == 0.65
+    assert reloaded.rag.top_k == 9
+    assert reloaded.voice.wake_words == ["penny", "colonel"]
+    assert reloaded.voice.vad_threshold == 0.6
+    assert reloaded.voice.silence_ms == 800
+    assert reloaded.radio.empty_channel_stop_sec == 120
+    assert reloaded.radio.youtube_seed_ratio == 0.25
+    assert reloaded.radio.youtube_seed_queries == ["space synthwave", "ambient sci-fi"]
+    assert reloaded.economy.patch_diff_interval_hours == 12.0
+    assert reloaded.rights.command_overrides["patchdiff"].min_role == "dj"
+    assert reloaded.music.save_youtube_to_library is True
+    assert reloaded.roast.capture_quotes is False
+    assert reloaded.mcp.require_confirmation_for_high_impact is True
     runtime.db.close()
 
 
