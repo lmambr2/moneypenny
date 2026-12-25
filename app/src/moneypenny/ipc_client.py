@@ -526,3 +526,30 @@ class MediaIpcClient:
             }
         )
         return ok, msg
+
+    async def set_nickname(self, nickname: str) -> bool:
+        clean = nickname.strip()[:30]
+        if not clean:
+            return False
+        return await self.send_cmd({"cmd": "set_nickname", "nickname": clean})
+
+    async def set_whisper_target(
+        self,
+        *,
+        channels: list[int] | None = None,
+        clients: list[int] | None = None,
+        server_group_id: int | None = None,
+        all_clients: bool = False,
+    ) -> bool:
+        return await self.send_cmd(
+            {
+                "cmd": "set_whisper_target",
+                "channels": [int(c) for c in (channels or []) if int(c) > 0],
+                "clients": [int(c) for c in (clients or []) if int(c) > 0],
+                "server_group_id": int(server_group_id) if server_group_id else None,
+                "all_clients": bool(all_clients),
+            }
+        )
+
+    async def clear_whisper_target(self) -> bool:
+        return await self.set_whisper_target()

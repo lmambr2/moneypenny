@@ -24,15 +24,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
 
 from moneypenny.config import MusicSettings
-
-if TYPE_CHECKING:
-    from moneypenny.music import Track
+from moneypenny.music import Track, is_safe_public_url_async, resolve_youtube
 
 log = logging.getLogger(__name__)
 
@@ -419,7 +417,6 @@ class TidalBridge:
         return None
 
     async def _validate_stream_url(self, stream_url: str) -> bool:
-        from moneypenny.music import is_safe_public_url_async
 
         cfg = self._get_music_settings()
         return await is_safe_public_url_async(
@@ -447,7 +444,6 @@ class TidalBridge:
         return {"configured": True, "reachable": False, "logged_in": False, "url": base}
 
     async def _resolve_track_external(self, uri: str, *, requested_by: str = "") -> tuple[Track, str] | None:
-        from moneypenny.music import Track
 
         base = self.effective_bridge_url()
         if not base:
@@ -486,7 +482,6 @@ class TidalBridge:
         requested_by: str = "",
         limit: int = 50,
     ) -> list[Track]:
-        from moneypenny.music import Track
 
         base = self.effective_bridge_url()
         if not base:
@@ -616,7 +611,6 @@ class TidalBridge:
         requested_by: str = "",
         allow_youtube_fallback: bool = True,
     ) -> Track | None:
-        from moneypenny.music import Track, resolve_youtube
 
         raw = _unwrap_ref(ref)
         parsed = parse_tidal_ref(raw)
@@ -677,7 +671,6 @@ class TidalBridge:
         requested_by: str = "",
         limit: int = 50,
     ) -> list[Track]:
-        from moneypenny.music import Track
 
         raw = _unwrap_ref(ref)
         parsed = parse_tidal_ref(raw)
@@ -711,7 +704,6 @@ class TidalBridge:
         ]
 
     async def search_tracks(self, query: str, *, requested_by: str = "", limit: int = 5) -> list[Track]:
-        from moneypenny.music import Track
 
         q = query.strip()
         if not q:
@@ -737,7 +729,6 @@ class TidalBridge:
         ]
 
     async def resolve_playback_url(self, track: Track) -> str | None:
-        from moneypenny.music import resolve_youtube
 
         tid = ""
         if track.track_key.startswith("tidal:"):

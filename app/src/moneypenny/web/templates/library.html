@@ -20,13 +20,19 @@
   </div>
 
   <table>
-    <thead><tr><th>Title</th><th>Artist</th><th>Genre</th><th>Actions</th></tr></thead>
+    <thead><tr><th>Title</th><th>Artist</th><th>Genre / Tags</th><th>Actions</th></tr></thead>
     <tbody>
       {% for t in tracks %}
+      {% set tg = track_tags.get(t.track_key) or {} %}
       <tr>
         <td>{{ t.title }}</td>
         <td class="muted">{{ t.artist }}</td>
-        <td class="muted">{{ t.genre or '—' }}</td>
+        <td class="muted">
+          {{ tg.genre or t.genre or '—' }}
+          {% if tg.bpm %} · {{ tg.bpm }} BPM{% endif %}
+          {% if tg.musical_key %} · {{ tg.musical_key }}{% endif %}
+          {% if tg.bumper %} <span class="badge">Bumper</span>{% endif %}
+        </td>
         <td class="row">
           <form hx-post="/actions/command" hx-target="#lib-flash" hx-swap="innerHTML" style="margin:0">
             <input type="hidden" name="command" value="!play {{ t.track_key }}">
@@ -43,6 +49,56 @@
       {% endfor %}
     </tbody>
   </table>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>YouTube Search &amp; Save</h2>
+    <form hx-post="/actions/library/youtube-search" hx-target="#yt-results" class="row" style="margin-bottom:0.75rem">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input name="query" placeholder="Search YouTube tracks..." required style="flex:1">
+      <button type="submit" class="primary">Search</button>
+    </form>
+    <div id="yt-results"></div>
+    {% if yt_saved %}
+    <h3 style="margin-top:0.9rem">Saved Offline ({{ yt_saved | length }})</h3>
+    <ul class="log-list">
+      {% for item in yt_saved[:8] %}
+      <li><strong>{{ item.title }}</strong> <span class="muted">({{ item.video_id }})</span></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    <h3 style="margin-top:1rem">Tidal HiFi Search</h3>
+    <form hx-post="/actions/library/tidal-search" hx-target="#tidal-results" class="row" style="margin-bottom:0.75rem">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input name="query" placeholder="Search Tidal lossless catalog..." required style="flex:1">
+      <button type="submit">Search Tidal</button>
+    </form>
+    <div id="tidal-results"></div>
+  </div>
+
+  <div class="card">
+    <h2>Track Tag Editor</h2>
+    <p class="muted">Edit genre, mood, BPM, Camelot/musical key, or mark a track as an audio radio bumper jingle.</p>
+    <form hx-post="/actions/library/tags" hx-target="#tag-flash" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input name="track_key" list="track-key-list" placeholder="local:folder/track.opus" required>
+      <datalist id="track-key-list">
+        {% for t in tracks %}
+        <option value="{{ t.track_key }}">{{ t.title }}</option>
+        {% endfor %}
+      </datalist>
+      <div class="grid">
+        <input name="genre" placeholder="Genre">
+        <input name="mood" placeholder="Mood">
+        <input name="bpm" type="number" min="30" max="300" placeholder="BPM">
+        <input name="musical_key" placeholder="Key (e.g. 8A or A minor)">
+      </div>
+      <label class="row"><input type="checkbox" name="bumper" style="width:auto"> Mark as Radio Audio Bumper Jingle</label>
+      <button type="submit" class="primary" style="width:fit-content">Save Tags</button>
+    </form>
+    <div id="tag-flash" style="margin-top:0.5rem"></div>
+  </div>
 </div>
 
 <div class="grid">
@@ -107,15 +163,24 @@
   <div class="card">
     <h2>Playback Blacklist</h2>
     <table>
-      <thead><tr><th>Track</th><th>Reason</th></tr></thead>
+      <thead><tr><th>Track</th><th>Reason</th>{% if user.role == 'admin' %}<th>Action</th>{% endif %}</tr></thead>
       <tbody>
         {% for b in blacklist %}
         <tr>
           <td>{{ b.name or b.track_key }}</td>
           <td class="muted">{{ b.reason }}</td>
+          {% if user.role == 'admin' %}
+          <td>
+            <form method="post" action="/actions/blacklist/remove" style="margin:0">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="track_key" value="{{ b.track_key }}">
+              <button type="submit">Unblock</button>
+            </form>
+          </td>
+          {% endif %}
         </tr>
         {% else %}
-        <tr><td colspan="2" class="muted">No blacklisted tracks.</td></tr>
+        <tr><td colspan="{{ 3 if user.role == 'admin' else 2 }}" class="muted">No blacklisted tracks.</td></tr>
         {% endfor %}
       </tbody>
     </table>

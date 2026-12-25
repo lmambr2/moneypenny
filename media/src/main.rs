@@ -32,7 +32,7 @@ use moneypenny_media::player::ffmpeg::clamp_music_opus_bitrate_kbps;
 use moneypenny_media::player::{MediaEngine, PlayerEvent};
 use moneypenny_media::ts::{
     CODEC_OPUS_MUSIC, LiveSession, OpusPacket, Target, TsConnectConfig, TsEvent, TsSession,
-    TsSessionExt, reconnect_delay_ms,
+    TsSessionExt, WhisperSpec, reconnect_delay_ms,
 };
 
 #[derive(Parser, Debug)]
@@ -953,6 +953,42 @@ async fn dispatch_command(
         }
         IpcCommand::SetAudioTee { enabled } => {
             tee_enabled.store(enabled, Ordering::SeqCst);
+        }
+        IpcCommand::SetNickname { nickname } => {
+            if let Some(ts) = session
+                && let Err(e) = ts.set_nickname(&nickname).await
+            {
+                send_event(
+                    ctrl_tx,
+                    &IpcEvent::Error {
+                        message: format!("set_nickname failed: {e}"),
+                    },
+                );
+            }
+        }
+        IpcCommand::SetWhisperTarget {
+            channels,
+            clients,
+            server_group_id,
+            all_clients,
+        } => {
+            if let Some(ts) = session {
+                let spec = WhisperSpec {
+                    channels,
+                    clients,
+                    server_group_id,
+                    all_clients,
+                };
+                let target = if spec.is_empty() { None } else { Some(spec) };
+                if let Err(e) = ts.set_whisper_target(target).await {
+                    send_event(
+                        ctrl_tx,
+                        &IpcEvent::Error {
+                            message: format!("set_whisper_target failed: {e}"),
+                        },
+                    );
+                }
+            }
         }
     }
 }

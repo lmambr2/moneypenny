@@ -75,13 +75,15 @@ def _install_fake_tidalapi(
             return f"https://1.1.1.1/tidal/{self.id}.flac"
 
         def get_stream(self) -> Any:
+            tid = self.id
+
             class FakeStream:
-                def get_stream_manifest(self_inner) -> Any:
+                def get_stream_manifest(self) -> Any:
                     if manifest_impl is not None:
-                        return manifest_impl(self.id, state["sessions"][-1])
+                        return manifest_impl(tid, state["sessions"][-1])
                     return types.SimpleNamespace(
                         is_encrypted=False,
-                        get_urls=lambda: [f"https://1.1.1.1/manifest/{self.id}.flac"],
+                        get_urls=lambda: [f"https://1.1.1.1/manifest/{tid}.flac"],
                     )
 
             return FakeStream()

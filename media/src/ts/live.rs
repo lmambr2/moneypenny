@@ -71,6 +71,7 @@ pub struct LiveSession {
     config: TsConnectConfig,
     query: Option<QueryClient>,
     closing: AtomicBool,
+    whisper_target: Arc<std::sync::Mutex<Option<tsclient_rs::WhisperTarget>>>,
 }
 
 fn clear_connection_atomics(
@@ -99,6 +100,7 @@ impl LiveSession {
             config,
             query,
             closing: AtomicBool::new(false),
+            whisper_target: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -233,7 +235,9 @@ impl LiveSession {
             let session_connected = Arc::clone(&self.connected);
             let self_clid = Arc::clone(&self.client_id);
             let self_cid = Arc::clone(&self.channel_id);
+            let whisper_target = Arc::clone(&self.whisper_target);
             client.on_disconnected(Arc::new(move |ev| {
+                *whisper_target.lock().expect("whisper") = None;
                 clear_connection_atomics(&session_connected, &self_clid, &self_cid);
                 let reason = format!("{ev:?}");
                 let _ = tx.send(TsEvent::Disconnected { reason });
@@ -272,6 +276,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
+        *self.whisper_target.lock().expect("whisper") = None;
         clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
         self.connect().await
     }
@@ -281,6 +286,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
+        *self.whisper_target.lock().expect("whisper") = None;
         clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
     }
 
@@ -898,7 +904,12 @@ impl TsSession for LiveSession {
 
     async fn send_opus(&self, pkt: OpusPacket) -> Result<()> {
         let client = self.client_arc().await.ok_or(TsError::NotConnected)?;
-        client.send_voice(pkt.data, voice_codec(pkt.codec));
+        let whisper = self.whisper_target.lock().expect("whisper").clone();
+        if let Some(target) = whisper {
+            client.send_voice_whisper(pkt.data, voice_codec(pkt.codec), &target);
+        } else {
+            client.send_voice(pkt.data, voice_codec(pkt.codec));
+        }
         Ok(())
     }
 
@@ -907,7 +918,12 @@ impl TsSession for LiveSession {
         let Some(client) = client else {
             return Err(TsError::NotConnected);
         };
-        client.send_voice(pkt.data, voice_codec(pkt.codec));
+        let whisper = self.whisper_target.lock().expect("whisper").clone();
+        if let Some(target) = whisper {
+            client.send_voice_whisper(pkt.data, voice_codec(pkt.codec), &target);
+        } else {
+            client.send_voice(pkt.data, voice_codec(pkt.codec));
+        }
         Ok(())
     }
 }
@@ -917,6 +933,70 @@ fn voice_codec(codec: u8) -> i32 {
         i32::from(CODEC_OPUS_MUSIC)
     } else {
         i32::from(codec)
+    }
+}
+
+impl LiveSession {
+    pub async fn set_nickname(&self, nickname: &str) -> Result<()> {
+        let truncated: String = nickname.trim().chars().take(30).collect();
+        if truncated.is_empty() {
+            return Ok(());
+        }
+        if let Some(c) = self.client_arc().await {
+            let esc = tsclient_rs::escape(&truncated).0;
+            let cmd = format!("clientupdate client_nickname={esc}");
+            if c.exec_command(&cmd, 3000).await.is_ok() {
+                return Ok(());
+            }
+        }
+        if let Some(q) = self.query() {
+            return q
+                .client_update(&serde_json::json!({ "client_nickname": truncated }))
+                .await
+                .map_err(TsError::Message);
+        }
+        Ok(())
+    }
+
+    pub async fn set_whisper_target(&self, target: Option<crate::ts::WhisperSpec>) -> Result<()> {
+        let converted = target.filter(|s| !s.is_empty()).map(|s| {
+            if s.all_clients {
+                tsclient_rs::WhisperTarget {
+                    group: Some((3, 0, 0)),
+                    ..Default::default()
+                }
+            } else if let Some(sgid) = s.server_group_id {
+                tsclient_rs::WhisperTarget {
+                    group: Some((0, 0, sgid)),
+                    ..Default::default()
+                }
+            } else {
+                tsclient_rs::WhisperTarget {
+                    channels: s.channels,
+                    clients: s
+                        .clients
+                        .into_iter()
+                        .filter_map(|id| u16::try_from(id).ok())
+                        .collect(),
+                    group: None,
+                }
+            }
+        });
+        let prev = {
+            let mut slot = self.whisper_target.lock().expect("whisper");
+            std::mem::replace(&mut *slot, converted)
+        };
+        if let Some(prev_target) = prev
+            && self.whisper_target.lock().expect("whisper").is_none()
+            && let Some(c) = self.client_arc().await
+        {
+            c.send_voice_whisper(
+                Vec::new(),
+                i32::from(crate::ts::CODEC_OPUS_VOICE),
+                &prev_target,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -964,6 +1044,12 @@ impl crate::ts::TsSessionExt for LiveSession {
             })
         };
         query.client_update(&body).await.map_err(TsError::Message)
+    }
+    async fn set_nickname(&self, nickname: &str) -> Result<()> {
+        LiveSession::set_nickname(self, nickname).await
+    }
+    async fn set_whisper_target(&self, target: Option<crate::ts::WhisperSpec>) -> Result<()> {
+        LiveSession::set_whisper_target(self, target).await
     }
 }
 

@@ -171,7 +171,7 @@
         <div>
           <label>Tidal HiFi Quality</label>
           <select name="music_tidal_quality">
-            {% for opt in ['LOSSLESS', 'HIGH', 'LOW', 'HI_RES_LOSSLESS'] %}
+            {% for opt in ['LOW', 'HIGH', 'LOSSLESS', 'HI_RES_LOSSLESS'] %}
             <option value="{{ opt }}" {{ 'selected' if cfg.music.tidal_quality == opt else '' }}>{{ opt }}</option>
             {% endfor %}
           </select>
@@ -204,6 +204,8 @@
           <label>Radio Bumper Topics (comma-separated, blank to clear)</label>
           <input name="radio_bumper_topics" value="{{ cfg.radio.bumper_topics | join(', ') }}">
         </div>
+      </div>
+
       <h3>Roast Style</h3>
       <div class="grid">
         <div>
@@ -215,6 +217,49 @@
         <label>Roast Style Prompt</label>
         <textarea name="roast_style_prompt" rows="2">{{ cfg.roast.style_prompt }}</textarea>
       </div>
+
+      <details style="margin-top:0.75rem">
+        <summary style="cursor:pointer;font-weight:600">Advanced Settings (LLM Fallbacks, RAG, Voice VAD, Radio Seeding, Economy APIs)</summary>
+        <div class="grid" style="margin-top:0.75rem">
+          <div><label>LLM Fallback URL</label><input name="llm_fallback_url" value="{{ cfg.llm.fallback_url }}"></div>
+          <div><label>LLM Fallback Model</label><input name="llm_fallback_model" value="{{ cfg.llm.fallback_model }}"></div>
+          <div><label>Analyst URL</label><input name="llm_analyst_url" value="{{ cfg.llm.analyst_url }}"></div>
+          <div><label>Rerank Model</label><input name="llm_rerank_model" value="{{ cfg.llm.rerank_model }}"></div>
+          <div><label>LLM Temperature</label><input name="llm_temperature" type="number" step="0.05" min="0" max="2" value="{{ cfg.llm.temperature }}"></div>
+          <div><label>Chat History TTL (hrs)</label><input name="llm_history_ttl_hours" type="number" step="0.25" min="0.25" max="72" value="{{ cfg.llm.history_ttl_hours }}"></div>
+          <div><label>RAG Top-K</label><input name="rag_top_k" type="number" min="1" max="25" value="{{ cfg.rag.top_k }}"></div>
+          <div><label>RAG Chunk Max Chars</label><input name="rag_chunk_max_chars" type="number" min="200" max="4000" value="{{ cfg.rag.chunk_max_chars }}"></div>
+          <div><label>RAG RRF K</label><input name="rag_rrf_k" type="number" min="1" max="200" value="{{ cfg.rag.rrf_k }}"></div>
+          <div><label>RAG Default Classification</label><input name="rag_default_classification" value="{{ cfg.rag.default_classification }}"></div>
+          <div><label>Voice Wake Words (CSV)</label><input name="voice_wake_words" value="{{ cfg.voice.wake_words | join(', ') }}"></div>
+          <div><label>Piper Model Path</label><input name="voice_piper_model_path" value="{{ cfg.voice.piper_model_path }}"></div>
+          <div><label>Silero VAD Path</label><input name="voice_silero_vad_path" value="{{ cfg.voice.silero_vad_path }}"></div>
+          <div><label>VAD Threshold</label><input name="voice_vad_threshold" type="number" step="0.05" min="0.05" max="0.95" value="{{ cfg.voice.vad_threshold }}"></div>
+          <div><label>VAD Silence (ms)</label><input name="voice_silence_ms" type="number" min="200" max="3000" value="{{ cfg.voice.silence_ms }}"></div>
+          <div><label>Radio Bumper Every N Tracks</label><input name="radio_bumper_every_n_tracks" type="number" min="1" max="20" value="{{ cfg.radio.bumper_every_n_tracks }}"></div>
+          <div><label>Radio Min Artist Repeat</label><input name="radio_min_artist_repeat_tracks" type="number" min="0" max="50" value="{{ cfg.radio.min_artist_repeat_tracks }}"></div>
+          <div><label>Radio Empty-Channel Pause (sec, -1 off)</label><input name="radio_empty_channel_stop_sec" type="number" min="-1" max="3600" value="{{ cfg.radio.empty_channel_stop_sec }}"></div>
+          <div><label>Radio YouTube Seed Ratio (0–1)</label><input name="radio_youtube_seed_ratio" type="number" step="0.05" min="0" max="1" value="{{ cfg.radio.youtube_seed_ratio }}"></div>
+          <div><label>Radio YouTube Seed Queries (CSV)</label><input name="radio_youtube_seed_queries" value="{{ cfg.radio.youtube_seed_queries | join(', ') }}"></div>
+          <div><label>HUD Min Interval (sec)</label><input name="hud_min_interval_sec" type="number" step="0.5" min="2" max="300" value="{{ cfg.hud.min_interval_sec }}"></div>
+          <div><label>UEX Base URL</label><input name="economy_uex_base_url" value="{{ cfg.economy.uex_base_url }}"></div>
+          <div><label>sc-trade.tools Base URL</label><input name="economy_sc_trade_base_url" value="{{ cfg.economy.sc_trade_base_url }}"></div>
+          <div><label>SC Wiki Base URL</label><input name="economy_sc_wiki_base_url" value="{{ cfg.economy.sc_wiki_base_url }}"></div>
+          <div><label>Economy Cache TTL (min)</label><input name="economy_cache_ttl_minutes" type="number" min="5" max="1440" value="{{ cfg.economy.cache_ttl_minutes }}"></div>
+          <div><label>Ship List Filename</label><input name="economy_ship_list_filename" value="{{ cfg.economy.ship_list_filename }}"></div>
+          <div><label>Patch Diff Interval (hrs, 0 off)</label><input name="economy_patch_diff_interval_hours" type="number" step="1" min="0" max="720" value="{{ cfg.economy.patch_diff_interval_hours }}"></div>
+        </div>
+        <div class="row" style="gap:1.1rem;margin-top:0.75rem;flex-wrap:wrap">
+          <label class="row"><input type="checkbox" name="rag_enabled" {{ 'checked' if cfg.rag.enabled else '' }} style="width:auto"> RAG Enabled</label>
+          <label class="row"><input type="checkbox" name="rag_auto_watch_file_drop" {{ 'checked' if cfg.rag.auto_watch_file_drop else '' }} style="width:auto"> Watch File-Drop</label>
+          <label class="row"><input type="checkbox" name="voice_reply_in_voice" {{ 'checked' if cfg.voice.reply_in_voice else '' }} style="width:auto"> Reply in Voice</label>
+          <label class="row"><input type="checkbox" name="music_save_youtube_to_library" {{ 'checked' if cfg.music.save_youtube_to_library else '' }} style="width:auto"> Auto-Save YouTube</label>
+          <label class="row"><input type="checkbox" name="radio_dead_air_fill" {{ 'checked' if cfg.radio.dead_air_fill else '' }} style="width:auto"> Radio Dead-Air Fill</label>
+          <label class="row"><input type="checkbox" name="economy_enabled" {{ 'checked' if cfg.economy.enabled else '' }} style="width:auto"> Economy Enabled</label>
+          <label class="row"><input type="checkbox" name="roast_capture_quotes" {{ 'checked' if cfg.roast.capture_quotes else '' }} style="width:auto"> Capture Roast Quotes</label>
+          <label class="row"><input type="checkbox" name="mcp_require_confirmation_for_high_impact" {{ 'checked' if cfg.mcp.require_confirmation_for_high_impact else '' }} style="width:auto"> MCP High-Impact Confirm</label>
+        </div>
+      </details>
 
       <input type="hidden" name="radio_enabled_present" value="1">
       <div class="row" style="gap:1.1rem;margin-top:0.5rem;flex-wrap:wrap">
@@ -294,6 +339,10 @@
         <textarea name="rights_command_overrides" rows="3" placeholder="kick = admin | 8&#10;moveclient = analyst | 8, 9">{{ command_overrides_text }}</textarea>
       </div>
       <label class="row"><input type="checkbox" name="rights_default_deny" {{ 'checked' if cfg.rights.default_deny else '' }} style="width:auto"> Enforce Default-Deny Rank Gating</label>
+      <div>
+        <label>Per-Command Role Overrides (one <code>command = guest|member|dj|analyst|admin</code> per line)</label>
+        <textarea name="rights_command_overrides" rows="3" placeholder="play = member&#10;patchdiff = dj">{{ command_overrides_text }}</textarea>
+      </div>
       {% if is_admin %}
       <button type="submit" class="primary" style="width:fit-content">Save Rights Policy</button>
       {% endif %}
@@ -314,6 +363,25 @@
         {% endfor %}
       </tbody>
     </table>
+    <div style="border-top:1px solid var(--border, #2a2f3a);margin-top:1rem;padding-top:1rem">
+      <h3>Tidal HiFi OAuth Session</h3>
+      <p class="muted">
+        Status: <span class="badge {{ 'ok' if tidal_status.logged_in else 'warn' }}">{{ 'Connected' if tidal_status.logged_in else 'Not connected' }}</span>
+        · Session file (0600): <code>{{ 'present' if tidal_status.session_file_present else 'absent' }}</code>
+        · Quality: <code>{{ tidal_status.quality }}</code>
+        {% if tidal_status.country_code %} · Region: <code>{{ tidal_status.country_code }}</code>{% endif %}
+      </p>
+      {% if tidal_status.pending_login_url %}
+      <p class="flash">Pending login: <a href="{{ tidal_status.pending_login_url }}" target="_blank" rel="noopener noreferrer">{{ tidal_status.pending_login_url }}</a> (code: <code>{{ tidal_status.pending_user_code }}</code>)</p>
+      {% endif %}
+      {% if is_admin %}
+      <div class="row" style="gap:0.5rem;flex-wrap:wrap">
+        <button hx-post="/actions/tidal/login" hx-target="#tidal-auth-flash" class="primary">Connect Tidal (Device Link)</button>
+        <button hx-post="/actions/tidal/logout" hx-target="#tidal-auth-flash">Disconnect</button>
+      </div>
+      <div id="tidal-auth-flash" style="margin-top:0.5rem"></div>
+      {% endif %}
+    </div>
   </div>
 
   {% if is_admin %}
@@ -341,7 +409,12 @@
           <td>{{ u.username }}</td>
           <td><span class="badge">{{ u.role }}</span></td>
           <td class="mono">{{ u.ts_nickname or '—' }}</td>
-          <td>
+          <td class="row" style="gap:0.4rem;flex-wrap:wrap">
+            <form method="post" action="/actions/users/{{ u.id }}/reset-password" class="row" style="margin:0;gap:0.3rem">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input name="new_password" type="password" placeholder="New password" minlength="8" required style="width:140px">
+              <button type="submit">Reset Password</button>
+            </form>
             {% if u.id != user.user_id %}
             <form method="post" action="/actions/users/{{ u.id }}/delete" style="margin:0">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

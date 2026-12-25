@@ -55,4 +55,6 @@ Fetch voice weights with:
    - `./deploy/deploy-server.sh` — builds Rust/Python and restarts `moneypenny-media` + `moneypenny-app` **without** overwriting existing `~/.config/systemd/user/*.service` files or installing containers.
    - `./deploy/deploy-server.sh --app-only` — syncs Python only and restarts `moneypenny-app.service`.
    - `./deploy/deploy-server.sh --install-units` — overwrites base unit files from `deploy/systemd/*.service` templates (drop-ins remain untouched).
+   - `./deploy/deploy-server.sh --with-native-duplex` — installs and starts `moneypenny-duplex.service` (`moneypenny serve-duplex` on `127.0.0.1:8999`).
+   - `./deploy/deploy-server.sh --with-quadlet-duplex` — builds and installs `deploy/quadlets/duplex-s2s.container` on `renderD129`.
 4. Open the loopback-bound Operator Console locally at `http://127.0.0.1:3000` (or forward via SSH from another machine: `ssh -L 3000:127.0.0.1:3000 bigboi`).

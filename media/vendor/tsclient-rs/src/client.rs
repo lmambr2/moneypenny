@@ -804,6 +804,13 @@ impl Client {
         self.handler.lock().unwrap().send_voice_packet(data, codec);
     }
 
+    pub fn send_voice_whisper(&self, data: Vec<u8>, codec: i32, target: &crate::types::WhisperTarget) {
+        self.handler
+            .lock()
+            .unwrap()
+            .send_voice_whisper_packet(data, codec, target);
+    }
+
     // ---- File Transfer --------------------------------------------------------
 
     pub async fn file_transfer_init_upload(
