@@ -380,6 +380,12 @@ def _apply_v1_config(raw: dict[str, Any], settings: AppSettings, report: Migrati
             settings.voice.wake_words = words
     if isinstance(raw.get("radioEnabled"), bool):
         settings.radio.enabled = raw["radioEnabled"]
+    empty_stop = raw.get("emptyChannelStopSeconds", raw.get("empty_channel_stop_seconds"))
+    if isinstance(empty_stop, (int, float)) and not isinstance(empty_stop, bool):
+        settings.radio.empty_channel_stop_sec = max(-1, min(3600, int(empty_stop)))
+    auto_follow_val = raw.get("autoFollowEnabled", raw.get("auto_follow_enabled"))
+    if isinstance(auto_follow_val, bool):
+        settings.auto_follow = auto_follow_val
     if isinstance(raw.get("roastEnabled"), bool):
         settings.roast.enabled = raw["roastEnabled"]
     if isinstance(raw.get("mcpEnabled"), bool):

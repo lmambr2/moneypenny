@@ -385,7 +385,13 @@ async fn run_ts_event_pump(
         match ev {
             TsEvent::Connected => {
                 if app_connected.load(Ordering::Relaxed) {
-                    send_event(&ctrl_tx, &IpcEvent::TsConnected);
+                    send_event(
+                        &ctrl_tx,
+                        &IpcEvent::TsConnected {
+                            ts_client_id: session.client_id(),
+                            ts_channel_id: session.channel_id(),
+                        },
+                    );
                 }
             }
             TsEvent::Disconnected { reason } => {
@@ -701,6 +707,16 @@ async fn dispatch_command(
                 match cid {
                     Some(cid) => {
                         if ts.join_channel(cid).await {
+                            let self_clid = ts.client_id();
+                            if self_clid > 0 {
+                                send_event(
+                                    ctrl_tx,
+                                    &IpcEvent::TsClientMoved {
+                                        client_id: self_clid,
+                                        target_channel_id: cid,
+                                    },
+                                );
+                            }
                             Ok(None)
                         } else {
                             Err(format!("Failed to join channel #{cid}."))

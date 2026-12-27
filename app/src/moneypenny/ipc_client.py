@@ -235,6 +235,10 @@ class MediaIpcClient:
             self.native_opus = bool(ev.get("native_opus"))
         elif etype == "ts_connected":
             self.ts_connected = True
+            if int(ev.get("ts_client_id") or 0) > 0:
+                self.ts_client_id = int(ev["ts_client_id"])
+            if int(ev.get("ts_channel_id") or 0) > 0:
+                self.ts_channel_id = int(ev["ts_channel_id"])
         elif etype == "ts_disconnected":
             self.ts_connected = False
             self.ts_client_id = 0
@@ -332,7 +336,15 @@ class MediaIpcClient:
         return res is not None and res.get("event") == "pong"
 
     async def get_status(self) -> dict[str, Any] | None:
-        return await self.request({"cmd": "status"}, timeout=3.0)
+        res = await self.request({"cmd": "status"}, timeout=3.0)
+        if res is not None:
+            if "ts_connected" in res:
+                self.ts_connected = bool(res.get("ts_connected"))
+            if "ts_client_id" in res and int(res.get("ts_client_id") or 0) > 0:
+                self.ts_client_id = int(res["ts_client_id"])
+            if "ts_channel_id" in res and int(res.get("ts_channel_id") or 0) > 0:
+                self.ts_channel_id = int(res["ts_channel_id"])
+        return res
 
     async def list_clients(self) -> list[dict[str, Any]]:
         res = await self.request({"cmd": "list_clients"}, timeout=3.0)
@@ -447,6 +459,8 @@ class MediaIpcClient:
         ok, msg, _ = await self._admin_rpc(
             {"cmd": "join_channel", "channel_id": channel_id, "channel_name": channel_name}
         )
+        if ok and channel_id is not None and int(channel_id) > 0:
+            self.ts_channel_id = int(channel_id)
         return ok, msg
 
     async def move_client_rpc(self, client_id: int, channel_id: int) -> tuple[bool, str]:

@@ -223,7 +223,7 @@ class RadioSettings(BaseModel):
     llm_bumpers: bool = True
     active_profile: str = ""
     profiles: dict[str, RadioProfile] = Field(default_factory=_default_radio_profiles)
-    empty_channel_stop_sec: int = Field(default=-1, ge=-1, le=3600)
+    empty_channel_stop_sec: int = Field(default=10, ge=-1, le=3600)
     youtube_seed_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     youtube_seed_queries: list[str] = Field(default_factory=list)
 
@@ -294,7 +294,7 @@ class ValheimSettings(BaseModel):
 class AppSettings(BaseModel):
     bot_nickname: str = "Moneypenny"
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
-    auto_follow: bool = False
+    auto_follow: bool = True
     idle_channel: str = ""
     music: MusicSettings = Field(default_factory=MusicSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)

@@ -222,7 +222,12 @@ pub enum IpcEvent {
         error: Option<String>,
         bans: Vec<BanInfo>,
     },
-    TsConnected,
+    TsConnected {
+        #[serde(default)]
+        ts_client_id: i32,
+        #[serde(default)]
+        ts_channel_id: u64,
+    },
     TsDisconnected {
         reason: String,
     },

@@ -1010,6 +1010,14 @@ def _extract_playable_tidal_url(track_obj: Any) -> str | None:
     return None
 
 
+def _import_tidalapi() -> Any | None:
+    try:
+        import tidalapi  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return tidalapi
+
+
 def _new_tidal_session(tidalapi_mod: Any, q_enum: Any) -> Any:
     cfg_cls = getattr(tidalapi_mod, "Config", None)
     sess = tidalapi_mod.Session(cfg_cls(quality=q_enum)) if cfg_cls is not None else tidalapi_mod.Session()
@@ -1182,7 +1190,9 @@ class TidalSessionManager:
         tidal_refresh_token: str = "",
         quality: str = "LOSSLESS",
     ) -> Any | None:
-        import tidalapi  # type: ignore[import-untyped]
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
+            return None
 
         q_enum = _resolve_quality_enum(tidalapi, quality)
         with self._lock:
@@ -1262,7 +1272,9 @@ class TidalSessionManager:
     def _start_login_sync(self, quality: str = "LOSSLESS") -> tuple[dict[str, Any], Any]:
         import concurrent.futures
 
-        import tidalapi  # type: ignore[import-untyped]
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
+            raise RuntimeError("tidalapi is not installed")
 
         q_enum = _resolve_quality_enum(tidalapi, quality)
         sess = _new_tidal_session(tidalapi, q_enum)
@@ -1487,7 +1499,9 @@ class TidalSessionManager:
         tidal_refresh_token: str,
         quality: str,
     ) -> str | None:
-        import tidalapi  # type: ignore[import-untyped]
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
+            return None
 
         sess = self._ensure_session_sync(tidal_token, tidal_refresh_token, quality)
         if sess is None:
@@ -1651,7 +1665,9 @@ class TidalSessionManager:
         quality: str,
         limit: int,
     ) -> list[Track]:
-        import tidalapi  # type: ignore[import-untyped]
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
+            return []
 
         clean_q = query.strip()
         if not clean_q:

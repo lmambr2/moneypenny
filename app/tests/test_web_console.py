@@ -95,7 +95,17 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
     assert r_cmd.status_code == 200
     assert "Quantanium" in r_cmd.text
 
-    # Settings & Diagnostics pages NEVER leak secret values
+    # Settings & Diagnostics pages NEVER leak secret values (even without optional `tidalapi` extra)
+    import sys
+
+    import pytest
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "tidalapi", None)
+        diag_no_tidal = client.get("/diagnostics")
+        assert diag_no_tidal.status_code == 200
+        assert "SUPER_SECRET_TIDAL_TOKEN" not in diag_no_tidal.text
+
     for page in ("/settings", "/diagnostics", "/library", "/radio", "/doctrine", "/economy"):
         resp = client.get(page)
         assert resp.status_code == 200, f"{page} returned {resp.status_code}"

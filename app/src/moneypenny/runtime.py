@@ -53,7 +53,7 @@ from moneypenny.ocr_ingest import (
     VisionOcrConfig,
     VisionOcrRunner,
 )
-from moneypenny.ops import OpsScribe, TsHudSynchronizer, pick_autofollow_target
+from moneypenny.ops import OpsScribe, TsHudSynchronizer, is_afk_channel_name, pick_autofollow_target
 from moneypenny.radio import RadioDirector
 from moneypenny.rag import (
     DoctrineStore,
@@ -330,6 +330,8 @@ class AppRuntime:
         self._announced_track_key = ""
         self._last_synced_nickname = ""
         self._radio_paused_alone = False
+        self._alone_last_track: Track | None = None
+        self._user_stopped_radio = False
         self._alone_stop_task: asyncio.Task[None] | None = None
         self._library_ready = False
         self._radio_pending = False
@@ -497,9 +499,11 @@ class AppRuntime:
             with contextlib.suppress(RuntimeError):
                 asyncio.get_running_loop().create_task(self._sync_bot_nickname())
         if new_settings.radio.empty_channel_stop_sec < 0 and self._alone_stop_task is not None:
-            self._alone_stop_task.cancel()
-            self._alone_stop_task = None
+            self._cancel_alone_stop_task()
             self._radio_paused_alone = False
+        elif self.ipc.connected and self.ipc.ts_connected:
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self._reconcile_ts_presence())
         self._schedule_hud_sync()
         self.events.publish("activity", {"kind": "settings", "msg": f"Settings updated (v{version})"})
         return version
@@ -514,8 +518,8 @@ class AppRuntime:
         await asyncio.to_thread(self.library.sync_tags_to_db, self.db)
         self._library_ready = True
         if (self._radio_pending or self.radio.enabled) and self.music.current is None:
-            self._radio_pending = False
-            await self.radio.on_player_idle()
+            await self._fill_radio_when_ready()
+        self._bg_tasks.append(asyncio.create_task(self._presence_reconcile_loop(), name="presence-reconcile"))
         if self.settings.rag.auto_watch_file_drop and self.paths.ts_files_dir:
             self._bg_tasks.append(asyncio.create_task(self._file_drop_loop(), name="file-drop"))
         if self.settings.economy.enabled and self.settings.economy.patch_diff_interval_hours > 0:
@@ -609,11 +613,21 @@ class AppRuntime:
             created_by="ts_drop",
         )
 
-    async def _fill_radio_when_ready(self) -> None:
+    async def _fill_radio_when_ready(self, *, bypass_gate: bool = False) -> None:
         if not self._library_ready:
             self._radio_pending = True
             return
         self._radio_pending = False
+        if (
+            not bypass_gate
+            and self.settings.radio.empty_channel_stop_sec >= 0
+            and self.ipc.connected
+            and self.ipc.ts_connected
+        ):
+            _, _, _, _, own_humans, non_afk = await self._gather_ts_presence()
+            if not own_humans and not non_afk:
+                self._radio_paused_alone = True
+                return
         await self.radio.on_player_idle()
 
     def _track_from_playback(self, playback: dict[str, Any]) -> Track | None:
@@ -710,16 +724,91 @@ class AppRuntime:
                 )
             )
 
-    async def _maybe_autofollow(self) -> None:
-        if not (self.settings.auto_follow or self.settings.idle_channel.strip()):
-            return
-        if not self.ipc.connected or not self.ipc.ts_connected:
-            return
-        clients = await self.ipc.list_clients()
+    def _cancel_alone_stop_task(self) -> None:
+        if self._alone_stop_task is not None:
+            self._alone_stop_task.cancel()
+            self._alone_stop_task = None
+
+    def _clear_alone_and_manual_stop(self) -> None:
+        self._cancel_alone_stop_task()
+        self._radio_paused_alone = False
+        self._user_stopped_radio = False
+        self._alone_last_track = None
+
+    async def _gather_ts_presence(
+        self,
+        *,
+        clients: list[dict[str, Any]] | None = None,
+        channels: list[dict[str, Any]] | None = None,
+        own_cid_override: int | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], int, list[dict[str, Any]], list[dict[str, Any]]]:
+        if (
+            (self.ipc.ts_client_id <= 0 or self.ipc.ts_channel_id <= 0)
+            and own_cid_override is None
+            and hasattr(self.ipc, "get_status")
+        ):
+            st = await self.ipc.get_status()
+            if isinstance(st, dict):
+                if int(st.get("ts_client_id") or 0) > 0:
+                    self.ipc.ts_client_id = int(st["ts_client_id"])
+                if int(st.get("ts_channel_id") or 0) > 0:
+                    self.ipc.ts_channel_id = int(st["ts_channel_id"])
+        if clients is None:
+            clients = await self.ipc.list_clients()
+        if channels is None:
+            channels = await self.ipc.list_channels()
         for c in clients:
             if c.get("id") and c.get("nickname"):
                 self._speaker_names[int(c["id"])] = str(c["nickname"])
-        channels = await self.ipc.list_channels()
+        afk_cids = {int(ch.get("id", 0)) for ch in channels if is_afk_channel_name(str(ch.get("name") or ""))}
+        if own_cid_override is not None and own_cid_override > 0:
+            own_cid = own_cid_override
+        else:
+            own_cid = self.ipc.ts_channel_id
+            if self.ipc.ts_client_id > 0:
+                for c in clients:
+                    if int(c.get("id", 0)) == self.ipc.ts_client_id and int(c.get("channel_id", 0)) > 0:
+                        own_cid = int(c["channel_id"])
+                        self.ipc.ts_channel_id = own_cid
+                        break
+        active_own_humans = (
+            [
+                c
+                for c in clients
+                if int(c.get("client_type", 0)) == 0
+                and int(c.get("id", 0)) != self.ipc.ts_client_id
+                and int(c.get("channel_id", 0)) == own_cid
+            ]
+            if own_cid > 0 and own_cid not in afk_cids
+            else []
+        )
+        non_afk_humans = [
+            c
+            for c in clients
+            if int(c.get("client_type", 0)) == 0
+            and int(c.get("id", 0)) != self.ipc.ts_client_id
+            and int(c.get("channel_id", 0)) > 0
+            and int(c.get("channel_id", 0)) not in afk_cids
+        ]
+        return clients, channels, afk_cids, own_cid, active_own_humans, non_afk_humans
+
+    async def _maybe_autofollow(
+        self,
+        *,
+        clients: list[dict[str, Any]] | None = None,
+        channels: list[dict[str, Any]] | None = None,
+    ) -> int | None:
+        if not (self.settings.auto_follow or self.settings.idle_channel.strip()):
+            return None
+        if not self.ipc.connected or not self.ipc.ts_connected:
+            return None
+        if clients is None:
+            clients = await self.ipc.list_clients()
+        for c in clients:
+            if c.get("id") and c.get("nickname"):
+                self._speaker_names[int(c["id"])] = str(c["nickname"])
+        if channels is None:
+            channels = await self.ipc.list_channels()
         target_cid, target_name = pick_autofollow_target(
             clients,
             channels,
@@ -729,9 +818,36 @@ class AppRuntime:
             idle_channel=self.settings.idle_channel,
         )
         if target_cid is not None:
-            await self.ipc.join_channel(channel_id=target_cid)
+            if hasattr(self.ipc, "join_channel_rpc"):
+                moved, _ = await self.ipc.join_channel_rpc(channel_id=target_cid)
+            elif hasattr(self.ipc, "join_channel"):
+                moved = await self.ipc.join_channel(channel_id=target_cid)
+            else:
+                moved = False
+            if moved:
+                self.ipc.ts_channel_id = target_cid
+                return target_cid
         elif target_name is not None:
-            await self.ipc.join_channel(channel_name=target_name)
+            if hasattr(self.ipc, "join_channel_rpc"):
+                moved, _ = await self.ipc.join_channel_rpc(channel_name=target_name)
+            elif hasattr(self.ipc, "join_channel"):
+                moved = await self.ipc.join_channel(channel_name=target_name)
+            else:
+                moved = False
+            if moved:
+                match = next(
+                    (
+                        ch
+                        for ch in channels
+                        if str(ch.get("name") or "").strip().lower() == target_name.strip().lower()
+                    ),
+                    None,
+                )
+                if match and int(match.get("id", 0)) > 0:
+                    cid = int(match["id"])
+                    self.ipc.ts_channel_id = cid
+                    return cid
+        return None
 
     async def _sync_bot_nickname(self) -> None:
         nick = self.settings.bot_nickname.strip()[:30]
@@ -742,61 +858,113 @@ class AppRuntime:
         if await self.ipc.set_nickname(nick):
             self._last_synced_nickname = nick
 
-    async def _maybe_radio_presence_gate(self) -> None:
+    async def _maybe_radio_presence_gate(
+        self,
+        *,
+        clients: list[dict[str, Any]] | None = None,
+        channels: list[dict[str, Any]] | None = None,
+        own_cid_override: int | None = None,
+    ) -> None:
         grace = int(self.settings.radio.empty_channel_stop_sec)
         if grace < 0 or not self.ipc.connected or not self.ipc.ts_connected:
             return
-        own_cid = self.ipc.ts_channel_id
+        _clients, _channels, _afk_cids, own_cid, active_own_humans, _non_afk = await self._gather_ts_presence(
+            clients=clients, channels=channels, own_cid_override=own_cid_override
+        )
         if own_cid <= 0:
             return
-        clients = await self.ipc.list_clients()
-        humans = [
-            c
-            for c in clients
-            if int(c.get("client_type", 0)) == 0
-            and int(c.get("id", 0)) != self.ipc.ts_client_id
-            and int(c.get("channel_id", 0)) == own_cid
-        ]
-        if humans:
-            if self._alone_stop_task is not None:
-                self._alone_stop_task.cancel()
-                self._alone_stop_task = None
-            if self._radio_paused_alone:
+        if active_own_humans:
+            self._cancel_alone_stop_task()
+            should_resume = self._radio_paused_alone or (
+                self.radio.enabled
+                and self.music.current is None
+                and not self.music.paused
+                and not self._user_stopped_radio
+            )
+            if should_resume:
+                was_alone = self._radio_paused_alone
                 self._radio_paused_alone = False
                 if self.music.current is not None and self.music.paused:
+                    self._alone_last_track = None
                     await self.music.resume()
-                elif self.radio.enabled and self.music.current is None:
-                    await self.radio.on_player_idle()
+                    self.events.publish(
+                        "activity",
+                        {"kind": "radio", "msg": "Resumed playback — listener joined channel."},
+                    )
+                elif self.music.current is None:
+                    if self.music.queue:
+                        self._alone_last_track = None
+                        await self.music.play_next()
+                    elif self.radio.enabled and not self._user_stopped_radio:
+                        self._alone_last_track = None
+                        await self._fill_radio_when_ready(bypass_gate=True)
+                    elif was_alone and self._alone_last_track is not None:
+                        last = self._alone_last_track
+                        self._alone_last_track = None
+                        await self.music.enqueue(last, play_now=True)
             return
 
-        if self.music.current is None or self.music.paused or self._radio_paused_alone:
+        if self.music.current is None:
+            if self.radio.enabled and not self._user_stopped_radio:
+                self._radio_paused_alone = True
+            return
+        if self.music.paused or self._radio_paused_alone:
             return
         if self._alone_stop_task is not None and not self._alone_stop_task.done():
             return
+
+        async def _pause_for_empty() -> None:
+            self._alone_last_track = self.music.current
+            self._radio_paused_alone = True
+            await self.music.pause()
+            self.events.publish(
+                "activity",
+                {"kind": "radio", "msg": "Paused playback while TeamSpeak channel is empty."},
+            )
 
         async def _pause_later() -> None:
             try:
                 if grace > 0:
                     await asyncio.sleep(grace)
-                if self.music.current is not None and not self.music.paused:
-                    self._radio_paused_alone = True
-                    await self.music.pause()
-                    self.events.publish(
-                        "activity",
-                        {"kind": "radio", "msg": "Paused playback while channel is empty."},
-                    )
+                c_now, ch_now, _afk, _own, own_humans_now, non_afk_now = await self._gather_ts_presence()
+                moved_cid: int | None = None
+                if not own_humans_now and self.settings.auto_follow and non_afk_now:
+                    moved_cid = await self._maybe_autofollow(clients=c_now, channels=ch_now)
+                    if moved_cid is not None:
+                        _, _, _, _, own_humans_now, _ = await self._gather_ts_presence(
+                            clients=c_now, channels=ch_now, own_cid_override=moved_cid
+                        )
+                if not own_humans_now and self.music.current is not None and not self.music.paused:
+                    await _pause_for_empty()
             except asyncio.CancelledError:
                 return
+            finally:
+                self._alone_stop_task = None
 
         if grace == 0:
-            self._radio_paused_alone = True
-            await self.music.pause()
-            self.events.publish(
-                "activity",
-                {"kind": "radio", "msg": "Paused playback while channel is empty."},
-            )
+            await _pause_for_empty()
         else:
             self._alone_stop_task = asyncio.create_task(_pause_later(), name="radio-alone-stop")
+
+    async def _reconcile_ts_presence(self) -> None:
+        if not self.ipc.connected or not self.ipc.ts_connected:
+            return
+        clients = await self.ipc.list_clients()
+        channels = await self.ipc.list_channels()
+        moved_cid = await self._maybe_autofollow(clients=clients, channels=channels)
+        await self._maybe_radio_presence_gate(
+            clients=clients, channels=channels, own_cid_override=moved_cid
+        )
+
+    async def _presence_reconcile_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30.0)
+            try:
+                await self._reconcile_ts_presence()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                log.debug("presence reconcile loop error: %s", exc)
 
     # ── IPC & Voice Event Handling ───────────────────────────────────────────
 
@@ -808,18 +976,29 @@ class AppRuntime:
             await self._adopt_live_playback()
             if self.ipc.ts_connected:
                 await self._sync_bot_nickname()
-                await self._maybe_autofollow()
-                await self._maybe_radio_presence_gate()
+                await self._reconcile_ts_presence()
                 self._schedule_hud_sync()
                 await self._announce_now_playing()
         elif etype == "player_track_ended":
-            await self.music.handle_track_ended(str(ev.get("track_id") or ""))
+            if self._radio_paused_alone:
+                self._alone_last_track = self._alone_last_track or self.music.current
+                self.music.current = None
+                self.music.paused = False
+                await self._on_player_changed()
+            else:
+                await self.music.handle_track_ended(str(ev.get("track_id") or ""))
         elif etype == "player_track_error":
             self.events.publish(
                 "activity",
                 {"kind": "error", "msg": f"Playback error: {ev.get('error')}"},
             )
-            await self.music.handle_track_ended(str(ev.get("track_id") or ""))
+            if self._radio_paused_alone:
+                self._alone_last_track = self._alone_last_track or self.music.current
+                self.music.current = None
+                self.music.paused = False
+                await self._on_player_changed()
+            else:
+                await self.music.handle_track_ended(str(ev.get("track_id") or ""))
         elif etype in ("ts_chat", "ts_poke"):
             invoker_id = int(ev.get("invoker_id", 0))
             invoker_uid = str(ev.get("invoker_uid") or "")
@@ -851,8 +1030,7 @@ class AppRuntime:
         elif etype == "ts_connected":
             self.events.publish("activity", {"kind": etype, "msg": "TeamSpeak session connected"})
             await self._sync_bot_nickname()
-            await self._maybe_autofollow()
-            await self._maybe_radio_presence_gate()
+            await self._reconcile_ts_presence()
             self._schedule_hud_sync()
             await self._announce_now_playing()
         elif etype == "ts_client_enter":
@@ -861,16 +1039,23 @@ class AppRuntime:
             if cid > 0 and nick:
                 self._speaker_names[cid] = nick
             self.events.publish("activity", {"kind": etype, "msg": f"Client entered: {nick} (#{cid})"})
-            await self._maybe_autofollow()
-            await self._maybe_radio_presence_gate()
+            await self._reconcile_ts_presence()
         elif etype in ("ts_client_leave", "ts_client_moved"):
             if etype == "ts_client_leave":
                 self._speaker_names.pop(int(ev.get("client_id", 0)), None)
             self.events.publish("activity", {"kind": etype, "msg": str(ev)})
-            await self._maybe_autofollow()
-            await self._maybe_radio_presence_gate()
+            await self._reconcile_ts_presence()
         elif etype == "ts_disconnected":
             self._last_synced_nickname = ""
+            self._cancel_alone_stop_task()
+            if (
+                self.settings.radio.empty_channel_stop_sec >= 0
+                and self.music.current is not None
+                and not self.music.paused
+            ):
+                self._alone_last_track = self.music.current
+                self._radio_paused_alone = True
+                await self.music.pause()
             self.events.publish("activity", {"kind": etype, "msg": str(ev.get("reason") or "disconnected")})
         elif etype == "error":
             log.warning("media error: %s", ev.get("message"))
@@ -1048,6 +1233,7 @@ class AppRuntime:
     async def _enqueue_resolved_tracks(
         self, tracks: list[Track], *, play_now: bool, start_if_idle: bool = False
     ) -> CommandResult:
+        self._clear_alone_and_manual_stop()
         if len(tracks) == 1:
             should_play = play_now or (start_if_idle and self.music.current is None)
             ok, msg = await self.music.enqueue(tracks[0], play_now=should_play)
@@ -1219,6 +1405,7 @@ class AppRuntime:
         )
         if track is None:
             return CommandResult(False, f"Could not resolve playable track for `{cmd.raw_args}`.")
+        self._clear_alone_and_manual_stop()
         ok, msg = await self.music.enqueue(track, play_next=True)
         return CommandResult(ok, msg)
 
@@ -1278,6 +1465,7 @@ class AppRuntime:
         matches = [t for t in self.library.tracks if q in t.album.lower() and not self.db.is_blacklisted(t.track_key)]
         if not matches:
             return CommandResult(False, f"No local tracks found for album `{cmd.raw_args}`.")
+        self._clear_alone_and_manual_stop()
         loaded = 0
         for idx, t in enumerate(matches[:50]):
             copy_t = Track(
@@ -1305,6 +1493,7 @@ class AppRuntime:
         matches = [t for t in self.library.tracks if q in t.artist.lower() and not self.db.is_blacklisted(t.track_key)]
         if not matches:
             return CommandResult(False, f"No local tracks found for artist `{cmd.raw_args}`.")
+        self._clear_alone_and_manual_stop()
         loaded = 0
         for idx, t in enumerate(matches[:50]):
             copy_t = Track(
@@ -1447,16 +1636,23 @@ class AppRuntime:
         )
 
     async def _cmd_stop(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        self._cancel_alone_stop_task()
+        self._radio_paused_alone = False
+        self._alone_last_track = None
+        self._user_stopped_radio = True
         await self.music.stop()
         await self.voice.interrupt()
         return CommandResult(True, "Playback stopped and queue cleared.")
 
     async def _cmd_pause(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        self._cancel_alone_stop_task()
+        self._radio_paused_alone = False
         if await self.music.pause():
             return CommandResult(True, "Playback paused.")
         return CommandResult(False, "Nothing is currently playing.")
 
     async def _cmd_resume(self, _cmd: ParsedCommand, _ident: Identity) -> CommandResult:
+        self._clear_alone_and_manual_stop()
         if await self.music.resume():
             return CommandResult(True, "Playback resumed.")
         return CommandResult(False, "Nothing is paused.")
@@ -1576,6 +1772,7 @@ class AppRuntime:
             tracks = self.db.get_playlist_tracks(int(pl["id"]))
             if not tracks:
                 return CommandResult(False, f"Playlist `{pl['name']}` is empty.")
+            self._clear_alone_and_manual_stop()
             loaded = 0
             for idx, row in enumerate(tracks):
                 t = Track(
@@ -1651,12 +1848,19 @@ class AppRuntime:
     async def _cmd_radio(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         arg = cmd.args[0].lower() if cmd.args else "status"
         if arg in ("on", "start"):
+            self._clear_alone_and_manual_stop()
             updated = self.settings.model_copy(deep=True)
             updated.radio.enabled = True
             self.reload_settings(updated)
             if self.music.current is None:
-                await self.radio.on_player_idle()
+                await self._fill_radio_when_ready()
             self._schedule_hud_sync()
+            if self._radio_paused_alone:
+                return CommandResult(
+                    True,
+                    f"Radio ON ({self.settings.radio.station_name}) — "
+                    "standing by until someone joins a non-AFK channel.",
+                )
             return CommandResult(True, f"Radio ON ({self.settings.radio.station_name}).")
         if arg in ("off", "stop"):
             updated = self.settings.model_copy(deep=True)
