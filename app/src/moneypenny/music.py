@@ -68,6 +68,47 @@ class Track:
         return asdict(self)
 
 
+def _track_from_dict(item: Any) -> Track | None:
+    """Rebuild a track from the queue file. Drop entries that cannot be played."""
+    if not isinstance(item, dict):
+        return None
+    key = item.get("track_key")
+    source = item.get("source")
+    title = item.get("title")
+    if not isinstance(key, str) or not key:
+        return None
+    if not isinstance(source, str) or not source:
+        return None
+    if not isinstance(title, str) or not title:
+        return None
+    try:
+        duration_sec = float(item.get("duration_sec", 0.0))
+    except (TypeError, ValueError):
+        duration_sec = 0.0
+    bpm_raw = item.get("bpm")
+    bpm: int | None
+    if bpm_raw is None or bpm_raw == "":
+        bpm = None
+    else:
+        try:
+            bpm = int(bpm_raw)
+        except (TypeError, ValueError):
+            bpm = None
+    return Track(
+        track_key=key,
+        platform=str(item.get("platform") or ""),
+        source=source,
+        title=title,
+        artist=str(item.get("artist") or ""),
+        album=str(item.get("album") or ""),
+        genre=str(item.get("genre") or ""),
+        duration_sec=duration_sec,
+        requested_by=str(item.get("requested_by") or ""),
+        bpm=bpm,
+        musical_key=str(item.get("musical_key") or ""),
+    )
+
+
 def format_now_playing_line(title: str, artist: str = "", album: str = "") -> str:
     """Channel line the v1 bot posted when a track started."""
     name = title.strip() or "Unknown"
@@ -1945,6 +1986,11 @@ class MusicController:
         self._bg_save_tasks: set[asyncio.Task[Any]] = set()
         self._on_change_callbacks: list[Any] = []
         self._on_idle_callbacks: list[Any] = []
+        self._queue_path = Path(db.path).with_name("music-queue.json")
+        self._saved_current: Track | None = None
+        self._saved_paused = False
+        self._resumed_saved_queue = False
+        self._load_queue()
 
     def on_change(self, cb: Any) -> None:
         self._on_change_callbacks.append(cb)
@@ -1969,6 +2015,79 @@ class MusicController:
             "queue": [t.to_dict() for t in self.queue],
             "queue_len": len(self.queue),
         }
+
+    def _load_queue(self) -> None:
+        """Put a queue saved by the last process back. Does not start playback."""
+        path = self._queue_path
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            log.warning("music queue file is unreadable, starting empty: %s", path)
+            return
+        if not isinstance(raw, dict):
+            log.warning("music queue file is not an object, starting empty: %s", path)
+            return
+        items = raw.get("queue")
+        if not isinstance(items, list):
+            items = []
+        loaded: list[Track] = []
+        for item in items:
+            track = _track_from_dict(item)
+            if track is not None:
+                loaded.append(track)
+        self.queue = deque(loaded)
+        self._saved_current = _track_from_dict(raw.get("current"))
+        self._saved_paused = raw.get("paused") is True
+        if loaded or self._saved_current is not None:
+            log.info("restored music queue (%d upcoming)", len(loaded))
+
+    def _persist_queue(self) -> None:
+        """Atomically replace the queue file. A crash mid-write must not wipe it."""
+        payload = {
+            "current": self.current.to_dict() if self.current else None,
+            "queue": [track.to_dict() for track in self.queue],
+            "paused": self.paused,
+        }
+        path = self._queue_path
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except OSError:
+            log.warning("could not save music queue to %s", path, exc_info=True)
+
+    def recover_interrupted(self) -> None:
+        """Put the song that was playing back at the front, unless it still is."""
+        saved = self._saved_current
+        self._saved_current = None
+        if saved is None:
+            return
+        if self.current is not None and self.current.track_key == saved.track_key:
+            return
+        if self.queue and self.queue[0].track_key == saved.track_key:
+            return
+        self.queue.appendleft(saved)
+        self._persist_queue()
+
+    async def resume_saved_queue(self) -> Track | None:
+        """Play the saved list when media is not already playing something.
+
+        A second hello must not start a list we already decided to leave paused.
+        """
+        if self._resumed_saved_queue:
+            return None
+        self._resumed_saved_queue = True
+        was_paused = self._saved_paused
+        if was_paused:
+            self.paused = True
+        self.recover_interrupted()
+        if self.current is not None or not self.queue or was_paused:
+            return None
+        return await self.play_next()
 
     def check_genre_allowed(self, track: Track) -> tuple[bool, str]:
         blocked = self._get_settings().music.blocked_genres
@@ -2297,12 +2416,15 @@ class MusicController:
                 await self.play_next(force_skip=True)
             else:
                 await self._start_track(track, had_previous=False)
+            self._persist_queue()
             return True, f"Now playing: **{track.title}**" + (f" — {track.artist}" if track.artist else "")
         if play_next:
             self.queue.appendleft(track)
+            self._persist_queue()
             await self._notify_change()
             return True, f"Queued next (#1): **{track.title}**"
         self.queue.append(track)
+        self._persist_queue()
         await self._notify_change()
         return True, f"Queued (#{len(self.queue)}): **{track.title}**"
 
@@ -2371,6 +2493,7 @@ class MusicController:
             and self.check_genre_allowed(outgoing)[0]
         ):
             await self._start_track(outgoing, had_previous=True, record_prev=False)
+            self._persist_queue()
             return outgoing
         if outgoing is not None and self.mode == "rloop" and not self.db.is_blacklisted(outgoing.track_key):
             self.queue.append(outgoing)
@@ -2388,10 +2511,12 @@ class MusicController:
             if not ok_genre:
                 continue
             await self._start_track(nxt, had_previous=had_prev)
+            self._persist_queue()
             return nxt
         self.current = None
         self.paused = False
         self._skip_voters.clear()
+        self._persist_queue()
         await self.ipc.stop_playback()
         await self._notify_change()
         for cb in self._on_idle_callbacks:
@@ -2410,6 +2535,7 @@ class MusicController:
     def clear_queue(self) -> int:
         count = len(self.queue)
         self.queue.clear()
+        self._persist_queue()
         return count
 
     def remove_from_queue(self, pos_1based: int) -> Track | None:
@@ -2418,6 +2544,7 @@ class MusicController:
         items = list(self.queue)
         removed = items.pop(pos_1based - 1)
         self.queue = deque(items)
+        self._persist_queue()
         return removed
 
     async def jump_to(self, pos_1based: int) -> Track | None:
@@ -2427,6 +2554,7 @@ class MusicController:
         target = items[pos_1based - 1]
         self.queue = deque(items[pos_1based:])
         await self._start_track(target, had_previous=self.current is not None)
+        self._persist_queue()
         return target
 
     async def play_previous(self) -> Track | None:
@@ -2436,6 +2564,7 @@ class MusicController:
         if self.current is not None:
             self.queue.appendleft(self.current)
         await self._start_track(prev, had_previous=self.current is not None, record_prev=False)
+        self._persist_queue()
         return prev
 
     def register_skip_vote(self, voter_uid: str, eligible_humans: int) -> tuple[bool, int, int]:
@@ -2460,6 +2589,7 @@ class MusicController:
         self.current = None
         self.paused = False
         self._skip_voters.clear()
+        self._persist_queue()
         await self.ipc.stop_playback()
         await self._notify_change()
 
@@ -2467,6 +2597,7 @@ class MusicController:
         if self.current is None:
             return False
         self.paused = True
+        self._persist_queue()
         await self.ipc.pause()
         await self._notify_change()
         return True
@@ -2475,6 +2606,7 @@ class MusicController:
         if self.current is None:
             return False
         self.paused = False
+        self._persist_queue()
         await self.ipc.resume()
         await self._notify_change()
         return True

@@ -974,6 +974,10 @@ class AppRuntime:
             if self.settings.radio.icecast_url.strip():
                 await self.ipc.set_icecast(self.settings.radio.icecast_url.strip())
             await self._adopt_live_playback()
+            try:
+                await self.music.resume_saved_queue()
+            except Exception:
+                log.exception("could not resume the saved music queue")
             if self.ipc.ts_connected:
                 await self._sync_bot_nickname()
                 await self._reconcile_ts_presence()
