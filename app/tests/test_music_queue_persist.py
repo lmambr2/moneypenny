@@ -327,3 +327,49 @@ async def test_alone_pause_reason_round_trips(tmp_path: Path) -> None:
         assert ipc2.plays == []
     finally:
         db2.close()
+
+
+async def test_pause_reason_is_not_applied_until_the_queue_is_armed(tmp_path: Path) -> None:
+    db, first, _ipc = _controller(tmp_path)
+    first.current = _track("now", "Now")
+    await first.pause(reason="alone")
+    db.close()
+
+    db2, second, _ipc2 = _controller(tmp_path)
+    try:
+        assert second.paused is False
+        assert second.paused_reason is None
+        assert second._saved_pause_reason == "alone"
+        second.arm_saved_queue()
+        assert second.paused is True
+        assert second.paused_reason == "alone"
+    finally:
+        db2.close()
+
+
+async def test_starting_playback_clears_a_stale_pause_reason(tmp_path: Path) -> None:
+    db, music, ipc = _controller(tmp_path)
+    try:
+        music.paused = True
+        music.paused_reason = "alone"
+        await music._start_track(_track("now", "Now"))
+        assert music.paused is False
+        assert music.paused_reason is None
+        assert ipc.plays == ["now"]
+    finally:
+        db.close()
+
+
+async def test_user_queue_actions_drop_the_saved_song(tmp_path: Path) -> None:
+    db, music, ipc = _controller(tmp_path)
+    try:
+        music._saved_current = _track("old", "Old")
+        music.clear_queue()
+        assert music._saved_current is None
+
+        music._saved_current = _track("old", "Old")
+        await music.enqueue(_track("new", "New"), play_now=True)
+        assert music._saved_current is None
+        assert ipc.plays == ["new"]
+    finally:
+        db.close()

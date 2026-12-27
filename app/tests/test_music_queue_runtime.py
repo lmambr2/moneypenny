@@ -223,3 +223,43 @@ async def test_hello_does_not_mark_a_user_pause_as_alone(runtime: AppRuntime) ->
     assert runtime.music.paused is True
     assert runtime.music.paused_reason == "user"
     assert runtime._radio_paused_alone is False
+
+
+@pytest.mark.asyncio
+async def test_hello_holds_queue_when_radio_is_off(runtime: AppRuntime) -> None:
+    _only_the_bot(runtime)
+    runtime.radio.enabled = False
+    runtime.settings.radio.enabled = False
+    runtime.music.queue.append(Track(track_key="now", platform="local", source="local", title="Now", artist=""))
+    started: list[str] = []
+
+    async def _start(*_a: Any, **_k: Any) -> None:
+        started.append("played")
+
+    runtime.music._start_track = _start  # type: ignore[method-assign]
+    await runtime._on_ipc_event({"event": "hello"})
+    assert started == []
+    assert runtime._radio_paused_alone is True
+    assert [track.track_key for track in runtime.music.queue] == ["now"]
+
+
+@pytest.mark.asyncio
+async def test_live_playback_is_not_treated_as_an_alone_pause(runtime: AppRuntime) -> None:
+    runtime.music.current = Track(track_key="live", platform="local", source="local", title="Live", artist="")
+    runtime.music.paused = False
+    runtime.music.paused_reason = "alone"
+    await runtime._on_ipc_event({"event": "hello"})
+    assert runtime._radio_paused_alone is False
+    assert runtime.music.paused is False
+    assert runtime.music.paused_reason is None
+    assert runtime.music.current is not None
+    assert runtime.music.current.track_key == "live"
+
+
+@pytest.mark.asyncio
+async def test_ts_disconnect_records_an_alone_pause(runtime: AppRuntime) -> None:
+    runtime.music.current = Track(track_key="live", platform="local", source="local", title="Live", artist="")
+    await runtime._on_ipc_event({"event": "ts_disconnected"})
+    assert runtime.music.paused is True
+    assert runtime.music.paused_reason == "alone"
+    assert runtime._radio_paused_alone is True

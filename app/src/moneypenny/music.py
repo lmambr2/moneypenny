@@ -2053,7 +2053,6 @@ class MusicController:
         elif saved_reason not in ("user", "alone"):
             saved_reason = "user"
         self._saved_pause_reason = saved_reason
-        self.paused_reason = saved_reason
         if loaded or self._saved_current is not None:
             log.info("restored music queue (%d upcoming)", len(loaded))
 
@@ -2449,6 +2448,8 @@ class MusicController:
         if not ok_genre:
             return False, genre_msg
         if play_now or self.current is None:
+            # The user picked what plays. Do not let a saved song jump ahead of it.
+            self._saved_current = None
             if play_now and self.current is not None:
                 self.queue.appendleft(track)
                 await self.play_next(force_skip=True)
@@ -2506,10 +2507,12 @@ class MusicController:
                 log.warning("Skipping unresolvable Tidal track %s (no playable stream URL)", track.track_key)
                 self.current = None
                 self.paused = False
+                self.paused_reason = None
                 await self._notify_change()
                 return
         self.current = track
         self.paused = False
+        self.paused_reason = None
         await self.ipc.set_volume(self.volume)
         await self.ipc.play(
             track.track_key,
@@ -2553,6 +2556,7 @@ class MusicController:
             return nxt
         self.current = None
         self.paused = False
+        self.paused_reason = None
         self._skip_voters.clear()
         self._persist_queue()
         await self.ipc.stop_playback()
@@ -2573,6 +2577,9 @@ class MusicController:
     def clear_queue(self) -> int:
         count = len(self.queue)
         self.queue.clear()
+        self._saved_current = None
+        self._saved_paused = False
+        self._saved_pause_reason = None
         self._persist_queue()
         return count
 

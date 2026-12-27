@@ -917,7 +917,10 @@ class AppRuntime:
             # when someone joins; only an empty-channel pause is allowed to resume.
             if self.music.paused and self.music.paused_reason != "alone":
                 return
-            if self.radio.enabled and not self._user_stopped_radio:
+            # Hold a saved queue even when RadioDirector is off. radio.enabled
+            # only decides whether to fill dead air, not whether to start a
+            # restored queue into an empty channel.
+            if self.music.queue or (self.radio.enabled and not self._user_stopped_radio):
                 self._radio_paused_alone = True
             return
         if self.music.paused or self._radio_paused_alone:
@@ -988,8 +991,10 @@ class AppRuntime:
             log.info("media IPC connected (ts_connected=%s, our_clid=%s)", self.ipc.ts_connected, self.ipc.ts_client_id)
             await self._adopt_live_playback()
             self.music.arm_saved_queue()
-            if self.music.paused_reason == "alone":
+            if self.music.paused and self.music.paused_reason == "alone":
                 self._radio_paused_alone = True
+            elif not self.music.paused:
+                self.music.paused_reason = None
             if self.ipc.ts_connected:
                 await self._sync_bot_nickname()
                 await self._reconcile_ts_presence()
@@ -1084,7 +1089,7 @@ class AppRuntime:
             ):
                 self._alone_last_track = self.music.current
                 self._radio_paused_alone = True
-                await self.music.pause()
+                await self.music.pause(reason="alone")
             self.events.publish("activity", {"kind": etype, "msg": str(ev.get("reason") or "disconnected")})
         elif etype == "error":
             log.warning("media error: %s", ev.get("message"))

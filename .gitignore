@@ -26,6 +26,8 @@ build/
 *.db
 *.db-shm
 *.db-wal
+music-queue.json
+music-queue.json.tmp
 
 # REAL doctrine / RAG corpus — NEVER commit to the public repo.
 # Runtime corpus lives in /data/doctrine/ (ignored above).
