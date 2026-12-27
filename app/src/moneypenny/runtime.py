@@ -517,7 +517,7 @@ class AppRuntime:
         await asyncio.to_thread(self.library.scan)
         await asyncio.to_thread(self.library.sync_tags_to_db, self.db)
         self._library_ready = True
-        if (self._radio_pending or self.radio.enabled) and self.music.current is None:
+        if self._radio_should_fill():
             await self._fill_radio_when_ready()
         self._bg_tasks.append(asyncio.create_task(self._presence_reconcile_loop(), name="presence-reconcile"))
         if self.settings.rag.auto_watch_file_drop and self.paths.ts_files_dir:
@@ -612,6 +612,14 @@ class AppRuntime:
             source=f"ts_drop:{filename}",
             created_by="ts_drop",
         )
+
+    def _radio_should_fill(self) -> bool:
+        music = self.music
+        if not (self._radio_pending or self.radio.enabled):
+            return False
+        if music.current is not None or music.paused or music.queue:
+            return False
+        return bool(getattr(music, "_resumed_saved_queue", False))
 
     async def _fill_radio_when_ready(self, *, bypass_gate: bool = False) -> None:
         if not self._library_ready:
@@ -905,6 +913,10 @@ class AppRuntime:
             return
 
         if self.music.current is None:
+            # A paused restore has no current track. A user pause must stay paused
+            # when someone joins; only an empty-channel pause is allowed to resume.
+            if self.music.paused and self.music.paused_reason != "alone":
+                return
             if self.radio.enabled and not self._user_stopped_radio:
                 self._radio_paused_alone = True
             return
@@ -916,7 +928,7 @@ class AppRuntime:
         async def _pause_for_empty() -> None:
             self._alone_last_track = self.music.current
             self._radio_paused_alone = True
-            await self.music.pause()
+            await self.music.pause(reason="alone")
             self.events.publish(
                 "activity",
                 {"kind": "radio", "msg": "Paused playback while TeamSpeak channel is empty."},
@@ -973,22 +985,36 @@ class AppRuntime:
         if etype == "hello":
             if self.settings.radio.icecast_url.strip():
                 await self.ipc.set_icecast(self.settings.radio.icecast_url.strip())
+            log.info("media IPC connected (ts_connected=%s, our_clid=%s)", self.ipc.ts_connected, self.ipc.ts_client_id)
             await self._adopt_live_playback()
-            try:
-                await self.music.resume_saved_queue()
-            except Exception:
-                log.exception("could not resume the saved music queue")
+            self.music.arm_saved_queue()
+            if self.music.paused_reason == "alone":
+                self._radio_paused_alone = True
             if self.ipc.ts_connected:
                 await self._sync_bot_nickname()
                 await self._reconcile_ts_presence()
+            try:
+                if self._radio_paused_alone and not self.music.paused:
+                    # Channel is empty. Leave the saved queue sitting; a listener
+                    # joining starts it. Mark the decision done so radio does not
+                    # fill over that queue.
+                    self.music._resumed_saved_queue = True
+                else:
+                    await self.music.play_armed_queue()
+            except Exception:
+                log.exception("could not resume the saved music queue")
+            if self.ipc.ts_connected:
                 self._schedule_hud_sync()
                 await self._announce_now_playing()
+            if self._library_ready and self.music.current is None and not self.music.paused and not self.music.queue:
+                await self._fill_radio_when_ready()
+            return
         elif etype == "player_track_ended":
             if self._radio_paused_alone:
                 self._alone_last_track = self._alone_last_track or self.music.current
-                self.music.current = None
-                self.music.paused = False
+                self.music.note_playback_cleared()
                 await self._on_player_changed()
+                return
             else:
                 await self.music.handle_track_ended(str(ev.get("track_id") or ""))
         elif etype == "player_track_error":
@@ -998,8 +1024,7 @@ class AppRuntime:
             )
             if self._radio_paused_alone:
                 self._alone_last_track = self._alone_last_track or self.music.current
-                self.music.current = None
-                self.music.paused = False
+                self.music.note_playback_cleared()
                 await self._on_player_changed()
             else:
                 await self.music.handle_track_ended(str(ev.get("track_id") or ""))

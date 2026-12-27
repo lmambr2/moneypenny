@@ -26,7 +26,7 @@ import httpx
 
 from moneypenny.config import AppSettings, MusicSettings
 from moneypenny.db.store import Database
-from moneypenny.ipc_client import MediaIpcClient
+from moneypenny.ipc_client import MediaIpcClient, strip_lone_surrogates
 
 log = logging.getLogger(__name__)
 
@@ -1986,10 +1986,15 @@ class MusicController:
         self._bg_save_tasks: set[asyncio.Task[Any]] = set()
         self._on_change_callbacks: list[Any] = []
         self._on_idle_callbacks: list[Any] = []
-        self._queue_path = Path(db.path).with_name("music-queue.json")
+        self._queue_path = (
+            None if getattr(db, "_is_memory", False) else Path(db.path).with_name("music-queue.json")
+        )
         self._saved_current: Track | None = None
         self._saved_paused = False
+        self._saved_pause_reason: str | None = None
+        self.paused_reason: str | None = None
         self._resumed_saved_queue = False
+        self._queue_armed = False
         self._load_queue()
 
     def on_change(self, cb: Any) -> None:
@@ -2019,6 +2024,8 @@ class MusicController:
     def _load_queue(self) -> None:
         """Put a queue saved by the last process back. Does not start playback."""
         path = self._queue_path
+        if path is None:
+            return
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -2040,24 +2047,37 @@ class MusicController:
         self.queue = deque(loaded)
         self._saved_current = _track_from_dict(raw.get("current"))
         self._saved_paused = raw.get("paused") is True
+        saved_reason = raw.get("paused_reason")
+        if not self._saved_paused:
+            saved_reason = None
+        elif saved_reason not in ("user", "alone"):
+            saved_reason = "user"
+        self._saved_pause_reason = saved_reason
+        self.paused_reason = saved_reason
         if loaded or self._saved_current is not None:
             log.info("restored music queue (%d upcoming)", len(loaded))
 
     def _persist_queue(self) -> None:
         """Atomically replace the queue file. A crash mid-write must not wipe it."""
+        path = self._queue_path
+        if path is None:
+            return
         payload = {
             "current": self.current.to_dict() if self.current else None,
             "queue": [track.to_dict() for track in self.queue],
             "paused": self.paused,
+            "paused_reason": self.paused_reason if self.paused else None,
         }
-        path = self._queue_path
         tmp = path.with_suffix(".json.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(
+                json.dumps(strip_lone_surrogates(payload), ensure_ascii=False),
+                encoding="utf-8",
+            )
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
-        except OSError:
+        except (OSError, UnicodeError):
             log.warning("could not save music queue to %s", path, exc_info=True)
 
     def recover_interrupted(self) -> None:
@@ -2073,21 +2093,39 @@ class MusicController:
         self.queue.appendleft(saved)
         self._persist_queue()
 
+    def arm_saved_queue(self) -> None:
+        """Restore the saved list onto the queue without starting playback."""
+        if self._queue_armed or self._resumed_saved_queue:
+            return
+        self._queue_armed = True
+        if self._saved_paused and self.current is None:
+            self.paused = True
+            self.paused_reason = self._saved_pause_reason or "user"
+        self.recover_interrupted()
+
+    async def play_armed_queue(self) -> Track | None:
+        if self._resumed_saved_queue:
+            return None
+        if not self._queue_armed:
+            self.arm_saved_queue()
+        self._resumed_saved_queue = True
+        if self.current is not None or not self.queue or self.paused:
+            return None
+        return await self.play_next()
+
+    def note_playback_cleared(self) -> None:
+        self.current = None
+        self.paused = False
+        self.paused_reason = None
+        self._persist_queue()
+
     async def resume_saved_queue(self) -> Track | None:
         """Play the saved list when media is not already playing something.
 
         A second hello must not start a list we already decided to leave paused.
         """
-        if self._resumed_saved_queue:
-            return None
-        self._resumed_saved_queue = True
-        was_paused = self._saved_paused
-        if was_paused:
-            self.paused = True
-        self.recover_interrupted()
-        if self.current is not None or not self.queue or was_paused:
-            return None
-        return await self.play_next()
+        self.arm_saved_queue()
+        return await self.play_armed_queue()
 
     def check_genre_allowed(self, track: Track) -> tuple[bool, str]:
         blocked = self._get_settings().music.blocked_genres
@@ -2588,15 +2626,20 @@ class MusicController:
         self.queue.clear()
         self.current = None
         self.paused = False
+        self.paused_reason = None
+        self._saved_current = None
+        self._saved_paused = False
+        self._saved_pause_reason = None
         self._skip_voters.clear()
         self._persist_queue()
         await self.ipc.stop_playback()
         await self._notify_change()
 
-    async def pause(self) -> bool:
+    async def pause(self, *, reason: str = "user") -> bool:
         if self.current is None:
             return False
         self.paused = True
+        self.paused_reason = "alone" if reason == "alone" else "user"
         self._persist_queue()
         await self.ipc.pause()
         await self._notify_change()
@@ -2604,8 +2647,14 @@ class MusicController:
 
     async def resume(self) -> bool:
         if self.current is None:
+            if self.paused and self.queue:
+                self.paused = False
+                self.paused_reason = None
+                played = await self.play_next()
+                return played is not None
             return False
         self.paused = False
+        self.paused_reason = None
         self._persist_queue()
         await self.ipc.resume()
         await self._notify_change()

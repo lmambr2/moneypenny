@@ -224,3 +224,106 @@ async def test_paused_playback_is_restored_without_starting(tmp_path: Path) -> N
     finally:
         db2.close()
     assert ipc.plays == []
+
+
+async def test_resume_starts_paused_queue_after_restart(tmp_path: Path) -> None:
+    db, first, _ipc = _controller(tmp_path)
+    first.current = _track("now", "Now")
+    await first.enqueue(_track("a", "Alpha"))
+    await first.pause()
+    db.close()
+
+    db2, second, ipc2 = _controller(tmp_path)
+    try:
+        played = await second.resume_saved_queue()
+        assert played is None
+        assert ipc2.plays == []
+        resumed = await second.resume()
+        assert resumed is True
+        assert ipc2.plays == ["now"]
+        assert second.current is not None
+        assert second.current.track_key == "now"
+    finally:
+        db2.close()
+
+
+async def test_adopted_live_track_is_not_forced_paused(tmp_path: Path) -> None:
+    db, first, _ipc = _controller(tmp_path)
+    first.current = _track("now", "Now")
+    await first.pause()
+    db.close()
+
+    db2, second, ipc2 = _controller(tmp_path)
+    try:
+        second.current = _track("live", "Live")
+        second.paused = False
+        played = await second.resume_saved_queue()
+        assert played is None
+        assert second.paused is False
+        assert ipc2.plays == []
+    finally:
+        db2.close()
+
+
+async def test_stop_before_hello_does_not_resurrect(tmp_path: Path) -> None:
+    db, first, _ipc = _controller(tmp_path)
+    first.current = _track("now", "Now")
+    await first.enqueue(_track("a", "Alpha"))
+    db.close()
+
+    db2, second, ipc2 = _controller(tmp_path)
+    try:
+        await second.stop()
+        played = await second.resume_saved_queue()
+        assert played is None
+        assert ipc2.plays == []
+        assert second.current is None
+        assert list(second.queue) == []
+    finally:
+        db2.close()
+
+
+async def test_memory_database_writes_no_queue_file(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    db = Database(":memory:")
+    media = _Ipc()
+    lib = LocalLibrary(tmp_path / "music")
+    controller = MusicController(db, media, lib)  # type: ignore[arg-type]
+    try:
+        controller.current = _track("now", "Now")
+        await controller.enqueue(_track("a", "Alpha"))
+        assert (tmp_path / "music-queue.json").exists() is False
+        assert [track.track_key for track in controller.queue] == ["a"]
+    finally:
+        db.close()
+
+
+async def test_lone_surrogate_title_persists(tmp_path: Path) -> None:
+    db, first, _ipc = _controller(tmp_path)
+    first.current = _track("now", "Now")
+    await first.enqueue(_track("a", "bad\ud800title"))
+    db.close()
+
+    db2, second, _ipc2 = _controller(tmp_path)
+    try:
+        assert [track.track_key for track in second.queue] == ["a"]
+        assert all(ord(ch) < 0xD800 or ord(ch) > 0xDFFF for ch in second.queue[0].title)
+    finally:
+        db2.close()
+
+
+async def test_alone_pause_reason_round_trips(tmp_path: Path) -> None:
+    db, first, _ipc = _controller(tmp_path)
+    first.current = _track("now", "Now")
+    await first.enqueue(_track("a", "Alpha"))
+    await first.pause(reason="alone")
+    db.close()
+
+    db2, second, ipc2 = _controller(tmp_path)
+    try:
+        played = await second.resume_saved_queue()
+        assert played is None
+        assert second.paused_reason == "alone"
+        assert ipc2.plays == []
+    finally:
+        db2.close()
