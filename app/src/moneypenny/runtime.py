@@ -1277,7 +1277,7 @@ class AppRuntime:
         last_err = ""
         for idx, track in enumerate(tracks):
             should_play = (play_now and idx == 0) or (start_if_idle and idx == 0 and self.music.current is None)
-            ok, msg = await self.music.enqueue(track, play_now=should_play)
+            ok, msg = await self.music.enqueue(track, play_now=should_play, persist=False)
             if ok:
                 if not first_msg:
                     first_msg = msg
@@ -1286,6 +1286,8 @@ class AppRuntime:
                 last_err = msg
         if loaded == 0:
             return CommandResult(False, last_err or "No playable tracks could be queued.")
+        # Persist once after the loop instead of per-track
+        self.music._persist_queue()
         if (play_now or (start_if_idle and self.music.current is not None and loaded == 1)) and first_msg:
             extra = f" (+{loaded - 1} more track(s) queued)." if loaded > 1 else ""
             return CommandResult(True, f"{first_msg}{extra}")

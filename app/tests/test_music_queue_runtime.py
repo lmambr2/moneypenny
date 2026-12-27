@@ -263,3 +263,44 @@ async def test_ts_disconnect_records_an_alone_pause(runtime: AppRuntime) -> None
     assert runtime.music.paused is True
     assert runtime.music.paused_reason == "alone"
     assert runtime._radio_paused_alone is True
+
+
+@pytest.mark.asyncio
+async def test_playlist_load_persists_once(runtime: AppRuntime, monkeypatch) -> None:
+    """Bug 4: a playlist load rewrites the whole queue file once per track."""
+    music = runtime.music
+    
+    # Set up current track so play_now=False path is taken
+    music.current = Track(track_key="now", platform="local", source="local", title="Now", artist="")
+    
+    # Track persist calls
+    persist_calls = []
+    original_persist = music._persist_queue
+    
+    def tracking_persist():
+        persist_calls.append(True)
+        return original_persist()
+    
+    monkeypatch.setattr(music, "_persist_queue", tracking_persist)
+    
+    # Create three tracks
+    tracks = [
+        Track(track_key="t1", platform="youtube", source="https://example.test/t1", title="Track 1", artist="Tester"),
+        Track(track_key="t2", platform="youtube", source="https://example.test/t2", title="Track 2", artist="Tester"),
+        Track(track_key="t3", platform="youtube", source="https://example.test/t3", title="Track 3", artist="Tester"),
+    ]
+    
+    # Enqueue all three with play_now=False (should use persist=False internally)
+    result = await runtime._enqueue_resolved_tracks(tracks, play_now=False)
+    
+    # Should have called _persist_queue exactly once after the loop
+    assert len(persist_calls) == 1
+    
+    # All three tracks should be in the queue
+    assert len(music.queue) == 3
+    assert music.queue[0].track_key == "t1"
+    assert music.queue[1].track_key == "t2"
+    assert music.queue[2].track_key == "t3"
+    
+    # Result should be successful
+    assert result.ok is True

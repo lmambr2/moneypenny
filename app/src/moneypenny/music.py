@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import datetime
 import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -65,7 +67,12 @@ class Track:
     musical_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        # Sanitize duration_sec: if not finite or negative, use 0.0
+        dur = d.get("duration_sec", 0.0)
+        if not math.isfinite(dur) or dur < 0:
+            d["duration_sec"] = 0.0
+        return d
 
 
 def _track_from_dict(item: Any) -> Track | None:
@@ -84,6 +91,9 @@ def _track_from_dict(item: Any) -> Track | None:
     try:
         duration_sec = float(item.get("duration_sec", 0.0))
     except (TypeError, ValueError):
+        duration_sec = 0.0
+    # Sanitize: if not finite or negative, use 0.0
+    if not math.isfinite(duration_sec) or duration_sec < 0:
         duration_sec = 0.0
     bpm_raw = item.get("bpm")
     bpm: int | None
@@ -2070,14 +2080,24 @@ class MusicController:
         tmp = path.with_suffix(".json.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(
-                json.dumps(strip_lone_surrogates(payload), ensure_ascii=False),
-                encoding="utf-8",
-            )
+            data = json.dumps(strip_lone_surrogates(payload), ensure_ascii=False).encode("utf-8")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write saving music queue")
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
         except (OSError, UnicodeError):
             log.warning("could not save music queue to %s", path, exc_info=True)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
     def recover_interrupted(self) -> None:
         """Put the song that was playing back at the front, unless it still is."""
@@ -2441,6 +2461,7 @@ class MusicController:
         *,
         play_now: bool = False,
         play_next: bool = False,
+        persist: bool = True,
     ) -> tuple[bool, str]:
         if self.db.is_blacklisted(track.track_key):
             return False, f"Track `{track.title}` is blacklisted."
@@ -2455,19 +2476,22 @@ class MusicController:
                 await self.play_next(force_skip=True)
             else:
                 await self._start_track(track, had_previous=False)
-            self._persist_queue()
+            if persist:
+                self._persist_queue()
             return True, f"Now playing: **{track.title}**" + (f" — {track.artist}" if track.artist else "")
         if play_next:
             self.queue.appendleft(track)
-            self._persist_queue()
+            if persist:
+                self._persist_queue()
             await self._notify_change()
             return True, f"Queued next (#1): **{track.title}**"
         self.queue.append(track)
-        self._persist_queue()
+        if persist:
+            self._persist_queue()
         await self._notify_change()
         return True, f"Queued (#{len(self.queue)}): **{track.title}**"
 
-    async def _start_track(self, track: Track, *, had_previous: bool = False, record_prev: bool = True) -> None:
+    async def _start_track(self, track: Track, *, had_previous: bool = False, record_prev: bool = True) -> bool:
         if record_prev and self.current is not None and self.current.track_key != track.track_key:
             self._prev_stack.append(self.current)
         self._skip_voters.clear()
@@ -2502,14 +2526,14 @@ class MusicController:
                     fallback_tr = self._apply_yt_saved_cache(fallback_tr) or fallback_tr
                     if fallback_tr.platform in ("local", "youtube", "stream"):
                         play_source = fallback_tr.source
-            src_host, _ = _url_host_and_path(play_source)
-            if src_host in _TIDAL_HOSTS:
-                log.warning("Skipping unresolvable Tidal track %s (no playable stream URL)", track.track_key)
-                self.current = None
-                self.paused = False
-                self.paused_reason = None
-                await self._notify_change()
-                return
+        src_host, _ = _url_host_and_path(play_source)
+        if src_host in _TIDAL_HOSTS:
+            log.warning("Skipping unresolvable Tidal track %s (no playable stream URL)", track.track_key)
+            self.current = None
+            self.paused = False
+            self.paused_reason = None
+            await self._notify_change()
+            return False
         self.current = track
         self.paused = False
         self.paused_reason = None
@@ -2522,6 +2546,7 @@ class MusicController:
         )
         self.db.record_play(track.track_key, track.title, track.artist, track.album, track.platform)
         await self._notify_change()
+        return True
 
     async def play_next(self, *, force_skip: bool = False) -> Track | None:
         outgoing = self.current
@@ -2533,27 +2558,35 @@ class MusicController:
             and not self.db.is_blacklisted(outgoing.track_key)
             and self.check_genre_allowed(outgoing)[0]
         ):
-            await self._start_track(outgoing, had_previous=True, record_prev=False)
-            self._persist_queue()
-            return outgoing
+            started = await self._start_track(outgoing, had_previous=True, record_prev=False)
+            if started:
+                self._persist_queue()
+                return outgoing
+            # If loop track failed to start, fall through to queue
         if outgoing is not None and self.mode == "rloop" and not self.db.is_blacklisted(outgoing.track_key):
             self.queue.append(outgoing)
+
+        def drop(track: Track) -> None:
+            self.queue = deque(item for item in self.queue if item is not track)
+
         while self.queue:
+            pick = 0
             if self.mode in ("random", "rloop") and len(self.queue) > 1:
-                idx = random.randrange(len(self.queue))
-                q_list = list(self.queue)
-                nxt = q_list.pop(idx)
-                self.queue = deque(q_list)
-            else:
-                nxt = self.queue.popleft()
+                pick = random.randrange(len(self.queue))
+            nxt = self.queue[pick]
             if self.db.is_blacklisted(nxt.track_key):
+                drop(nxt)
                 continue
             ok_genre, _ = self.check_genre_allowed(nxt)
             if not ok_genre:
+                drop(nxt)
                 continue
-            await self._start_track(nxt, had_previous=had_prev)
-            self._persist_queue()
-            return nxt
+            # Still queued while the stream resolves. A failed start drops only this track.
+            started = await self._start_track(nxt, had_previous=had_prev)
+            drop(nxt)
+            if started:
+                self._persist_queue()
+                return nxt
         self.current = None
         self.paused = False
         self.paused_reason = None
