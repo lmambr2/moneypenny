@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -498,6 +499,108 @@ class EconomyService:
             }
         return {"source": "unavailable", "commodity": commodity, "prices": []}
 
+    async def lookup_trade_routes(self, query: str = "", limit: int = 5) -> dict[str, Any]:
+        """Query sc-trade.tools crowdsource commodity routes with offline snapshot spread fallback."""
+        q = query.strip().lower()
+        cache_key = f"routes:{q}"
+        cached = self.db.cache_get("sc_trade", cache_key)
+        if isinstance(cached, list) and cached:
+            return {"source": "cache", "routes": cached[:limit]}
+
+        try:
+            url = f"{self.settings.sc_trade_base_url.rstrip('/')}/crowdsource/commodity-routes"
+            res = await self._client.get(url)
+            if res.status_code == 200:
+                raw = res.json()
+                items = raw.get("data", raw) if isinstance(raw, dict) else raw
+                if isinstance(items, list):
+                    norm_routes: list[dict[str, Any]] = []
+                    for row in items:
+                        if not isinstance(row, dict):
+                            continue
+                        comm = str(row.get("commodity") or row.get("commodity_name") or "").strip()
+                        origin = str(row.get("origin") or row.get("origin_name") or row.get("from") or "").strip()
+                        dest = str(row.get("destination") or row.get("destination_name") or row.get("to") or "").strip()
+                        try:
+                            buy = float(row.get("buy") or row.get("price_buy") or row.get("buy_price") or 0)
+                            sell = float(row.get("sell") or row.get("price_sell") or row.get("sell_price") or 0)
+                            profit = float(row.get("profit_per_scu") or row.get("profit") or (sell - buy))
+                        except (TypeError, ValueError):
+                            continue
+                        if not comm or (
+                            q and q not in comm.lower() and q not in origin.lower() and q not in dest.lower()
+                        ):
+                            continue
+                        norm_routes.append(
+                            {
+                                "commodity": comm,
+                                "origin": origin or "Unknown",
+                                "destination": dest or "Unknown",
+                                "buy": round(buy, 2),
+                                "sell": round(sell, 2),
+                                "profit_per_scu": round(profit, 2),
+                            }
+                        )
+                    if norm_routes:
+                        norm_routes.sort(key=lambda r: -r["profit_per_scu"])
+                        self.db.cache_set("sc_trade", cache_key, norm_routes[:25], self.settings.cache_ttl_minutes * 60)
+                        return {"source": "sc_trade", "routes": norm_routes[:limit]}
+        except Exception as exc:
+            log.debug("sc-trade routes lookup failed: %s", exc)
+
+        # Offline fallback: derive best buy->sell spreads from local OCR snapshots + cached UEX medians.
+        snaps = self.db.list_terminal_snapshots(query or None, limit=30)
+        by_comm: dict[str, tuple[list[tuple[str, float]], list[tuple[str, float]]]] = {}
+        for snap in snaps:
+            tname = str(snap.get("terminal_name") or "Terminal")
+            for p in snap.get("prices") or []:
+                cname = str(p.get("commodity") or "").strip()
+                if not cname:
+                    continue
+                if q and q not in cname.lower():
+                    continue
+                buys, sells = by_comm.setdefault(cname, ([], []))
+                try:
+                    pb = float(p["price_buy"]) if p.get("price_buy") is not None else 0.0
+                except (TypeError, ValueError):
+                    pb = 0.0
+                try:
+                    ps = float(p["price_sell"]) if p.get("price_sell") is not None else 0.0
+                except (TypeError, ValueError):
+                    ps = 0.0
+                if pb > 0:
+                    buys.append((tname, pb))
+                if ps > 0:
+                    sells.append((tname, ps))
+
+        medians = self.db.cached_uex_median_prices()
+        fallback_routes: list[dict[str, Any]] = []
+        for cname, (buys, sells) in by_comm.items():
+            if not buys:
+                continue
+            origin_name, min_buy = min(buys, key=lambda x: x[1])
+            if sells:
+                dest_name, max_sell = max(sells, key=lambda x: x[1])
+            elif cname.lower() in medians:
+                dest_name, max_sell = "UEX Median", float(medians[cname.lower()])
+            else:
+                continue
+            if min_buy > 0 and max_sell > min_buy:
+                fallback_routes.append(
+                    {
+                        "commodity": cname,
+                        "origin": origin_name,
+                        "destination": dest_name,
+                        "buy": round(min_buy, 2),
+                        "sell": round(max_sell, 2),
+                        "profit_per_scu": round(max_sell - min_buy, 2),
+                    }
+                )
+        if fallback_routes:
+            fallback_routes.sort(key=lambda r: -r["profit_per_scu"])
+            return {"source": "local_snapshots", "routes": fallback_routes[:limit]}
+        return {"source": "unavailable", "routes": []}
+
     async def lookup_ship_specs(self, ship_name: str) -> dict[str, Any] | None:
         key = f"wiki_ship:{ship_name.strip().lower()}"
         cached = self.db.cache_get("sc_wiki", key)
@@ -519,12 +622,136 @@ class EconomyService:
                         "cargo_scu": v.get("cargo_capacity"),
                         "crew_min": (v.get("crew") or {}).get("min"),
                         "crew_max": (v.get("crew") or {}).get("max"),
+                        "scm_speed": v.get("scm_speed") or (v.get("speed") or {}).get("scm"),
+                        "shield_hp": v.get("shield_hp"),
+                        "hull_hp": v.get("health") or v.get("hull_hp"),
                     }
                     self.db.cache_set("sc_wiki", key, summary, self.settings.cache_ttl_minutes * 60)
                     return summary
         except Exception as exc:
             log.debug("sc-wiki lookup failed: %s", exc)
         return None
+
+    async def run_patch_diff(self, *, patch_label: str = "", llm: Any = None) -> dict[str, Any]:
+        """Compare current commodity prices and org fleet ship specs against stored baselines."""
+        today_iso = datetime.now(UTC).date().isoformat()
+        label = patch_label.strip() or today_iso
+
+        async def _embed_one(text: str) -> list[float] | None:
+            if llm is None or not getattr(getattr(llm, "settings", None), "enabled", False):
+                return None
+            try:
+                vecs = await llm.embed([text])
+                return vecs[0] if vecs else None
+            except Exception as exc:
+                log.debug("Patch diff embedding skipped: %s", exc)
+                return None
+
+        # 1. Gather current commodity prices (UEX /commodities -> OCR snapshots -> ORE_CATALOG).
+        current_commodities: dict[str, tuple[str, float]] = {}
+        headers = {}
+        if self.secrets.uex_api_key:
+            headers["Authorization"] = f"Bearer {self.secrets.uex_api_key}"
+        try:
+            res = await self._client.get(
+                f"{self.settings.uex_base_url.rstrip('/')}/commodities",
+                headers=headers,
+            )
+            if res.status_code == 200:
+                for row in res.json().get("data") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    cname = str(row.get("name") or row.get("commodity_name") or "").strip()
+                    raw_p = row.get("price_sell") or row.get("price_buy")
+                    try:
+                        val = float(raw_p)
+                    except (TypeError, ValueError):
+                        continue
+                    if cname and val > 0:
+                        current_commodities[cname.lower()] = (cname, val)
+        except Exception as exc:
+            log.debug("UEX commodities patch-diff fetch failed: %s", exc)
+
+        if not current_commodities:
+            for ore in ORE_CATALOG:
+                current_commodities[ore.name.lower()] = (ore.name, float(ore.base_value_auec_per_scu))
+            for snap in self.db.list_terminal_snapshots(limit=40):
+                for p in snap.get("prices") or []:
+                    cname = str(p.get("commodity") or "").strip()
+                    raw_p = p.get("price_sell") if p.get("price_sell") is not None else p.get("price_buy")
+                    try:
+                        val = float(raw_p)
+                    except (TypeError, ValueError):
+                        continue
+                    if cname and val > 0:
+                        current_commodities[cname.lower()] = (cname, val)
+
+        seeded = 0
+        diffs: list[dict[str, Any]] = []
+        comm_baselines = self.db.get_patch_baselines("commodity")
+        if not comm_baselines:
+            for key, (name, price) in current_commodities.items():
+                self.db.upsert_patch_baseline("commodity", key, label, {"name": name, "price": price})
+                seeded += 1
+        else:
+            for key, (name, price) in current_commodities.items():
+                prev_row = comm_baselines.get(key)
+                if prev_row is None:
+                    self.db.upsert_patch_baseline("commodity", key, label, {"name": name, "price": price})
+                    seeded += 1
+                    continue
+                old_price = float(prev_row["payload"].get("price") or 0.0)
+                if old_price > 0 and abs(price - old_price) / old_price >= 0.10:
+                    pct = ((price - old_price) / old_price) * 100.0
+                    subj = f"PatchDiff:{name}"
+                    fact = (
+                        f"[{label}] {name} reference price shifted {pct:+.1f}% "
+                        f"({old_price:g} -> {price:g} aUEC/SCU)."
+                    )
+                    self.db.expire_kg_facts_by_subject(subj, today_iso)
+                    emb = await _embed_one(f"{subj}: {fact}")
+                    self.db.add_kg_fact(subj, fact, valid_from=today_iso, embedding=emb)
+                    self.db.upsert_patch_baseline("commodity", key, label, {"name": name, "price": price})
+                    diffs.append({"kind": "commodity", "entity": name, "old": old_price, "new": price, "fact": fact})
+
+        # 2. Check up to 20 distinct fleet ships for spec changes.
+        ship_names = sorted(
+            {str(r["ship_name"]).strip() for r in self.db.list_fleet() if str(r.get("ship_name") or "").strip()}
+        )[:20]
+        ship_baselines = self.db.get_patch_baselines("ship")
+        stat_keys = ("cargo_scu", "scm_speed", "shield_hp", "hull_hp", "crew_max")
+        for sname in ship_names:
+            specs = await self.lookup_ship_specs(sname)
+            if not specs:
+                continue
+            skey = sname.lower()
+            trimmed = {k: specs.get(k) for k in stat_keys}
+            prev_ship = ship_baselines.get(skey)
+            if prev_ship is None:
+                self.db.upsert_patch_baseline("ship", skey, label, {"name": sname, **trimmed})
+                seeded += 1
+                continue
+            changes: list[str] = []
+            for k in stat_keys:
+                old_v = prev_ship["payload"].get(k)
+                new_v = trimmed.get(k)
+                if new_v is not None and old_v != new_v:
+                    changes.append(f"{k}: {old_v} -> {new_v}")
+            if changes:
+                subj = f"PatchDiff:{sname}"
+                fact = f"[{label}] {sname} specs updated ({'; '.join(changes)})."
+                self.db.expire_kg_facts_by_subject(subj, today_iso)
+                emb = await _embed_one(f"{subj}: {fact}")
+                self.db.add_kg_fact(subj, fact, valid_from=today_iso, embedding=emb)
+                self.db.upsert_patch_baseline("ship", skey, label, {"name": sname, **trimmed})
+                diffs.append({"kind": "ship", "entity": sname, "changes": changes, "fact": fact})
+
+        return {
+            "patch_label": label,
+            "seeded": seeded,
+            "diffs": diffs,
+            "kg_facts_added": len(diffs),
+        }
 
     async def close(self) -> None:
         await self._client.aclose()

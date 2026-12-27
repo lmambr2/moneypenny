@@ -14,6 +14,8 @@ Moneypenny v2 deploys directly from git onto `bigboi` and Linux workstations usi
 | **Application & Console** | `app/` virtualenv (`moneypenny-app.service`) | `uv sync --project app --frozen --all-extras` |
 | **Native STT (optional)** | `~/.local/share/moneypenny/whisper.cpp/build/bin/whisper-server` (`moneypenny-whisper.service`) | `./scripts/build-whisper-server.sh` |
 | **Container STT (optional)** | `localhost/moneypenny-whisper-server:latest` (`whisper-server.container`) | `podman build -t localhost/moneypenny-whisper-server:latest -f deploy/quadlets/whisper-server.Containerfile deploy/quadlets` |
+| **Native Duplex S2S (optional)** | `moneypenny serve-duplex` (`moneypenny-duplex.service`) | `./deploy/deploy-server.sh --with-native-duplex` |
+| **Container Duplex S2S (optional)** | `localhost/moneypenny-duplex-s2s:latest` (`duplex-s2s.container`) | `podman build -t localhost/moneypenny-duplex-s2s:latest -f deploy/quadlets/duplex-s2s.Containerfile .` |
 
 Excluded from version control and backups of public trees:
 - `~/.config/moneypenny/secrets.env` (`0600` runtime secrets)
@@ -33,7 +35,7 @@ Before tagging `vMAJOR.MINOR.PATCH` on `master`:
 This verifies:
 1. `cargo clippy --all-targets -- -D warnings` + all Rust unit tests (`tsclient-rs` + `moneypenny-media`)
 2. `ruff check app/src app/tests`
-3. `pytest -v app/tests` (including live Rust <-> Python UDS IPC roundtrip + `MixPcm` audio tee + English-only source policy)
+3. `pytest -v app/tests` (including live Rust <-> Python UDS IPC roundtrip, live `DuplexServer` <-> `DuplexVoiceEngine` loopback, `MixPcm` audio tee, and English-only source policy)
 4. `bash -n` syntax validation across all deployment, build, and model-fetch scripts
 
 ---
@@ -41,13 +43,15 @@ This verifies:
 ## Deploying a Release (`bigboi`)
 
 ```bash
-./deploy/deploy-server.sh                    # pull -> build release -> uv sync -> preserve units & restart -> verify
-./deploy/deploy-server.sh --app-only         # skip Rust build & restart moneypenny-app only
-./deploy/deploy-server.sh --with-native-stt  # also build & install native moneypenny-whisper.service
-./deploy/deploy-server.sh --verify           # run post-deploy assertions only
+./deploy/deploy-server.sh                      # pull -> build release -> uv sync -> preserve units & restart -> verify
+./deploy/deploy-server.sh --app-only           # skip Rust build & restart moneypenny-app only
+./deploy/deploy-server.sh --with-native-stt    # also build & install native moneypenny-whisper.service
+./deploy/deploy-server.sh --with-native-duplex # also install & start native moneypenny-duplex.service
+./deploy/deploy-server.sh --with-quadlet-duplex # also build & install duplex-s2s.container Quadlet
+./deploy/deploy-server.sh --verify             # run post-deploy assertions only
 ```
 
 Post-deploy verification asserts:
 1. Operator Console bound strictly to `127.0.0.1:3000`
 2. `/api/health` reports `status: ok`, `ipc_connected: true`, `native: true`, `ts_connected: true`, and active `llm_model`
-3. When `voice_mode` is `cascaded`, the configured `STT_HEALTH_URL` (default `http://127.0.0.1:9000/health`) responds healthy
+3. When `voice_mode` is `cascaded`, the configured `STT_HEALTH_URL` (default `http://127.0.0.1:9000/health`) responds healthy; when `voice_mode` is `duplex`, `DUPLEX_HEALTH_URL` (default `http://127.0.0.1:8999/health`) responds healthy

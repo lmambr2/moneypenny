@@ -116,6 +116,16 @@ pub struct VoiceData {
     pub data: Bytes,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WhisperTarget {
+    pub channels: Vec<u64>,
+    pub clients: Vec<u16>,
+    /// Optional group whisper (`NewProtocol` flag 0x20): `(group_whisper_type, group_whisper_target, target_id)`
+    /// GroupWhisperType: 0 = ServerGroup (target_id = sgid), 1 = ChannelGroup, 2 = ChannelCommander, 3 = AllClients (target_id = 0)
+    /// GroupWhisperTarget: 0 = AllChannels
+    pub group: Option<(u8, u8, u64)>,
+}
+
 // ---- Event enum (replaces TS EventMap mapped type) --------------------------
 
 #[derive(Debug, Clone)]

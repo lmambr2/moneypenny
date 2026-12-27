@@ -17,19 +17,27 @@ from moneypenny.rights import Identity, RightsEvaluator
 
 ALIASES: dict[str, str] = {
     "p": "play",
+    "pn": "playnext",
     "next": "skip",
+    "go": "jump",
+    "rm": "remove",
     "s": "stop",
     "unpause": "resume",
     "volume": "vol",
     "q": "queue",
+    "now": "np",
     "nowplaying": "np",
     "bl": "blacklist",
+    "ban": "blacklist",
+    "voteskip": "vote",
     "pl": "playlist",
     "fleet": "ships",
     "wo": "workorder",
     "kb": "doctrine",
     "intel": "analyst",
     "reset": "newchat",
+    "roastout": "roastoptout",
+    "patch": "patchdiff",
     "h": "help",
     "valheim": "valheim-mods",
     "vmods": "valheim-mods",
@@ -119,9 +127,11 @@ class CommandRouter:
 
 
 # Safe subset of commands an LLM is permitted to propose via tool calls.
-# High-impact admin actions (kick, moveall, blacklist, voice) are never auto-executed by LLM.
+# High-impact admin actions (kick, moveall, blacklist, voice, broadcast, whisper, unban, clear)
+# are never auto-executed by LLM.
 LLM_PROPOSABLE_COMMANDS: set[str] = {
     "play",
+    "playnext",
     "add",
     "skip",
     "stop",
@@ -130,6 +140,11 @@ LLM_PROPOSABLE_COMMANDS: set[str] = {
     "vol",
     "queue",
     "np",
+    "mode",
+    "album",
+    "artist",
+    "tags",
+    "tidal",
     "playlist",
     "radio",
     "follow",
@@ -143,6 +158,7 @@ LLM_PROPOSABLE_COMMANDS: set[str] = {
     "trade",
     "ships",
     "crew",
+    "patchdiff",
     "doctrine",
     "valheim-mods",
 }
@@ -230,6 +246,11 @@ class BrainDisposer:
             return CommandResult(
                 ok=False,
                 reply="LLM tool proposal rejected: `doctrine reindex` requires direct operator command.",
+            )
+        if canonical == "tidal" and args and args[0].lower() in ("login", "logout"):
+            return CommandResult(
+                ok=False,
+                reply="LLM tool proposal rejected: `tidal login/logout` requires direct operator command.",
             )
         parsed = ParsedCommand(name=canonical, args=args, raw_args=raw_args.strip())
         return await self.router.dispatch(parsed, identity)

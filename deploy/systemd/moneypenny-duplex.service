@@ -1,0 +1,22 @@
+[Unit]
+Description=Moneypenny v2 Local Full-Duplex S2S WebSocket Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/media/storage/moneypenny
+EnvironmentFile=-%h/.config/moneypenny/secrets.env
+Environment=DUPLEX_HOST=127.0.0.1
+Environment=DUPLEX_PORT=8999
+ExecStart=%h/.local/bin/uv run --project app --no-sync moneypenny serve-duplex --host 127.0.0.1 --port 8999
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.cache
+
+[Install]
+WantedBy=default.target

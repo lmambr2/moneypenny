@@ -141,8 +141,26 @@ pub type Result<T> = std::result::Result<T, TsError>;
 #[derive(Debug, Clone)]
 pub enum Target {
     Channel,
+    Server,
     Client { id: i32 },
     Poke { id: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WhisperSpec {
+    pub channels: Vec<u64>,
+    pub clients: Vec<i32>,
+    pub server_group_id: Option<u64>,
+    pub all_clients: bool,
+}
+
+impl WhisperSpec {
+    pub fn is_empty(&self) -> bool {
+        !self.all_clients
+            && self.server_group_id.is_none()
+            && self.channels.is_empty()
+            && self.clients.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +254,11 @@ pub trait TsSessionExt: TsSession {
         message: &str,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     fn set_away(&self, playing: bool) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn set_nickname(&self, nickname: &str) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn set_whisper_target(
+        &self,
+        target: Option<WhisperSpec>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
 /// In-memory session used until Option A/B is chosen, and in tests.
@@ -329,6 +352,12 @@ impl TsSessionExt for MockSession {
         Ok(())
     }
     async fn set_away(&self, _playing: bool) -> Result<()> {
+        Ok(())
+    }
+    async fn set_nickname(&self, _nickname: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn set_whisper_target(&self, _target: Option<WhisperSpec>) -> Result<()> {
         Ok(())
     }
 }

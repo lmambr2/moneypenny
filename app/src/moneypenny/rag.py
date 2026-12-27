@@ -34,6 +34,7 @@ class ParsedDoc:
     tags: list[str]
     valid_until: str | None
     body: str
+    valid_from: str | None = None
 
 
 def safe_doctrine_name(name: str) -> str | None:
@@ -75,6 +76,7 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         tags = [str(t).strip() for t in raw_tags if str(t).strip()]
     else:
         tags = []
+    valid_from = str(meta["valid_from"]).strip() if meta.get("valid_from") else None
     valid_until = str(meta["valid_until"]).strip() if meta.get("valid_until") else None
     return ParsedDoc(
         title=title,
@@ -82,6 +84,7 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         tags=tags,
         valid_until=valid_until,
         body=body.strip(),
+        valid_from=valid_from,
     )
 
 
@@ -180,6 +183,7 @@ class DoctrineStore:
             title=parsed.title or rel_source,
             classification=parsed.classification,
             tags=",".join(parsed.tags),
+            valid_from=parsed.valid_from,
             valid_until=parsed.valid_until,
             content_sha256=sha,
             total_bytes=len(raw_text.encode("utf-8")),

@@ -7,16 +7,30 @@
     <span class="badge {{ 'ok' if radio.enabled else 'warn' }}">{{ 'ON AIR' if radio.enabled else 'OFF AIR' }}</span>
   </div>
   <p class="muted">
+    Active profile: <strong>{{ radio.active_profile or 'default' }}</strong> ·
     Camelot harmonic mixing: <strong>{{ 'Enabled' if radio.harmonic_mixing else 'Disabled' }}</strong> ·
-    Bumper cadence: every <strong>{{ radio.bumper_every_n_tracks }}</strong> tracks (contextual LLM + PiperVoice on Mixer Bus B) ·
+    Bumper cadence: every <strong>{{ radio.bumper_every_n_tracks }}</strong> tracks (<strong>{{ radio.bumper_tracks }}</strong> audio jingles + TTS on Bus B) ·
+    Empty-channel pause: <strong>{{ (radio.empty_channel_stop_sec ~ 's') if radio.empty_channel_stop_sec >= 0 else 'Disabled' }}</strong> ·
     Icecast target: <strong>{{ cfg.icecast_url if cfg.icecast_url else 'Not configured' }}</strong> ·
     Local pool: <strong>{{ radio.library_count }}</strong> tracks.
   </p>
-  <form method="post" action="/actions/radio/toggle" class="row">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" name="state" value="on" class="primary">Start Radio</button>
-    <button type="submit" name="state" value="off" class="danger">Stop Radio</button>
-  </form>
+  <div class="row" style="gap:1rem;flex-wrap:wrap">
+    <form method="post" action="/actions/radio/toggle" class="row" style="margin:0">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" name="state" value="on" class="primary">Start Radio</button>
+      <button type="submit" name="state" value="off" class="danger">Stop Radio</button>
+    </form>
+    <form method="post" action="/actions/radio/profile" class="row" style="margin:0">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <select name="profile" style="min-width:140px">
+        <option value="clear" {{ 'selected' if not radio.active_profile else '' }}>Clear / Default</option>
+        {% for pname in cfg.profiles.keys() | sort %}
+        <option value="{{ pname }}" {{ 'selected' if radio.active_profile == pname else '' }}>{{ pname | capitalize }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit">Apply Profile</button>
+    </form>
+  </div>
 </div>
 
 <div class="card" x-data="{ listening: false }">

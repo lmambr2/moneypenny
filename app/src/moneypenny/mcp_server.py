@@ -166,6 +166,46 @@ MCP_TOOLS: list[Tool] = [
         inputSchema={"type": "object", "properties": {"target": {"type": "string"}}},
     ),
     Tool(
+        name="valheim-mods",
+        description="Inspect installed Valheim BepInEx mods, versions, and load logs.",
+        inputSchema={"type": "object", "properties": {"query": {"type": "string"}}},
+    ),
+    Tool(
+        name="skills",
+        description="List, inspect, or reload operator skills ('list', 'show <name>', 'reload').",
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}},
+    ),
+    Tool(
+        name="tags",
+        description="Show or edit track metadata tags ('show [key]' or 'set [key|current] key=val ...').",
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}},
+    ),
+    Tool(
+        name="tidal",
+        description=(
+            "Search or play Tidal HiFi lossless tracks or inspect Tidal session status "
+            "('status', 'search <query>', 'play <query>')."
+        ),
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}},
+    ),
+    Tool(
+        name="whisper",
+        description=(
+            "Target TeamSpeak voice whisper ('channel <id>', 'client <id|nick>', 'group <id>', 'all', 'clear')."
+        ),
+        inputSchema={"type": "object", "properties": {"args": {"type": "string"}}, "required": ["args"]},
+    ),
+    Tool(
+        name="broadcast",
+        description="Send a server-wide TeamSpeak text broadcast message.",
+        inputSchema={"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]},
+    ),
+    Tool(
+        name="patchdiff",
+        description="Diff current Star Citizen commodity prices and fleet ship specs against stored baselines.",
+        inputSchema={"type": "object", "properties": {"label": {"type": "string"}}},
+    ),
+    Tool(
         name="blacklist",
         description="Blacklist and skip the active track (HIGH IMPACT — requires confirmed=true).",
         inputSchema={"type": "object", "properties": {"reason": {"type": "string"}, "confirmed": {"type": "boolean"}}},
@@ -222,7 +262,7 @@ def build_mcp_router(
         _require_mcp(authorization)
         body = await request.json()
         req_id = body.get("id")
-        method = body.get("method", "")
+        method = str(body.get("method", ""))
         params = body.get("params") or {}
 
         if method == "initialize":
@@ -235,6 +275,9 @@ def build_mcp_router(
                     "capabilities": {"tools": {}},
                 },
             }
+
+        if method == "ping" or method.startswith("notifications/"):
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
             return {
@@ -320,6 +363,13 @@ def _tool_to_command(name: str, args: dict[str, Any]) -> str:
         "trade": "commodity",
         "crew": "mission",
         "roast": "target",
+        "valheim-mods": "query",
+        "skills": "args",
+        "tags": "args",
+        "tidal": "args",
+        "whisper": "args",
+        "broadcast": "message",
+        "patchdiff": "label",
         "blacklist": "reason",
         "moveall": "channel_id",
         "kick": "target",

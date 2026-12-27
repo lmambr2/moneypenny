@@ -44,6 +44,7 @@ class Secrets:
     mcp_token: str
     session_secret: str
     stt_api_key: str = ""
+    tidal_refresh_token: str = ""
 
     @classmethod
     def from_env(cls, data_dir: Path | None = None) -> Secrets:
@@ -77,6 +78,7 @@ class Secrets:
             mcp_token=_read_secret("MCP_TOKEN"),
             session_secret=session_secret,
             stt_api_key=_read_secret("STT_API_KEY"),
+            tidal_refresh_token=_read_secret("TIDAL_REFRESH_TOKEN"),
         )
 
     def status_summary(self) -> dict[str, bool]:
@@ -87,7 +89,7 @@ class Secrets:
             "ts_identity": bool(self.ts_identity),
             "llm_api_key": bool(self.llm_api_key),
             "uex_api_key": bool(self.uex_api_key),
-            "tidal_token": bool(self.tidal_token),
+            "tidal_token": bool(self.tidal_token or self.tidal_refresh_token),
             "spotify_credentials": bool(self.spotify_client_id and self.spotify_client_secret),
             "mcp_token": bool(self.mcp_token),
             "session_secret": bool(self.session_secret),
@@ -159,6 +161,49 @@ class MusicSettings(BaseModel):
     crossfade_ms: int = Field(default=2000, ge=0, le=5000)
     allow_lan_streams: bool = False
     allowed_stream_hosts: list[str] = Field(default_factory=list)
+    save_youtube_to_library: bool = False
+    tidal_quality: Literal["LOW", "HIGH", "LOSSLESS", "HI_RES_LOSSLESS"] = "LOSSLESS"
+
+
+class RadioProfile(BaseModel):
+    genre_filter: list[str] = Field(default_factory=list)
+    mood_filter: list[str] = Field(default_factory=list)
+    bpm_min: float | None = Field(default=None, ge=30.0, le=300.0)
+    bpm_max: float | None = Field(default=None, ge=30.0, le=300.0)
+    bumper_topics: list[str] = Field(default_factory=list)
+
+
+def _default_radio_profiles() -> dict[str, RadioProfile]:
+    return {
+        "ops": RadioProfile(
+            genre_filter=["synthwave", "soundtrack", "electronic", "orchestral"],
+            mood_filter=["focused", "tactical", "driving"],
+            bpm_min=95.0,
+            bpm_max=135.0,
+            bumper_topics=["active operations", "logistics readiness", "fleet coordination"],
+        ),
+        "mining": RadioProfile(
+            genre_filter=["ambient", "synthwave", "space", "chill"],
+            mood_filter=["steady", "relaxed", "industrial"],
+            bpm_min=75.0,
+            bpm_max=115.0,
+            bumper_topics=["refinery yield tips", "ore prices", "cargo runs"],
+        ),
+        "combat": RadioProfile(
+            genre_filter=["metal", "rock", "darksynth", "industrial"],
+            mood_filter=["intense", "aggressive", "high-energy"],
+            bpm_min=120.0,
+            bpm_max=180.0,
+            bumper_topics=["weapons hot", "wing cohesion", "shields and flares"],
+        ),
+        "chill": RadioProfile(
+            genre_filter=["lofi", "ambient", "jazz", "downtempo"],
+            mood_filter=["calm", "late-night", "relaxed"],
+            bpm_min=60.0,
+            bpm_max=100.0,
+            bumper_topics=["hangar banter", "station weather", "next jump window"],
+        ),
+    }
 
 
 class RadioSettings(BaseModel):
@@ -175,6 +220,11 @@ class RadioSettings(BaseModel):
     bpm_max: float | None = Field(default=None, ge=30.0, le=300.0)
     bumper_topics: list[str] = Field(default_factory=list)
     llm_bumpers: bool = True
+    active_profile: str = ""
+    profiles: dict[str, RadioProfile] = Field(default_factory=_default_radio_profiles)
+    empty_channel_stop_sec: int = Field(default=-1, ge=-1, le=3600)
+    youtube_seed_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    youtube_seed_queries: list[str] = Field(default_factory=list)
 
 
 class HudSettings(BaseModel):
@@ -216,6 +266,7 @@ class EconomySettings(BaseModel):
     sc_wiki_base_url: str = "https://api.star-citizen.wiki/api/v2"
     cache_ttl_minutes: int = Field(default=60, ge=5, le=1440)
     ship_list_filename: str = "Ship_List.md"
+    patch_diff_interval_hours: float = Field(default=24.0, ge=0.0, le=720.0)
 
 
 class RoastSettings(BaseModel):

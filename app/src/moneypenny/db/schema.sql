@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS doctrine_docs (
   title TEXT NOT NULL DEFAULT '',
   classification TEXT NOT NULL DEFAULT 'unclassified',
   tags TEXT NOT NULL DEFAULT '',
+  valid_from TEXT,
   valid_until TEXT,
   content_sha256 TEXT NOT NULL DEFAULT '',
   chunks INTEGER NOT NULL DEFAULT 0,
@@ -148,6 +149,7 @@ CREATE TABLE IF NOT EXISTS doctrine_chunks (
   heading TEXT NOT NULL DEFAULT '',
   classification TEXT NOT NULL DEFAULT 'unclassified',
   tags TEXT NOT NULL DEFAULT '',
+  valid_from TEXT,
   valid_until TEXT,
   content TEXT NOT NULL,
   embedding BLOB,
@@ -309,6 +311,15 @@ CREATE TABLE IF NOT EXISTS economy_terminal_snapshots (
   ingest_job_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_econ_snap_status ON economy_terminal_snapshots(status, captured_at DESC);
+
+CREATE TABLE IF NOT EXISTS economy_patch_baselines (
+  kind TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  patch_label TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (kind, entity_key)
+);
 
 -- ── File-Drop & Roast ───────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS ingested_files (

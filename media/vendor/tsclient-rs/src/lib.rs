@@ -61,6 +61,7 @@ pub use types::{
     ChannelInfo,
     PokeEvent,
     VoiceData,
+    WhisperTarget,
     FileUploadInfo,
     FileDownloadInfo,
     FileTransferStatusInfo,

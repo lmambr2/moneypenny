@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from moneypenny.config import RadioSettings
@@ -80,7 +81,7 @@ def harmonic_compatibility(cur_key: tuple[int, str] | None, cand_key: tuple[int,
 
 
 class RadioDirector:
-    """Format clock + smart/harmonic rotation + Bus B bumper announcer."""
+    """Format clock + smart/harmonic rotation + Bus B/jingle bumper announcer."""
 
     def __init__(
         self,
@@ -90,6 +91,7 @@ class RadioDirector:
         settings: RadioSettings,
         speak_callback: Any | None = None,
         llm: Any | None = None,
+        external_resolver: Callable[[str], Awaitable[Track | None]] | None = None,
     ) -> None:
         self.db = db
         self.library = library
@@ -97,19 +99,56 @@ class RadioDirector:
         self.settings = settings
         self.speak_callback = speak_callback
         self.llm = llm
+        self.external_resolver = external_resolver
         self.enabled: bool = settings.enabled
         self.tracks_since_bumper: int = 0
         self._recent_keys: deque[str] = deque(maxlen=25)
         self._recent_artists: deque[str] = deque(maxlen=max(1, settings.min_artist_repeat_tracks))
         self._last_camelot: tuple[int, str] | None = None
 
+    def _bumper_pool(self) -> list[Track]:
+        tags_by_key = {row["track_key"]: row for row in self.db.list_all_track_tags()}
+        return [
+            t
+            for t in self.library.tracks
+            if not self.db.is_blacklisted(t.track_key) and bool((tags_by_key.get(t.track_key) or {}).get("bumper"))
+        ]
+
+    def pick_audio_bumper(self) -> Track | None:
+        pool = self._bumper_pool()
+        return random.choice(pool) if pool else None
+
+    def apply_profile(self, name: str) -> bool:
+        key = name.strip().lower()
+        if key in ("off", "clear", "none", ""):
+            self.settings.active_profile = ""
+            self.settings.genre_filter = []
+            self.settings.mood_filter = []
+            self.settings.bpm_min = None
+            self.settings.bpm_max = None
+            self.settings.bumper_topics = []
+            return True
+        profile = self.settings.profiles.get(key)
+        if profile is None:
+            return False
+        self.settings.active_profile = key
+        self.settings.genre_filter = list(profile.genre_filter)
+        self.settings.mood_filter = list(profile.mood_filter)
+        self.settings.bpm_min = profile.bpm_min
+        self.settings.bpm_max = profile.bpm_max
+        self.settings.bumper_topics = list(profile.bumper_topics)
+        return True
+
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
             "station_name": self.settings.station_name,
+            "active_profile": self.settings.active_profile,
             "harmonic_mixing": self.settings.harmonic_mixing,
             "bumper_every_n_tracks": self.settings.bumper_every_n_tracks,
             "tracks_since_bumper": self.tracks_since_bumper,
+            "bumper_tracks": len(self._bumper_pool()),
+            "empty_channel_stop_sec": self.settings.empty_channel_stop_sec,
             "icecast_url": self.settings.icecast_url,
             "library_count": len(self.library.tracks),
         }
@@ -177,18 +216,59 @@ class RadioDirector:
         self._last_camelot = to_camelot(tags.get("musical_key"), tags.get("key_scale"))
         return chosen
 
+    def _pick_seed_query(self) -> str:
+        candidates = [
+            *(q.strip() for q in self.settings.youtube_seed_queries if q.strip()),
+            *(g.strip() for g in self.settings.genre_filter if g.strip()),
+            *(t.strip() for t in self.settings.bumper_topics if t.strip()),
+        ]
+        return random.choice(candidates) if candidates else ""
+
     async def on_player_idle(self) -> Track | None:
         if not self.enabled or not self.settings.dead_air_fill:
             return None
-        nxt = self.pick_next_track()
+        nxt: Track | None = None
+        want_external = (
+            self.settings.youtube_seed_ratio > 0.0
+            and self.external_resolver is not None
+            and random.random() < self.settings.youtube_seed_ratio
+        )
+        if want_external and self.external_resolver is not None:
+            seed_q = self._pick_seed_query()
+            if seed_q:
+                cand = await self.external_resolver(seed_q)
+                if (
+                    cand is not None
+                    and not self.db.is_blacklisted(cand.track_key)
+                    and self.music.check_genre_allowed(cand)[0]
+                ):
+                    nxt = cand
+        if nxt is None:
+            nxt = self.pick_next_track()
+        if nxt is None and self.external_resolver is not None:
+            seed_q = self._pick_seed_query()
+            if seed_q:
+                cand = await self.external_resolver(seed_q)
+                if (
+                    cand is not None
+                    and not self.db.is_blacklisted(cand.track_key)
+                    and self.music.check_genre_allowed(cand)[0]
+                ):
+                    nxt = cand
         if nxt is None:
             return None
 
         self.tracks_since_bumper += 1
-        if self.tracks_since_bumper >= self.settings.bumper_every_n_tracks and self.speak_callback is not None:
+        if self.tracks_since_bumper >= self.settings.bumper_every_n_tracks:
             self.tracks_since_bumper = 0
-            bumper = await self.compose_bumper(nxt)
-            await self.speak_callback(bumper)
+            jingle = self.pick_audio_bumper()
+            if jingle is not None:
+                await self.music.enqueue(jingle, play_now=True)
+                await self.music.enqueue(nxt, play_next=True)
+                return nxt
+            if self.speak_callback is not None:
+                bumper = await self.compose_bumper(nxt)
+                await self.speak_callback(bumper)
 
         await self.music.enqueue(nxt, play_now=True)
         return nxt

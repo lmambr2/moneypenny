@@ -8,10 +8,12 @@
 #   ./deploy/deploy-server.sh                    # pull -> build media -> sync app -> restart -> verify
 #   ./deploy/deploy-server.sh --app-only         # skip cargo build & restart moneypenny-app only
 #   ./deploy/deploy-server.sh --install-units    # overwrite ~/.config/systemd/user/moneypenny-*.service templates
-#   ./deploy/deploy-server.sh --with-native-stt  # also build/install native moneypenny-whisper.service
-#   ./deploy/deploy-server.sh --with-quadlet-stt # also build/install Podman whisper-server Quadlet (alias: --build-stt)
-#   ./deploy/deploy-server.sh --verify           # post-deploy assertions only
-#   ./deploy/deploy-server.sh --no-pull          # deploy working tree as-is
+#   ./deploy/deploy-server.sh --with-native-stt    # also build/install native moneypenny-whisper.service
+#   ./deploy/deploy-server.sh --with-quadlet-stt   # also build/install Podman whisper-server Quadlet (alias: --build-stt)
+#   ./deploy/deploy-server.sh --with-native-duplex # also install native moneypenny-duplex.service
+#   ./deploy/deploy-server.sh --with-quadlet-duplex # also build/install Podman duplex-s2s Quadlet
+#   ./deploy/deploy-server.sh --verify             # post-deploy assertions only
+#   ./deploy/deploy-server.sh --no-pull            # deploy working tree as-is
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,6 +27,8 @@ APP_ONLY=0
 INSTALL_UNITS=0
 WITH_NATIVE_STT=0
 WITH_QUADLET_STT=0
+WITH_NATIVE_DUPLEX=0
+WITH_QUADLET_DUPLEX=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,7 +38,9 @@ while [[ $# -gt 0 ]]; do
     --install-units) INSTALL_UNITS=1 ;;
     --with-native-stt) WITH_NATIVE_STT=1 ;;
     --with-quadlet-stt|--build-stt) WITH_QUADLET_STT=1 ;;
-    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --with-native-duplex) WITH_NATIVE_DUPLEX=1 ;;
+    --with-quadlet-duplex) WITH_QUADLET_DUPLEX=1 ;;
+    -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "deploy: unknown argument: $1" >&2; exit 1 ;;
   esac
   shift
@@ -42,6 +48,10 @@ done
 
 if [[ $WITH_NATIVE_STT -eq 1 && $WITH_QUADLET_STT -eq 1 ]]; then
   echo "deploy: choose either --with-native-stt or --with-quadlet-stt, not both" >&2
+  exit 1
+fi
+if [[ $WITH_NATIVE_DUPLEX -eq 1 && $WITH_QUADLET_DUPLEX -eq 1 ]]; then
+  echo "deploy: choose either --with-native-duplex or --with-quadlet-duplex, not both" >&2
   exit 1
 fi
 
@@ -126,7 +136,7 @@ verify() {
     fail=1
   fi
 
-  # 3. External/resident STT check (works with Docker, native systemd, Quadlet, or /v1 probe)
+  # 3. External/resident STT or Duplex S2S check
   if [[ "$health" == *'"voice_mode":"cascaded"'* ]]; then
     local stt_url="${STT_HEALTH_URL:-http://127.0.0.1:9000/health}"
     local stt
@@ -137,8 +147,18 @@ verify() {
       warn "STT endpoint did not answer on $stt_url (check Docker/systemd STT or voice.whisper_url)"
       fail=1
     fi
+  elif [[ "$health" == *'"voice_mode":"duplex"'* ]]; then
+    local duplex_url="${DUPLEX_HEALTH_URL:-http://127.0.0.1:8999/health}"
+    local dup
+    dup="$(run_target "curl -fsS --max-time 5 $(printf '%q' "$duplex_url")")" || true
+    if [[ -n "$dup" ]]; then
+      ok "Duplex S2S endpoint healthy ($duplex_url)"
+    else
+      warn "Duplex S2S endpoint did not answer on $duplex_url (check duplex-s2s container or moneypenny-duplex.service)"
+      fail=1
+    fi
   else
-    ok "STT health probe skipped (voice_mode is not cascaded)"
+    ok "Voice health probe skipped (voice_mode is off)"
   fi
 
   [[ $fail -eq 0 ]] || die "post-deploy verification FAILED"
@@ -181,6 +201,19 @@ elif [[ $WITH_QUADLET_STT -eq 1 ]]; then
     cp deploy/quadlets/whisper-server.container ~/.config/containers/systemd/ && \
     systemctl --user daemon-reload && \
     systemctl --user restart whisper-server.service"
+fi
+
+if [[ $WITH_NATIVE_DUPLEX -eq 1 ]]; then
+  echo "==> Installing native moneypenny-duplex.service"
+  install_unit "moneypenny-duplex.service"
+  run_target "systemctl --user daemon-reload && systemctl --user enable moneypenny-duplex.service && systemctl --user restart moneypenny-duplex.service"
+elif [[ $WITH_QUADLET_DUPLEX -eq 1 ]]; then
+  echo "==> Building & installing Podman duplex-s2s Quadlet"
+  run_target "podman build -t localhost/moneypenny-duplex-s2s:latest -f deploy/quadlets/duplex-s2s.Containerfile . && \
+    mkdir -p ~/.config/containers/systemd && \
+    cp deploy/quadlets/duplex-s2s.container ~/.config/containers/systemd/ && \
+    systemctl --user daemon-reload && \
+    systemctl --user restart duplex-s2s.service"
 fi
 
 echo "==> Installing/preserving user systemd units & restarting services"
