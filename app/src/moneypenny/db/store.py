@@ -230,7 +230,16 @@ class Database:
             ).fetchone()
         if row is None:
             return AppSettings()
-        return AppSettings.model_validate_json(row["data_json"])
+        raw_obj = json.loads(row["data_json"])
+        if isinstance(raw_obj, dict):
+            radio_obj = raw_obj.get("radio")
+            if not isinstance(radio_obj, dict) or "empty_channel_stop_sec" not in radio_obj:
+                settings = AppSettings.model_validate(raw_obj)
+                settings.auto_follow = True
+                settings.radio.empty_channel_stop_sec = 10
+                self.save_settings(settings)
+                return settings
+        return AppSettings.model_validate(raw_obj)
 
     def save_settings(self, settings: AppSettings) -> int:
         payload = settings.model_dump_json()

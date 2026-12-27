@@ -212,7 +212,7 @@ class LlmClient:
         use_tools = (
             disposer is not None and caller is not None and self.settings.enable_tool_calling and not analyst
         )
-        tools_schema = (disposer.openai_tools() or None) if (use_tools and disposer is not None) else None
+        tools_schema = (disposer.openai_tools(caller) or None) if (use_tools and disposer is not None) else None
 
         last_err = "No LLM endpoint configured."
         for raw_url, model in self._targets(analyst=analyst):
@@ -438,7 +438,7 @@ class LlmClient:
         use_tools = (
             disposer is not None and caller is not None and self.settings.enable_tool_calling and not analyst
         )
-        tools_schema = (disposer.openai_tools() or None) if (use_tools and disposer is not None) else None
+        tools_schema = (disposer.openai_tools(caller) or None) if (use_tools and disposer is not None) else None
 
         last_err = "No LLM endpoint configured."
         for raw_url, model in self._targets(analyst=analyst):
@@ -487,25 +487,106 @@ class LlmClient:
                             collected.append(piece)
                             yield piece
 
-                    if tool_accum and disposer is not None and caller is not None and tools_schema is not None:
-                        reconstructed = [
+                if tool_accum and disposer is not None and caller is not None and tools_schema is not None:
+                    remaining = max(1, min(8, disposer.max_calls))
+                    followup_msgs = list(messages)
+                    all_tool_replies: list[str] = []
+                    cur_calls = [
+                        {
+                            "id": v["id"] or f"call_{k}",
+                            "type": "function",
+                            "function": {"name": v["name"], "arguments": v["arguments"]},
+                        }
+                        for k, v in sorted(tool_accum.items())
+                    ]
+                    cur_assistant_content = "".join(collected)
+                    produced_followup_text = False
+                    while cur_calls and remaining > 0:
+                        executed = await self._run_disposer_calls(
+                            cur_calls, disposer, caller, limit=remaining
+                        )
+                        remaining -= len(executed)
+                        all_tool_replies.extend(r for _, _, r in executed)
+                        followup_msgs.append(
                             {
-                                "id": v["id"] or f"call_{k}",
-                                "type": "function",
-                                "function": {"name": v["name"], "arguments": v["arguments"]},
+                                "role": "assistant",
+                                "content": cur_assistant_content,
+                                "tool_calls": cur_calls[: len(executed)],
                             }
-                            for k, v in sorted(tool_accum.items())
-                        ]
-                        executed = await self._run_disposer_calls(reconstructed, disposer, caller)
-                        summary = " ".join(r for _, _, r in executed)
-                        if summary:
-                            collected.append(summary)
-                            yield summary
+                        )
+                        for tc_id, fn_name, tool_reply in executed:
+                            followup_msgs.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc_id,
+                                    "name": fn_name,
+                                    "content": tool_reply,
+                                }
+                            )
+                        next_tools = tools_schema if remaining > 0 else None
+                        f_payload = self._build_payload(
+                            raw_url, model, followup_msgs, analyst=analyst, tools=next_tools, stream=True
+                        )
+                        next_accum: dict[int, dict[str, str]] = {}
+                        next_text_parts: list[str] = []
+                        async with self._client.stream(
+                            "POST", f"{base}/chat/completions", headers=self._headers(), json=f_payload
+                        ) as f_res:
+                            if f_res.status_code != 200:
+                                break
+                            async for f_line in f_res.aiter_lines():
+                                fs = f_line.strip()
+                                if not fs or not fs.startswith("data:"):
+                                    continue
+                                f_data = fs[5:].strip()
+                                if f_data == "[DONE]":
+                                    break
+                                try:
+                                    f_chunk = json.loads(f_data)
+                                except json.JSONDecodeError:
+                                    continue
+                                f_choices = f_chunk.get("choices") or []
+                                if not f_choices:
+                                    continue
+                                f_delta = f_choices[0].get("delta") or {}
+                                for tc in f_delta.get("tool_calls") or []:
+                                    idx = int(tc.get("index", 0))
+                                    slot = next_accum.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                                    if tc.get("id"):
+                                        slot["id"] = str(tc["id"])
+                                    fn = tc.get("function") or {}
+                                    if fn.get("name"):
+                                        slot["name"] += str(fn["name"])
+                                    if fn.get("arguments"):
+                                        slot["arguments"] += str(fn["arguments"])
+                                f_piece = f_delta.get("content")
+                                if isinstance(f_piece, str) and f_piece:
+                                    produced_followup_text = True
+                                    next_text_parts.append(f_piece)
+                                    collected.append(f_piece)
+                                    yield f_piece
+                        cur_assistant_content = "".join(next_text_parts)
+                        cur_calls = (
+                            [
+                                {
+                                    "id": v["id"] or f"call_{k}",
+                                    "type": "function",
+                                    "function": {"name": v["name"], "arguments": v["arguments"]},
+                                }
+                                for k, v in sorted(next_accum.items())
+                            ]
+                            if (next_accum and remaining > 0)
+                            else []
+                        )
+                    if not produced_followup_text and all_tool_replies:
+                        summary = " ".join(all_tool_replies)
+                        collected.append(summary)
+                        yield summary
 
-                    full_text = "".join(collected).strip()
-                    if full_text:
-                        self.memory.append(session_key, prompt, full_text)
-                        return
+                full_text = "".join(collected).strip()
+                if full_text:
+                    self.memory.append(session_key, prompt, full_text)
+                    return
             except Exception as exc:
                 last_err = str(exc)
                 log.warning("LLM stream target %s (%s) failed: %s", base, model, exc)

@@ -555,7 +555,7 @@ async def test_queue_parity_commands_tags_yt_saved_and_roast(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_spotify_oauth_track_and_collection_mock(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if "accounts.spotify.com/api/token" in str(request.url):
+        if request.url.host == "accounts.spotify.com" and request.url.path == "/api/token":
             return httpx.Response(200, json={"access_token": "tok123", "expires_in": 3600})
         if "/v1/tracks/" in str(request.url):
             return httpx.Response(200, json={"name": "Starlight", "artists": [{"name": "SynthOne"}]})
@@ -756,7 +756,7 @@ async def test_tidal_hifi_oauth_jit_collections_search_and_fallthrough(tmp_path:
     )
 
     def oembed_handler(request: httpx.Request) -> httpx.Response:
-        if "oembed.tidal.com" in str(request.url):
+        if request.url.host == "oembed.tidal.com":
             return httpx.Response(200, json={"title": "Fallback Song", "author_name": "Fallback Artist"})
         return httpx.Response(404)
 
@@ -882,3 +882,153 @@ async def test_tidal_hifi_oauth_jit_collections_search_and_fallthrough(tmp_path:
         assert await runtime.music.resolve_query("https://open.spotify.com/album/1234567890abc") is None
 
     runtime.db.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_teamspeak_stops_music_ignores_afk_and_resumes_in_joined_channel(tmp_path: Path) -> None:
+    from moneypenny.config import AppSettings
+
+    # 1. Defaults match v1 auto-follow + 10s empty-channel auto-pause
+    defaults = AppSettings()
+    assert defaults.auto_follow is True
+    assert defaults.radio.empty_channel_stop_sec == 10
+
+    # 2. Legacy SQLite settings row missing empty_channel_stop_sec upgrades once, then preserves overrides
+    legacy_db = Database(tmp_path / "legacy.db")
+    try:
+        legacy_payload = json.dumps({"bot_nickname": "LegacyBot", "auto_follow": False, "radio": {"enabled": True}})
+        with legacy_db._lock:
+            legacy_db._conn.execute(
+                "INSERT INTO settings(key, version, data_json, updated_at) VALUES (?, ?, ?, ?)",
+                ("app_settings", 1, legacy_payload, 1),
+            )
+            legacy_db._conn.commit()
+        upgraded = legacy_db.get_settings()
+        assert upgraded.auto_follow is True
+        assert upgraded.radio.empty_channel_stop_sec == 10
+        assert upgraded.bot_nickname == "LegacyBot"
+        # Explicit operator opt-out after upgrade is preserved verbatim
+        upgraded.auto_follow = False
+        upgraded.radio.empty_channel_stop_sec = -1
+        legacy_db.save_settings(upgraded)
+        reloaded = legacy_db.get_settings()
+        assert reloaded.auto_follow is False
+        assert reloaded.radio.empty_channel_stop_sec == -1
+    finally:
+        legacy_db.close()
+
+    # 3. End-to-end manual playback pause when alone, AFK ignore, and single-event move+resume
+    class _PresenceIpc(_FakeIpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ts_client_id = 1
+            self.ts_channel_id = 20
+            self.channels: list[dict[str, Any]] = [
+                {"id": 10, "name": "AFK / Away"},
+                {"id": 20, "name": "Ops"},
+                {"id": 30, "name": "Bridge"},
+            ]
+            self.clients = [
+                {"id": 1, "nickname": "Moneypenny", "channel_id": 20, "client_type": 0, "server_groups": []},
+                {"id": 10, "nickname": "Commander", "channel_id": 20, "client_type": 0, "server_groups": ["6"]},
+            ]
+            self.joined: list[int | None] = []
+            self.paused_calls = 0
+            self.resumed_calls = 0
+
+        async def list_channels(self) -> list[dict[str, Any]]:
+            return list(self.channels)
+
+        async def join_channel_rpc(
+            self, *, channel_id: int | None = None, channel_name: str | None = None
+        ) -> tuple[bool, str]:
+            _ = channel_name
+            self.joined.append(channel_id)
+            if channel_id and channel_id > 0:
+                self.ts_channel_id = int(channel_id)
+                for c in self.clients:
+                    if int(c["id"]) == self.ts_client_id:
+                        c["channel_id"] = int(channel_id)
+            return True, "ok"
+
+        async def pause(self) -> bool:
+            self.paused_calls += 1
+            return True
+
+        async def resume(self) -> bool:
+            self.resumed_calls += 1
+            return True
+
+    runtime = _make_runtime(tmp_path / "rt")
+    try:
+        (runtime.paths.music_dir / "ops_theme.mp3").write_bytes(b"fake")
+        runtime.library.scan()
+        fake_ipc = _PresenceIpc()
+        runtime.ipc = fake_ipc  # type: ignore[assignment]
+        runtime.music.ipc = fake_ipc  # type: ignore[assignment]
+        runtime.hud.ipc = fake_ipc  # type: ignore[assignment]
+        runtime.settings.idle_channel = "AFK / Away"
+        runtime.settings.auto_follow = True
+        runtime.settings.radio.empty_channel_stop_sec = 0
+        runtime.settings.radio.enabled = False
+        runtime.radio.enabled = False
+
+        adm = _admin()
+        r_play = await runtime.router.dispatch_text("!play ops_theme", adm)
+        assert r_play is not None and r_play.ok is True
+        assert runtime.music.current is not None and runtime.music.paused is False
+
+        # Last listener moves to AFK / Away -> bot parks in AFK and pauses playback
+        fake_ipc.clients[1]["channel_id"] = 10
+        await runtime._on_ipc_event({"event": "ts_client_moved", "client_id": 10, "target_channel_id": 10})
+        assert fake_ipc.ts_channel_id == 10
+        assert runtime.music.paused is True
+        assert runtime._radio_paused_alone is True
+
+        # Another listener enters AFK / Away -> music stays paused (AFK never triggers resume)
+        fake_ipc.clients.append(
+            {"id": 11, "nickname": "Sleepy", "channel_id": 10, "client_type": 0, "server_groups": ["7"]}
+        )
+        await runtime._on_ipc_event({"event": "ts_client_enter", "client_id": 11, "nickname": "Sleepy"})
+        assert fake_ipc.ts_channel_id == 10
+        assert runtime.music.paused is True
+        assert runtime._radio_paused_alone is True
+
+        # Listener joins non-AFK Bridge (#30) -> single event moves bot AND immediately resumes playback
+        fake_ipc.clients.append(
+            {"id": 12, "nickname": "Pilot", "channel_id": 30, "client_type": 0, "server_groups": ["7"]}
+        )
+        await runtime._on_ipc_event({"event": "ts_client_enter", "client_id": 12, "nickname": "Pilot"})
+        assert fake_ipc.ts_channel_id == 30
+        assert runtime.music.paused is False
+        assert runtime._radio_paused_alone is False
+        assert fake_ipc.resumed_calls >= 1
+
+        # 4. Empty-server Radio cold-start holds playback until a non-AFK user joins
+        runtime._library_ready = True
+        runtime.music.current = None
+        runtime.music.paused = False
+        runtime.music.queue.clear()
+        runtime.settings.radio.enabled = True
+        runtime.radio.enabled = True
+        runtime._user_stopped_radio = False
+        runtime._radio_paused_alone = False
+        fake_ipc.clients = [
+            {"id": 1, "nickname": "Moneypenny", "channel_id": 10, "client_type": 0, "server_groups": []}
+        ]
+        fake_ipc.ts_channel_id = 10
+        await runtime._fill_radio_when_ready()
+        assert runtime.music.current is None
+        assert runtime._radio_paused_alone is True
+
+        fake_ipc.clients.append(
+            {"id": 15, "nickname": "WingLead", "channel_id": 30, "client_type": 0, "server_groups": ["6"]}
+        )
+        await runtime._on_ipc_event({"event": "ts_client_enter", "client_id": 15, "nickname": "WingLead"})
+        assert fake_ipc.ts_channel_id == 30
+        assert runtime.music.current is not None
+        assert runtime._radio_paused_alone is False
+    finally:
+        await runtime.tidal.close()
+        await runtime.llm.close()
+        runtime.db.close()

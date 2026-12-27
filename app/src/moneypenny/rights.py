@@ -79,6 +79,8 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "doctrine": Role.MEMBER,
     "skills": Role.MEMBER,
     "valheim-mods": Role.MEMBER,
+    "clients": Role.MEMBER,
+    "channels": Role.MEMBER,
     # Music / DJ transport
     "play": Role.DJ,
     "playnext": Role.DJ,
@@ -95,7 +97,6 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "test": Role.DJ,
     "tags": Role.DJ,
     "saveyt": Role.DJ,
-    "tidal": Role.DJ,
     "stop": Role.DJ,
     "pause": Role.DJ,
     "resume": Role.DJ,
@@ -105,6 +106,7 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "unrate": Role.MEMBER,
     "vote": Role.MEMBER,
     "radio": Role.DJ,
+    "tidal": Role.DJ,
     # Analyst / intel
     "analyst": Role.ANALYST,
     "export": Role.ANALYST,
@@ -113,14 +115,18 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "patchdiff": Role.ANALYST,
     # Admin / TS moderation / blacklist
     "blacklist": Role.ADMIN,
-    "unban": Role.ADMIN,
-    "broadcast": Role.ADMIN,
     "follow": Role.DJ,
     "move": Role.DJ,
+    "poke": Role.DJ,
     "moveclient": Role.ADMIN,
     "moveall": Role.ADMIN,
     "kick": Role.ADMIN,
-    "poke": Role.DJ,
+    "channelkick": Role.ADMIN,
+    "ban": Role.ADMIN,
+    "unban": Role.ADMIN,
+    "banlist": Role.ADMIN,
+    "servergroup": Role.ADMIN,
+    "broadcast": Role.ADMIN,
     "voice": Role.ADMIN,
 }
 

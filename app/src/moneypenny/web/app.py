@@ -120,18 +120,48 @@ def _parse_user_aliases_text(raw: str) -> dict[str, str]:
     return out
 
 
+_VALID_OVERRIDE_ROLES = ("guest", "member", "dj", "analyst", "admin")
+
+
 def _parse_command_overrides_text(raw: str) -> dict[str, RightsRule]:
+    """Parse `command = min_role [| sgid1, sgid2] [| uid1, uid2]` (or `:` separator) lines safely."""
     out: dict[str, RightsRule] = {}
     for line in raw.splitlines():
         s = line.strip()
-        if not s or "=" not in s:
+        if not s or s.startswith("#"):
             continue
-        cmd_raw, role_raw = s.split("=", 1)
-        cmd = cmd_raw.strip().lower().lstrip("!")
-        role_str = role_raw.strip().lower()
-        if cmd and role_str in ("guest", "member", "dj", "analyst", "admin"):
-            out[cmd] = RightsRule(min_role=role_str)  # type: ignore[arg-type]
+        sep = "=" if "=" in s else (":" if ":" in s else "")
+        if not sep:
+            continue
+        cmd_raw, rhs = s.split(sep, 1)
+        cmd_clean = cmd_raw.strip().lower().lstrip("!")
+        cmd = ALIASES.get(cmd_clean, cmd_clean)
+        if not cmd:
+            continue
+        parts = [p.strip() for p in rhs.split("|")]
+        role_tok = parts[0].lower() if parts and parts[0] else "admin"
+        min_role = role_tok if role_tok in _VALID_OVERRIDE_ROLES else "admin"
+        sgids = _split_csv(parts[1]) if len(parts) >= 2 else []
+        uids = _split_csv(parts[2]) if len(parts) >= 3 else []
+        out[cmd] = RightsRule(
+            min_role=min_role,  # type: ignore[arg-type]
+            allowed_server_groups=sgids,
+            allowed_uids=uids,
+        )
     return out
+
+
+def _format_command_overrides_text(overrides: dict[str, RightsRule]) -> str:
+    lines: list[str] = []
+    for cmd in sorted(overrides.keys()):
+        rule = overrides[cmd]
+        parts = [rule.min_role]
+        if rule.allowed_server_groups or rule.allowed_uids:
+            parts.append(", ".join(rule.allowed_server_groups))
+        if rule.allowed_uids:
+            parts.append(", ".join(rule.allowed_uids))
+        lines.append(f"{cmd} = {' | '.join(parts)}")
+    return "\n".join(lines)
 
 
 class _DryRunDisposer(BrainDisposer):
@@ -142,9 +172,27 @@ class _DryRunDisposer(BrainDisposer):
         self.recorded: list[dict[str, str]] = []
 
     async def dispose_tool_call(self, tool_name: str, raw_args: str, identity: Identity) -> CommandResult:
+        import shlex
+
         canonical = ALIASES.get(tool_name.strip().lower(), tool_name.strip().lower())
         if canonical not in LLM_PROPOSABLE_COMMANDS:
             msg = f"Dry-run rejected: `{canonical}` is not LLM-proposable."
+            self.recorded.append({"command": canonical, "args": raw_args.strip(), "status": "rejected", "reason": msg})
+            return CommandResult(ok=False, reply=msg)
+        if self._allowed_commands is not None and canonical not in self.effective_commands:
+            msg = f"Dry-run rejected: `{canonical}` is not permitted by active skill."
+            self.recorded.append({"command": canonical, "args": raw_args.strip(), "status": "rejected", "reason": msg})
+            return CommandResult(ok=False, reply=msg)
+        try:
+            args = shlex.split(raw_args) if raw_args.strip() else []
+        except ValueError:
+            args = raw_args.split()
+        if canonical == "doctrine" and args and args[0].lower() == "reindex":
+            msg = "Dry-run rejected: `doctrine reindex` requires direct operator command."
+            self.recorded.append({"command": canonical, "args": raw_args.strip(), "status": "rejected", "reason": msg})
+            return CommandResult(ok=False, reply=msg)
+        if canonical == "tidal" and args and args[0].lower() in ("login", "logout"):
+            msg = "Dry-run rejected: `tidal login/logout` requires direct operator command."
             self.recorded.append({"command": canonical, "args": raw_args.strip(), "status": "rejected", "reason": msg})
             return CommandResult(ok=False, reply=msg)
         allowed, reason = self.router.rights.check_command(canonical, identity)
@@ -1412,9 +1460,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             await runtime.ipc.list_server_groups() if (runtime.ipc.connected and runtime.ipc.ts_connected) else []
         )
         aliases_text = "\n".join(f"{k} = {v}" for k, v in sorted(runtime.settings.voice.user_aliases.items()))
-        overrides_text = "\n".join(
-            f"{k} = {v.min_role}" for k, v in sorted(runtime.settings.rights.command_overrides.items())
-        )
+        command_overrides_text = _format_command_overrides_text(runtime.settings.rights.command_overrides)
         return _TEMPLATES.TemplateResponse(
             request,
             "settings.html",
@@ -1424,7 +1470,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 "settings",
                 cfg=runtime.settings,
                 aliases_text=aliases_text,
-                command_overrides_text=overrides_text,
+                command_overrides_text=command_overrides_text,
                 ts_server_groups=ts_groups,
                 secrets_status=runtime.secrets.status_summary(),
                 tidal_status=runtime.tidal.status(
@@ -1578,6 +1624,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             updated.music.crossfade_ms = max(0, min(5000, int(float(str(form.get("music_crossfade_ms"))))))
         if "music_allowed_stream_hosts" in form:
             updated.music.allowed_stream_hosts = _split_csv(str(form.get("music_allowed_stream_hosts") or ""))
+        if "music_tidal_bridge_url" in form:
+            updated.music.tidal_bridge_url = str(form.get("music_tidal_bridge_url") or "").strip()
         if "music_tidal_quality" in form:
             tq = str(form.get("music_tidal_quality") or "").strip().upper()
             if tq in ("LOW", "HIGH", "LOSSLESS", "HI_RES_LOSSLESS"):
@@ -1745,6 +1793,11 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         llm_health = await runtime.llm.health()
         voice_diag = runtime.voice.diagnostics()
         skills_diag = runtime.skills.diagnostics()
+        tidal_diag = await runtime.tidal.check_status_live(
+            tidal_token=runtime.secrets.tidal_token,
+            tidal_refresh_token=runtime.secrets.tidal_refresh_token,
+            quality=runtime.settings.music.tidal_quality,
+        )
         return _TEMPLATES.TemplateResponse(
             request,
             "diagnostics.html",
@@ -1756,11 +1809,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 llm_health=llm_health,
                 voice_diag=voice_diag,
                 skills_diag=skills_diag,
-                tidal_diag=runtime.tidal.status(
-                    tidal_token=runtime.secrets.tidal_token,
-                    tidal_refresh_token=runtime.secrets.tidal_refresh_token,
-                    quality=runtime.settings.music.tidal_quality,
-                ),
+                tidal_diag=tidal_diag,
                 secrets_status=runtime.secrets.status_summary(),
             ),
         )

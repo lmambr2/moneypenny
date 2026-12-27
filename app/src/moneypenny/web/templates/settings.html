@@ -165,7 +165,11 @@
           <input name="music_allowed_stream_hosts" value="{{ cfg.music.allowed_stream_hosts | join(', ') }}">
         </div>
         <div>
-          <label>Tidal Audio Quality</label>
+          <label>Tidal Bridge URL (optional external :8081; blank = native)</label>
+          <input name="music_tidal_bridge_url" value="{{ cfg.music.tidal_bridge_url }}" placeholder="http://127.0.0.1:8081">
+        </div>
+        <div>
+          <label>Tidal HiFi Quality</label>
           <select name="music_tidal_quality">
             {% for opt in ['LOW', 'HIGH', 'LOSSLESS', 'HI_RES_LOSSLESS'] %}
             <option value="{{ opt }}" {{ 'selected' if cfg.music.tidal_quality == opt else '' }}>{{ opt }}</option>
@@ -234,7 +238,7 @@
           <div><label>VAD Silence (ms)</label><input name="voice_silence_ms" type="number" min="200" max="3000" value="{{ cfg.voice.silence_ms }}"></div>
           <div><label>Radio Bumper Every N Tracks</label><input name="radio_bumper_every_n_tracks" type="number" min="1" max="20" value="{{ cfg.radio.bumper_every_n_tracks }}"></div>
           <div><label>Radio Min Artist Repeat</label><input name="radio_min_artist_repeat_tracks" type="number" min="0" max="50" value="{{ cfg.radio.min_artist_repeat_tracks }}"></div>
-          <div><label>Radio Empty-Channel Pause (sec, -1 off)</label><input name="radio_empty_channel_stop_sec" type="number" min="-1" max="3600" value="{{ cfg.radio.empty_channel_stop_sec }}"></div>
+          <div><label>Empty-Channel / Empty-Server Auto-Pause (sec, -1 off)</label><input name="radio_empty_channel_stop_sec" type="number" min="-1" max="3600" value="{{ cfg.radio.empty_channel_stop_sec }}"></div>
           <div><label>Radio YouTube Seed Ratio (0–1)</label><input name="radio_youtube_seed_ratio" type="number" step="0.05" min="0" max="1" value="{{ cfg.radio.youtube_seed_ratio }}"></div>
           <div><label>Radio YouTube Seed Queries (CSV)</label><input name="radio_youtube_seed_queries" value="{{ cfg.radio.youtube_seed_queries | join(', ') }}"></div>
           <div><label>HUD Min Interval (sec)</label><input name="hud_min_interval_sec" type="number" step="0.5" min="2" max="300" value="{{ cfg.hud.min_interval_sec }}"></div>
@@ -329,6 +333,10 @@
           <label>Doctrine Classified Group IDs (sgid, comma-separated)</label>
           <input name="rights_class_classified_groups" value="{{ cfg.rights.classification_groups.get('classified', []) | join(', ') }}">
         </div>
+      </div>
+      <div>
+        <label>Per-Command Rank &amp; Server Group Overrides (one <code>command = min_role | sgids | uids</code> per line)</label>
+        <textarea name="rights_command_overrides" rows="3" placeholder="kick = admin | 8&#10;moveclient = analyst | 8, 9">{{ command_overrides_text }}</textarea>
       </div>
       <label class="row"><input type="checkbox" name="rights_default_deny" {{ 'checked' if cfg.rights.default_deny else '' }} style="width:auto"> Enforce Default-Deny Rank Gating</label>
       <div>

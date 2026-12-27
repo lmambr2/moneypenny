@@ -105,6 +105,18 @@ async def test_live_rust_media_and_python_ipc_roundtrip(tmp_path: Path) -> None:
         # Instant barge-in flush
         assert await client.flush_voice()
         await client.set_duck(False)
+
+        # TS admin RPCs return structured ok=False errors cleanly when TS6_HOST is unset
+        ok_kick, msg_kick = await client.kick_client_rpc(42, "test", from_server=True)
+        assert ok_kick is False and "not connected" in msg_kick.lower()
+        ok_ban, msg_ban, ban_id = await client.ban_client_rpc(client_id=42, duration_seconds=60, reason="test")
+        assert ok_ban is False and ban_id is None and "not connected" in msg_ban.lower()
+        ok_unban, msg_unban = await client.unban_client_rpc(1)
+        assert ok_unban is False and "not connected" in msg_unban.lower()
+        ok_bans, bans, err_bans = await client.list_bans()
+        assert ok_bans is False and bans == [] and "not connected" in err_bans.lower()
+        ok_sg, msg_sg = await client.modify_server_group_rpc(6, client_db_id=5, add=True)
+        assert ok_sg is False and "not connected" in msg_sg.lower()
     finally:
         await client.stop()
         proc.terminate()
