@@ -742,7 +742,7 @@ requires-dist = [
     { name = "mutagen", specifier = ">=1.48.1" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "onnxruntime", marker = "extra == 'voice'", specifier = ">=1.32.0" },
-    { name = "pillow", specifier = ">=11.0.0" },
+    { name = "pillow", specifier = ">=11.3.0" },
     { name = "piper-tts", marker = "extra == 'voice'", specifier = ">=1.9.2" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.2.0" },
