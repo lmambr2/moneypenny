@@ -9,6 +9,7 @@
 #   --gpu <id>               HIP_VISIBLE_DEVICES index (default: 0)
 #   --random                 Use random weights (skip gated Hugging Face download)
 #   --quick                  Short smoke run (warm-kv 64, 50 frames, no 30s paced soak)
+#   --no-cuda-graph          Disable CUDA/HIP graph capture (sets NO_CUDA_GRAPH=1)
 #   --out <dir>              Output directory (default: ./bench-out/r9700-<timestamp>)
 #   --voice-prompt <path>    Optional voice prompt .pt/.wav for A/B audio output
 set -euo pipefail
@@ -18,6 +19,7 @@ PERSONAPLEX_DIR="${PERSONAPLEX_DIR:-$HOME/personaplex-rocm}"
 GPU_ID=0
 USE_RANDOM=0
 QUICK=0
+NO_GRAPHS=0
 OUT_DIR=""
 VOICE_PROMPT=""
 
@@ -27,9 +29,10 @@ while [[ $# -gt 0 ]]; do
     --gpu) GPU_ID="$2"; shift 2 ;;
     --random) USE_RANDOM=1; shift ;;
     --quick) QUICK=1; shift ;;
+    --no-cuda-graph) NO_GRAPHS=1; shift ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --voice-prompt) VOICE_PROMPT="$2"; shift 2 ;;
-    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "run_r9700_suite: unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -64,6 +67,12 @@ for lvl_file in /sys/class/drm/card*/device/power_dpm_force_performance_level; d
 done
 
 export HIP_VISIBLE_DEVICES="$GPU_ID"
+export NO_TORCH_COMPILE=1
+if [[ "$NO_GRAPHS" -eq 1 ]]; then
+  export NO_CUDA_GRAPH=1
+else
+  unset NO_CUDA_GRAPH
+fi
 export PYTHONPATH="$PERSONAPLEX_DIR/moshi${PYTHONPATH:+:$PYTHONPATH}"
 
 PY_BIN="${PYTHON_BIN:-python3}"
@@ -115,10 +124,13 @@ BENCH_ARGS=(
 if [[ "$USE_RANDOM" -eq 1 ]]; then
   BENCH_ARGS+=(--random)
 fi
+if [[ "$NO_GRAPHS" -eq 1 ]]; then
+  BENCH_ARGS+=(--no-cuda-graph)
+fi
 if [[ "$QUICK" -eq 1 ]]; then
   BENCH_ARGS+=(--warm-kv 64 --frames 50 --ab-frames 25)
 else
-  BENCH_ARGS+=(--warm-kv 3000 --frames 200 --paced-seconds 30 --ab-frames 125)
+  BENCH_ARGS+=(--warm-kv 3000 --frames 200 --paced-seconds 30 --ab-frames 175)
 fi
 if [[ -n "$VOICE_PROMPT" ]]; then
   BENCH_ARGS+=(--voice-prompt "$VOICE_PROMPT")

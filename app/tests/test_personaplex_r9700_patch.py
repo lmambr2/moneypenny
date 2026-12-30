@@ -63,6 +63,17 @@ def _build_synthetic_personaplex_repo(root: Path) -> None:
     (root / "moshi/moshi/kernels").mkdir(parents=True)
     (root / "moshi/moshi/models").mkdir(parents=True)
 
+    (root / "moshi/moshi/_platform_env.py").write_text(
+        '''def is_rocm_build() -> bool:
+    return True
+
+def configure() -> None:
+    if "NO_TORCH_COMPILE" not in os.environ and importlib.util.find_spec("triton") is None:
+        os.environ["NO_TORCH_COMPILE"] = "1"
+''',
+        encoding="utf-8",
+    )
+
     (root / "moshi/moshi/kernels/gemv.hip").write_text("// upstream gemv\n", encoding="utf-8")
 
     (root / "moshi/moshi/kernels/__init__.py").write_text(
@@ -368,10 +379,21 @@ def test_patcher_apply_idempotent_check_and_revert(tmp_path: Path) -> None:
 
     orig_loaders = (target / "moshi/moshi/models/loaders.py").read_text(encoding="utf-8")
     assert mod.check_patch(target) is False
-    assert mod.apply_patch(target) == 4
+    assert mod.apply_patch(target) == 5
     assert mod.check_patch(target) is True
     # Re-applying is a clean no-op
     assert mod.apply_patch(target) == 0
+
+    patched_platform_env = (target / "moshi/moshi/_platform_env.py").read_text(encoding="utf-8")
+    assert 'is_rocm_build() or importlib.util.find_spec("triton") is None' in patched_platform_env
+
+    # Incremental upgrade: if only _platform_env.py is reverted, re-applying patches just that 1 file.
+    platform_env_file = target / "moshi/moshi/_platform_env.py"
+    platform_env_bak = platform_env_file.with_name(platform_env_file.name + mod.BACKUP_SUFFIX)
+    platform_env_file.write_text(platform_env_bak.read_text(encoding="utf-8"), encoding="utf-8")
+    assert mod.check_patch(target) is False
+    assert mod.apply_patch(target) == 1
+    assert mod.check_patch(target) is True
 
     patched_loaders = (target / "moshi/moshi/models/loaders.py").read_text(encoding="utf-8")
     assert "PERSONAPLEX_FP8" in patched_loaders
@@ -437,9 +459,107 @@ def test_patcher_apply_idempotent_check_and_revert(tmp_path: Path) -> None:
     assert state_dict["depformer.layers.0.self_attn.in_proj_weight"].shape == (8, 3)
 
     # Revert restores exact original file contents
-    assert mod.revert_patch(target) == 4
+    assert mod.revert_patch(target) == 5
     assert mod.check_patch(target) is False
     assert (target / "moshi/moshi/models/loaders.py").read_text(encoding="utf-8") == orig_loaders
+
+
+def _load_bench_module() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bench_r9700", BENCH_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["bench_r9700"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_resolve_active_amdgpu_sysfs_dir_and_hwmon_sampling(tmp_path: Path) -> None:
+    bench = _load_bench_module()
+
+    card0_dev = tmp_path / "0000:c5:00.0"
+    (card0_dev / "hwmon" / "hwmon1").mkdir(parents=True)
+    (card0_dev / "mem_info_vram_total").write_text(str(512 * 1024**2), encoding="utf-8")
+    (card0_dev / "uevent").write_text("PCI_SLOT_NAME=0000:c5:00.0\n", encoding="utf-8")
+    (card0_dev / "hwmon" / "hwmon1" / "power1_average").write_text("13500000\n", encoding="utf-8")
+
+    card1_dev = tmp_path / "0000:03:00.0"
+    (card1_dev / "hwmon" / "hwmon2").mkdir(parents=True)
+    (card1_dev / "mem_info_vram_total").write_text(str(32 * 1024**3), encoding="utf-8")
+    (card1_dev / "uevent").write_text("PCI_SLOT_NAME=0000:03:00.0\n", encoding="utf-8")
+    (card1_dev / "power_dpm_force_performance_level").write_text("auto\n", encoding="utf-8")
+    (card1_dev / "gpu_busy_percent").write_text("94\n", encoding="utf-8")
+    (card1_dev / "hwmon" / "hwmon2" / "power1_input").write_text("218000000\n", encoding="utf-8")
+    (card1_dev / "hwmon" / "hwmon2" / "freq1_input").write_text("2450000000\n", encoding="utf-8")
+    (card1_dev / "hwmon" / "hwmon2" / "freq2_input").write_text("1250000000\n", encoding="utf-8")
+
+    cards = [str(card0_dev), str(card1_dev)]
+    assert bench.resolve_active_amdgpu_sysfs_dir(cards, pci_bus_id="0000:03:00.0") == str(card1_dev)
+    assert bench.resolve_active_amdgpu_sysfs_dir(cards, pci_bus_id="") == str(card1_dev)
+
+    sample = bench.sample_amdgpu_clocks(str(card1_dev))
+    assert sample["power_w"] == "218.0"
+    assert sample["sclk_mhz"] == "2450"
+    assert sample["mclk_mhz"] == "1250"
+    assert sample["gpu_busy_percent"] == "94"
+    assert sample["power_dpm_force_performance_level"] == "auto"
+
+
+def test_compute_ab_summary_pairwise_and_greedy_identity(tmp_path: Path) -> None:
+    bench = _load_bench_module()
+
+    ref_txt = np.array([3, 10, 42, 3, 7], dtype=np.int32)
+    ref_aud = np.arange(40, dtype=np.int32).reshape(5, 8)
+    ref_wav = np.linspace(-0.25, 0.25, 160, dtype=np.float32)
+
+    int8_aud = ref_aud.copy()
+    int8_aud[2, 3] = 999
+    fp8_aud = ref_aud.copy()
+    fp8_aud[2, 3] = 999
+    fp8_aud[4, 1] = 888
+
+    np.savez(
+        tmp_path / "bf16_dep16.npz",
+        text_tokens=ref_txt,
+        audio_tokens=ref_aud,
+        wav=ref_wav,
+        transcript=np.asarray("Standing by, Commander."),
+    )
+    np.savez(
+        tmp_path / "bf16_dep8.npz",
+        text_tokens=ref_txt,
+        audio_tokens=ref_aud,
+        wav=ref_wav,
+        transcript=np.asarray("Standing by, Commander."),
+    )
+    np.savez(
+        tmp_path / "int8_dep8.npz",
+        text_tokens=ref_txt,
+        audio_tokens=int8_aud,
+        wav=ref_wav + 0.001,
+        transcript=np.asarray("Standing by, Commander."),
+    )
+    np.savez(
+        tmp_path / "fp8_dep8.npz",
+        text_tokens=ref_txt,
+        audio_tokens=fp8_aud,
+        wav=ref_wav + 0.002,
+        transcript=np.asarray("Standing by, Commander."),
+    )
+
+    summary = bench._compute_ab_summary(tmp_path, ["bf16_dep16", "bf16_dep8", "int8_dep8", "fp8_dep8"])
+    assert summary["reference"] == "bf16_dep16"
+    assert summary["comparisons"]["bf16_dep8"]["audio_exact_match"] is True
+    assert summary["comparisons"]["bf16_dep8"]["waveform_identical"] is True
+    assert "bf16_dep8_vs_bf16_dep16" in summary["pairwise"]
+    assert "int8_dep8_vs_bf16_dep8" in summary["pairwise"]
+    assert "fp8_dep8_vs_bf16_dep8" in summary["pairwise"]
+    assert "fp8_dep8_vs_int8_dep8" in summary["pairwise"]
+    assert summary["pairwise"]["fp8_dep8_vs_int8_dep8"]["audio_codebook_agreement_pct"] == pytest.approx(97.5)
+    assert summary["clips"]["bf16_dep16"]["transcript"] == "Standing by, Commander."
+    assert summary["clips"]["bf16_dep16"]["rms_dbfs"] > -30.0
+    assert summary["clips"]["bf16_dep16"]["non_pad_text_tokens"] == 3
 
 
 def test_bench_dry_run_plan_budgets() -> None:

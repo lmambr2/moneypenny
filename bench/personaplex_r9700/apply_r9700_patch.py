@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Idempotent Linux / AMD RDNA 4 (R9700, gfx1201) patcher for HrMarcussen/personaplex-rocm.
 
-Applies four targeted upgrades (verified against upstream commit 0ebc9751):
-  1. moshi/moshi/kernels/gemv.hip      -> kernels/gemv_r9700.hip
+Applies five targeted upgrades (verified against upstream commit 0ebc9751):
+  1. moshi/moshi/_platform_env.py      -> defaults NO_TORCH_COMPILE=1 on ROCm so
+     Linux Triton does not bypass custom ctypes HIP GEMV/attention/norm kernels
+  2. moshi/moshi/kernels/gemv.hip      -> kernels/gemv_r9700.hip
      (BF16 v_dot2_f32_bf16, 2x-unrolled INT8 + r4, native RDNA4 FP8 E4M3 v_cvt_pk_f32_fp8,
       all 15 kernels <=62 VGPRs with zero register spills on gfx1201)
-  2. moshi/moshi/kernels/__init__.py   -> registers gemv_i8_r4 + gemv_fp8_*,
+  3. moshi/moshi/kernels/__init__.py   -> registers gemv_i8_r4 + gemv_fp8_*,
      adds single-arch gfx1201 compilation, arch-scoped tuning cache, Linux /opt/rocm*
      clang discovery, and FP8 weight-only quantization helpers
-  3. moshi/moshi/models/loaders.py     -> adds PERSONAPLEX_FP8=1 streaming load quantization
+  4. moshi/moshi/models/loaders.py     -> adds PERSONAPLEX_FP8=1 streaming load quantization
      and PERSONAPLEX_DEP_Q=8 checkpoint pruning (drops unused duplicated depformer 8..15)
-  4. moshi/moshi/models/lm.py          -> adds PERSONAPLEX_DEP_Q_EXIT early-exit support in
+  5. moshi/moshi/models/lm.py          -> adds PERSONAPLEX_DEP_Q_EXIT early-exit support in
      LMGen.depformer_step with shape-preserving zero padding
 
 Usage:
@@ -31,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 GEMV_R9700_SRC = HERE / "kernels" / "gemv_r9700.hip"
 
 TARGET_RELPATHS = (
+    "moshi/moshi/_platform_env.py",
     "moshi/moshi/kernels/gemv.hip",
     "moshi/moshi/kernels/__init__.py",
     "moshi/moshi/models/loaders.py",
@@ -43,6 +46,24 @@ def _replace_once(text: str, old: str, new: str, *, label: str) -> str:
     if count != 1:
         raise RuntimeError(f"Expected exactly 1 match for hunk {label!r}, found {count}")
     return text.replace(old, new, 1)
+
+
+def _patch_platform_env(src: str) -> str:
+    src = f"# {PATCH_MARKER}\n" + src
+    return _replace_once(
+        src,
+        '    if "NO_TORCH_COMPILE" not in os.environ and importlib.util.find_spec("triton") is None:\n'
+        '        os.environ["NO_TORCH_COMPILE"] = "1"',
+        '    # Custom ctypes HIP GEMV/attention/norm kernels check `not _tracing()` and\n'
+        '    # are bypassed if `@torch_compile_lazy` triggers TorchInductor when Triton\n'
+        '    # is installed on Linux ROCm. Default NO_TORCH_COMPILE=1 on ROCm unless the\n'
+        '    # caller explicitly sets NO_TORCH_COMPILE="" in the environment.\n'
+        '    if "NO_TORCH_COMPILE" not in os.environ and (\n'
+        '        is_rocm_build() or importlib.util.find_spec("triton") is None\n'
+        '    ):\n'
+        '        os.environ["NO_TORCH_COMPILE"] = "1"',
+        label="platform_env.rocm_no_torch_compile",
+    )
 
 
 def _patch_kernels_init(src: str) -> str:
@@ -695,12 +716,15 @@ def apply_patch(target: Path) -> int:
         return 0
 
     # Prepare all transformed contents before writing anything so failures leave target clean.
+    platform_env_dst = target / "moshi/moshi/_platform_env.py"
     gemv_dst = target / "moshi/moshi/kernels/gemv.hip"
     kernels_init_dst = target / "moshi/moshi/kernels/__init__.py"
     loaders_dst = target / "moshi/moshi/models/loaders.py"
     lm_dst = target / "moshi/moshi/models/lm.py"
 
     staged: list[tuple[Path, str]] = []
+    if not _is_patched(platform_env_dst):
+        staged.append((platform_env_dst, _patch_platform_env(platform_env_dst.read_text(encoding="utf-8"))))
     if not _is_patched(gemv_dst):
         staged.append((gemv_dst, GEMV_R9700_SRC.read_text(encoding="utf-8")))
     if not _is_patched(kernels_init_dst):
@@ -722,7 +746,7 @@ def apply_patch(target: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Apply Linux / RDNA 4 R9700 patch to HrMarcussen/personaplex-rocm")
     ap.add_argument("--target", required=True, type=Path, help="Path to HrMarcussen/personaplex-rocm checkout")
-    ap.add_argument("--check", action="store_true", help="Verify whether all 4 target files are patched")
+    ap.add_argument("--check", action="store_true", help="Verify whether all 5 target files are patched")
     ap.add_argument("--revert", action="store_true", help="Restore .r9700.orig backups")
     args = ap.parse_args(argv)
 

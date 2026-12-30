@@ -15,12 +15,15 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import glob
 import json
 import math
 import os
+import random
 import subprocess
 import sys
+import tarfile
 import time
 import wave
 from dataclasses import dataclass
@@ -99,6 +102,83 @@ def _find_amdgpu_sysfs_cards() -> list[str]:
     return cards
 
 
+def _query_hip_pci_bus_id(device_index: int = 0) -> str:
+    for lib_name in ("libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"):
+        try:
+            lib = ctypes.CDLL(lib_name)
+            fn = lib.hipDeviceGetPCIBusId
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            buf = ctypes.create_string_buffer(64)
+            if fn(buf, len(buf), int(device_index)) == 0:
+                val = buf.value.decode("ascii", errors="ignore").strip().lower()
+                if val:
+                    return val
+        except (OSError, AttributeError):
+            continue
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(int(device_index))
+            bus = getattr(props, "pci_bus_id", None)
+            dev = getattr(props, "pci_device_id", None)
+            dom = getattr(props, "pci_domain_id", 0)
+            if bus is not None and dev is not None:
+                return f"{int(dom):04x}:{int(bus):02x}:{int(dev):02x}.0"
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def _read_sysfs_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def resolve_active_amdgpu_sysfs_dir(
+    cards: list[str] | None = None,
+    *,
+    pci_bus_id: str = "",
+    target_vram_bytes: int = 0,
+) -> str | None:
+    """Match the active discrete AMD GPU by PCI BDF, falling back to VRAM capacity."""
+    candidates = list(cards) if cards is not None else _find_amdgpu_sysfs_cards()
+    if not candidates:
+        return None
+    if pci_bus_id:
+        bdf = pci_bus_id.strip().lower()
+        for card in candidates:
+            card_path = Path(card)
+            if card_path.resolve().name.lower() == bdf or card_path.name.lower() == bdf:
+                return card
+            try:
+                uevent = (card_path / "uevent").read_text(encoding="utf-8").lower()
+                if f"pci_slot_name={bdf}" in uevent:
+                    return card
+            except OSError:
+                continue
+
+    vram_pairs: list[tuple[int, str]] = []
+    for card in candidates:
+        vram = _read_sysfs_int(Path(card) / "mem_info_vram_total")
+        if vram is not None:
+            vram_pairs.append((vram, card))
+
+    if target_vram_bytes > 0:
+        discrete = [(v, c) for v, c in vram_pairs if v >= 4 * 1024**3]
+        if discrete:
+            return min(discrete, key=lambda pair: abs(pair[0] - target_vram_bytes))[1]
+
+    large = [(v, c) for v, c in vram_pairs if v >= 16 * 1024**3]
+    if large:
+        return max(large, key=lambda pair: pair[0])[1]
+
+    return candidates[-1]
+
+
 def _parse_active_dpm_clock(raw: str) -> str:
     for line in raw.splitlines():
         if "*" in line:
@@ -111,20 +191,33 @@ def sample_amdgpu_clocks(card_dir: str | None) -> dict[str, str]:
         return {}
     base = Path(card_dir)
     out: dict[str, str] = {}
-    for fname in ("power_dpm_force_performance_level", "pp_dpm_sclk", "pp_dpm_mclk"):
+    for fname in ("power_dpm_force_performance_level", "pp_dpm_sclk", "pp_dpm_mclk", "gpu_busy_percent"):
         fp = base / fname
         try:
             raw = fp.read_text(encoding="utf-8")
             out[fname] = _parse_active_dpm_clock(raw) if fname.startswith("pp_dpm_") else raw.strip()
         except OSError:
             continue
-    for hwmon_pwr in sorted(base.glob("hwmon/hwmon*/power1_average")):
-        try:
-            uw = int(hwmon_pwr.read_text(encoding="utf-8").strip())
-            out["power_w"] = f"{uw / 1_000_000:.1f}"
+    for hwmon_freq in sorted(base.glob("hwmon/hwmon*/freq1_input")):
+        hz = _read_sysfs_int(hwmon_freq)
+        if hz is not None:
+            out["sclk_mhz"] = f"{hz / 1_000_000:.0f}"
             break
-        except (OSError, ValueError):
-            continue
+    for hwmon_mclk in sorted(base.glob("hwmon/hwmon*/freq2_input")):
+        hz = _read_sysfs_int(hwmon_mclk)
+        if hz is not None:
+            out["mclk_mhz"] = f"{hz / 1_000_000:.0f}"
+            break
+    for pwr_name in ("power1_input", "power1_average"):
+        found = False
+        for hwmon_pwr in sorted(base.glob(f"hwmon/hwmon*/{pwr_name}")):
+            uw = _read_sysfs_int(hwmon_pwr)
+            if uw is not None:
+                out["power_w"] = f"{uw / 1_000_000:.1f}"
+                found = True
+                break
+        if found:
+            break
     return out
 
 
@@ -251,19 +344,129 @@ def _wrap_graph_timer(obj: Any, bucket: list[float]) -> Any:
     return _Timed()
 
 
+def _resolve_default_voice_prompt(voice_prompt_arg: str, random_weights: bool) -> str:
+    if voice_prompt_arg and Path(voice_prompt_arg).is_file():
+        return str(Path(voice_prompt_arg))
+    if random_weights:
+        return ""
+    try:
+        from huggingface_hub import hf_hub_download
+        from moshi.models import loaders
+
+        voices_tgz = Path(hf_hub_download(loaders.DEFAULT_REPO, "voices.tgz"))
+        voices_dir = voices_tgz.parent / "voices"
+        if not voices_dir.exists():
+            with tarfile.open(voices_tgz, "r:gz") as tar:
+                try:
+                    tar.extractall(path=voices_tgz.parent, filter="data")
+                except TypeError:
+                    tar.extractall(path=voices_tgz.parent)
+        natf2 = voices_dir / "NATF2.pt"
+        if natf2.is_file():
+            return str(natf2)
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARN: failed to auto-resolve NATF2.pt voice prompt: {exc}", file=sys.stderr)
+    return ""
+
+
+def _load_ab_stimulus_pcm(
+    personaplex_dir: Path | None,
+    ab_input_wav: str,
+    ab_frames: int,
+    frame_size: int,
+    seed: int,
+    random_weights: bool,
+) -> tuple[Any, str]:
+    import numpy as np
+
+    total_samples = max(0, int(ab_frames) * int(frame_size))
+    candidates: list[Path] = []
+    if ab_input_wav:
+        candidates.append(Path(ab_input_wav).expanduser())
+    elif not random_weights and personaplex_dir is not None:
+        candidates.extend(
+            [
+                personaplex_dir / "assets" / "test" / "input_assistant.wav",
+                personaplex_dir / "assets" / "test" / "input_service.wav",
+            ]
+        )
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            with wave.open(str(cand), "rb") as wf:
+                if wf.getsampwidth() != 2 or wf.getframerate() != SAMPLE_RATE:
+                    continue
+                nch = wf.getnchannels()
+                raw = wf.readframes(wf.getnframes())
+            pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            if nch > 1:
+                pcm = pcm[0::nch]
+            if cand.name == "input_assistant.wav" and len(pcm) > total_samples + SAMPLE_RATE:
+                # Skip 1 s of leading silence so the 3..8 s speech turn sits early in the clip.
+                pcm = pcm[SAMPLE_RATE:]
+            if len(pcm) >= total_samples:
+                pcm = pcm[:total_samples]
+            else:
+                pcm = np.concatenate([pcm, np.zeros(total_samples - len(pcm), dtype=np.float32)])
+            return pcm.astype(np.float32, copy=False), str(cand)
+        except (OSError, wave.Error, ValueError):
+            continue
+
+    # Deterministic synthetic speech-cadence harmonic burst (0.5..3.5 s) followed by silence.
+    rng = np.random.default_rng(int(seed))
+    t = np.arange(total_samples, dtype=np.float32) / float(SAMPLE_RATE)
+    f0 = 135.0 + 18.0 * np.sin(2.0 * math.pi * 2.1 * t)
+    phase = 2.0 * math.pi * np.cumsum(f0, dtype=np.float64) / float(SAMPLE_RATE)
+    voiced = (
+        0.55 * np.sin(phase)
+        + 0.28 * np.sin(2.0 * phase)
+        + 0.14 * np.sin(3.0 * phase)
+        + 0.06 * np.sin(5.0 * phase)
+        + 0.015 * rng.standard_normal(total_samples)
+    ).astype(np.float32)
+    burst = ((t >= 0.5) & (t < 3.5)).astype(np.float32)
+    syllable = 0.5 + 0.5 * np.sin(2.0 * math.pi * 3.8 * np.maximum(0.0, t - 0.5))
+    env = burst * np.clip(syllable, 0.0, 1.0)
+    pcm = (voiced * env * 0.20).astype(np.float32)
+    return pcm, "synthetic_speech_cadence"
+
+
+def _seed_all(seed: int) -> None:
+    import numpy as np
+    import torch
+
+    s = int(seed)
+    random.seed(s)
+    np.random.seed(s)
+    torch.manual_seed(s)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(s)
+        torch.cuda.manual_seed_all(s)
+
+
 def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
     spec = MODES[args.mode]
     for k, v in spec.env_overrides().items():
         os.environ[k] = v
     if args.mimi_fp16:
         os.environ["PERSONAPLEX_MIMI_FP16"] = "1"
-    if args.no_torch_compile:
+    # Default NO_TORCH_COMPILE=1 so Linux Triton cannot bypass custom HIP GEMV kernels.
+    if args.torch_compile:
+        os.environ["NO_TORCH_COMPILE"] = ""
+    else:
         os.environ["NO_TORCH_COMPILE"] = "1"
+    if args.no_cuda_graph:
+        os.environ["NO_CUDA_GRAPH"] = "1"
+    else:
+        os.environ.pop("NO_CUDA_GRAPH", None)
 
     _import_personaplex(args.personaplex_dir)
 
     import numpy as np
     import torch
+    from moshi import kernels as moshi_kernels
     from moshi.models.lm import LMGen
 
     device = torch.device("cuda")
@@ -287,9 +490,12 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
     mimi.streaming_forever(1)
     gen.streaming_forever(1)
 
-    cards = _find_amdgpu_sysfs_cards()
-    gpu_idx = int(os.environ.get("HIP_VISIBLE_DEVICES", "0").split(",")[0] or 0)
-    card_dir = cards[gpu_idx] if gpu_idx < len(cards) else (cards[0] if cards else None)
+    pci_bus_id = _query_hip_pci_bus_id(0)
+    target_vram_bytes = int(getattr(torch.cuda.get_device_properties(0), "total_memory", 0))
+    card_dir = resolve_active_amdgpu_sysfs_dir(
+        pci_bus_id=pci_bus_id,
+        target_vram_bytes=target_vram_bytes,
+    )
 
     torch.cuda.reset_peak_memory_stats()
 
@@ -312,6 +518,9 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
     main_ms: list[float] = []
     depth_ms: list[float] = []
     orig_main, orig_depth = st.graphed_main, st.graphed_depth
+    cuda_graphs_active = bool(
+        getattr(orig_main, "_graph", None) is not None and getattr(orig_depth, "_graph", None) is not None
+    )
     st.graphed_main = _wrap_graph_timer(orig_main, main_ms)
     st.graphed_depth = _wrap_graph_timer(orig_depth, depth_ms)
 
@@ -391,6 +600,14 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
             "clocks_sleep_sample": clock_sleep[-1] if clock_sleep else {},
         }
 
+    kernel_choices: dict[str, str] = {}
+    if moshi_kernels.available():
+        k_obj = moshi_kernels._get()
+        if k_obj is not None and getattr(k_obj, "choice", None):
+            for k, v in sorted(k_obj.choice.items(), key=lambda kv: tuple(str(x) for x in kv[0])):
+                label = f"{k[0]}x{k[1]}" + (f"_t{k[3]}" if len(k) > 3 else "")
+                kernel_choices[label] = str(v)
+
     result: dict[str, Any] = {
         "mode": spec.name,
         "quant": spec.quant,
@@ -400,6 +617,11 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
         "torch": torch.__version__,
         "hip": getattr(torch.version, "hip", None),
         "device": torch.cuda.get_device_name(0),
+        "pci_bus_id": pci_bus_id,
+        "sysfs_card": card_dir,
+        "cuda_graphs_active": cuda_graphs_active,
+        "no_torch_compile": os.environ.get("NO_TORCH_COMPILE", ""),
+        "kernel_choices": kernel_choices,
         "load_sec": round(load_sec, 2),
         "kv_pos": kv_pos_after_warm,
         "enc_ms": _summarize_ms(enc_ms),
@@ -420,37 +642,89 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
         out_dir = Path(args.ab_worker_out)
         out_dir.mkdir(parents=True, exist_ok=True)
         ab_frames = int(args.ab_frames)
-        torch.manual_seed(int(args.seed))
-        gen.use_sampling = False
+
+        # Tear down timed streaming state so no stochastic graph or dirty KV survives.
+        gen._stop_streaming()
+        mimi._stop_streaming()
+        del st, orig_main, orig_depth, gen
+        torch.cuda.empty_cache()
+
+        _seed_all(int(args.seed))
+        ab_gen = LMGen(
+            lm,
+            device=device,
+            sample_rate=mimi.sample_rate,
+            frame_rate=mimi.frame_rate,
+            audio_silence_frame_cnt=int(0.5 * mimi.frame_rate),
+            use_sampling=False,
+            temp=0.0,
+            temp_text=0.0,
+        )
+        mimi.streaming_forever(1)
+        ab_gen.streaming_forever(1)
+
+        # Short zero warmup captures deterministic greedy use_sampling=False graphs.
+        with torch.no_grad():
+            zero_chunk = torch.zeros(1, 1, frame, device=device, dtype=mimi_dtype)
+            for _ in range(4):
+                z_codes = mimi.encode(zero_chunk)
+                z_tokens = ab_gen.step(z_codes[:, :, 0:1])
+                if z_tokens is not None:
+                    _ = mimi.decode(z_tokens[:, 1:9])
+        torch.cuda.synchronize()
+        mimi.reset_streaming()
+        ab_gen.reset_streaming()
+
+        sp = None
+        voice_path = ""
         if tok_path is not None:
             import sentencepiece
 
             sp = sentencepiece.SentencePieceProcessor(tok_path)
-            gen.text_prompt_tokens = sp.encode(f"<system> {args.prompt} <system>")
-            voice_path = args.voice_prompt
-            if voice_path and Path(voice_path).is_file():
+            cleaned_prompt = args.prompt.strip()
+            if not (cleaned_prompt.startswith("<system>") and cleaned_prompt.endswith("<system>")):
+                cleaned_prompt = f"<system> {cleaned_prompt} <system>"
+            ab_gen.text_prompt_tokens = sp.encode(cleaned_prompt)
+            voice_path = _resolve_default_voice_prompt(args.voice_prompt, bool(args.random))
+            if voice_path:
                 if voice_path.endswith(".pt"):
-                    gen.load_voice_prompt_embeddings(voice_path)
+                    ab_gen.load_voice_prompt_embeddings(voice_path)
                 else:
-                    gen.load_voice_prompt(voice_path)
-                gen.step_system_prompts(mimi)
+                    ab_gen.load_voice_prompt(voice_path)
+                ab_gen.step_system_prompts(mimi)
+                mimi.reset_streaming()
+            else:
+                ab_gen._step_text_prompt()
+                ab_gen._step_audio_silence()
 
-        stim_gen = torch.Generator(device="cpu").manual_seed(int(args.seed))
+        stim_pcm, stim_label = _load_ab_stimulus_pcm(
+            args.personaplex_dir,
+            args.ab_input_wav,
+            ab_frames,
+            frame,
+            int(args.seed),
+            bool(args.random),
+        )
         text_toks: list[int] = []
         audio_toks: list[list[int]] = []
         wav_chunks: list[Any] = []
         with torch.no_grad():
-            for _ in range(ab_frames):
-                cpu_chunk = torch.randn(1, 1, frame, generator=stim_gen) * 0.03
-                chunk = cpu_chunk.to(device=device, dtype=mimi_dtype)
+            for idx in range(ab_frames):
+                sl = stim_pcm[idx * frame : (idx + 1) * frame]
+                chunk = torch.from_numpy(sl).to(device=device, dtype=mimi_dtype).view(1, 1, frame)
                 codes = mimi.encode(chunk)
-                tokens = gen.step(codes[:, :, 0:1])
+                tokens = ab_gen.step(codes[:, :, 0:1])
                 if tokens is None:
                     continue
                 text_toks.append(int(tokens[0, 0, 0].item()))
                 audio_toks.append([int(x) for x in tokens[0, 1:9, 0].tolist()])
                 pcm = mimi.decode(tokens[:, 1:9]).float().cpu().numpy()[0, 0]
                 wav_chunks.append(pcm)
+        transcript = ""
+        if sp is not None:
+            content_ids = [t for t in text_toks if t > 3]
+            if content_ids:
+                transcript = str(sp.decode(content_ids)).strip()
         wav = np.concatenate(wav_chunks) if wav_chunks else np.zeros(0, dtype=np.float32)
         wav_path = out_dir / f"{spec.name}.wav"
         tok_file = out_dir / f"{spec.name}.npz"
@@ -460,55 +734,100 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
             text_tokens=np.asarray(text_toks, dtype=np.int32),
             audio_tokens=np.asarray(audio_toks, dtype=np.int32),
             wav=wav.astype(np.float32),
+            transcript=np.asarray(transcript),
         )
         result["ab_wav_path"] = str(wav_path)
         result["ab_tokens_path"] = str(tok_file)
+        result["ab_voice_prompt"] = voice_path
+        result["ab_stimulus"] = stim_label
 
     return result
+
+
+def _compare_npz_pair(ref_data: Any, cur_data: Any) -> dict[str, Any]:
+    import numpy as np
+
+    ref_txt = ref_data["text_tokens"]
+    ref_aud = ref_data["audio_tokens"]
+    ref_wav = ref_data["wav"]
+    cur_txt = cur_data["text_tokens"]
+    cur_aud = cur_data["audio_tokens"]
+    cur_wav = cur_data["wav"]
+
+    n_txt = min(len(ref_txt), len(cur_txt))
+    n_aud = min(len(ref_aud), len(cur_aud))
+    n_wav = min(len(ref_wav), len(cur_wav))
+    txt_match = float(np.mean(ref_txt[:n_txt] == cur_txt[:n_txt]) * 100.0) if n_txt else 0.0
+    aud_match = float(np.mean(ref_aud[:n_aud] == cur_aud[:n_aud]) * 100.0) if n_aud else 0.0
+    diff = ref_wav[:n_wav].astype(np.float64) - cur_wav[:n_wav].astype(np.float64)
+    sig_pow = float(np.mean(ref_wav[:n_wav].astype(np.float64) ** 2)) if n_wav else 0.0
+    noise_pow = float(np.mean(diff**2)) if n_wav else 0.0
+    if noise_pow == 0.0:
+        snr_db = float("inf")
+    elif sig_pow == 0.0:
+        snr_db = 0.0
+    else:
+        snr_db = 10.0 * math.log10(sig_pow / noise_pow)
+    return {
+        "text_token_agreement_pct": round(txt_match, 3),
+        "audio_codebook_agreement_pct": round(aud_match, 3),
+        "text_exact_match": bool(n_txt > 0 and txt_match == 100.0),
+        "audio_exact_match": bool(n_aud > 0 and aud_match == 100.0),
+        "pcm_max_abs_diff": round(float(np.max(np.abs(diff))) if n_wav else 0.0, 6),
+        "waveform_snr_db": None if math.isinf(snr_db) else round(snr_db, 2),
+        "waveform_identical": noise_pow == 0.0,
+    }
 
 
 def _compute_ab_summary(ab_dir: Path, modes: list[str]) -> dict[str, Any]:
     import numpy as np
 
     ref_name = "bf16_dep16"
-    ref_npz = ab_dir / f"{ref_name}.npz"
-    if not ref_npz.is_file():
-        return {"error": f"Missing reference {ref_npz}"}
-    ref = np.load(ref_npz)
-    ref_txt = ref["text_tokens"]
-    ref_aud = ref["audio_tokens"]
-    ref_wav = ref["wav"]
-
-    comparisons: dict[str, Any] = {}
+    loaded: dict[str, Any] = {}
+    clips: dict[str, Any] = {}
     for name in modes:
         npz_path = ab_dir / f"{name}.npz"
         if not npz_path.is_file():
             continue
-        cur = np.load(npz_path)
-        n_txt = min(len(ref_txt), len(cur["text_tokens"]))
-        n_aud = min(len(ref_aud), len(cur["audio_tokens"]))
-        n_wav = min(len(ref_wav), len(cur["wav"]))
-        txt_match = float(np.mean(ref_txt[:n_txt] == cur["text_tokens"][:n_txt]) * 100.0) if n_txt else 0.0
-        aud_match = float(np.mean(ref_aud[:n_aud] == cur["audio_tokens"][:n_aud]) * 100.0) if n_aud else 0.0
-        diff = ref_wav[:n_wav].astype(np.float64) - cur["wav"][:n_wav].astype(np.float64)
-        sig_pow = float(np.mean(ref_wav[:n_wav].astype(np.float64) ** 2)) if n_wav else 0.0
-        noise_pow = float(np.mean(diff**2)) if n_wav else 0.0
-        if noise_pow == 0.0:
-            snr_db = float("inf")
-        elif sig_pow == 0.0:
-            snr_db = 0.0
-        else:
-            snr_db = 10.0 * math.log10(sig_pow / noise_pow)
-        comparisons[name] = {
-            "text_token_agreement_pct": round(txt_match, 3),
-            "audio_codebook_agreement_pct": round(aud_match, 3),
-            "text_exact_match": bool(n_txt > 0 and txt_match == 100.0),
-            "audio_exact_match": bool(n_aud > 0 and aud_match == 100.0),
-            "pcm_max_abs_diff": round(float(np.max(np.abs(diff))) if n_wav else 0.0, 6),
-            "waveform_snr_db": None if math.isinf(snr_db) else round(snr_db, 2),
-            "waveform_identical": noise_pow == 0.0,
+        data = np.load(npz_path)
+        loaded[name] = data
+        wav_f64 = data["wav"].astype(np.float64)
+        rms = float(np.sqrt(np.mean(wav_f64**2))) if wav_f64.size else 0.0
+        rms_dbfs = round(20.0 * math.log10(rms), 2) if rms > 1e-6 else -120.0
+        transcript = ""
+        if "transcript" in data.files:
+            raw_tr = data["transcript"]
+            transcript = str(raw_tr.item()) if raw_tr.ndim == 0 else str(raw_tr)
+        clips[name] = {
+            "rms_dbfs": rms_dbfs,
+            "peak_abs": round(float(np.max(np.abs(wav_f64))) if wav_f64.size else 0.0, 6),
+            "non_pad_text_tokens": int(np.sum(data["text_tokens"] > 3)) if data["text_tokens"].size else 0,
+            "transcript": transcript,
         }
-    summary = {"reference": ref_name, "comparisons": comparisons}
+
+    if ref_name not in loaded:
+        return {"error": f"Missing reference {ab_dir / f'{ref_name}.npz'}"}
+
+    ref = loaded[ref_name]
+    comparisons: dict[str, Any] = {name: _compare_npz_pair(ref, cur) for name, cur in loaded.items()}
+
+    pairwise_specs = (
+        ("bf16_dep16", "bf16_dep8"),
+        ("bf16_dep8", "int8_dep8"),
+        ("bf16_dep8", "fp8_dep8"),
+        ("int8_dep8", "fp8_dep8"),
+    )
+    pairwise: dict[str, Any] = {}
+    for ref_key, cur_key in pairwise_specs:
+        if ref_key in loaded and cur_key in loaded:
+            pairwise[f"{cur_key}_vs_{ref_key}"] = _compare_npz_pair(loaded[ref_key], loaded[cur_key])
+
+    summary = {
+        "reference": ref_name,
+        "clips": clips,
+        "comparisons": comparisons,
+        "pairwise": pairwise,
+    }
     (ab_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -542,12 +861,16 @@ def _run_matrix(args: argparse.Namespace) -> dict[str, Any]:
             cmd.append("--full-ctx")
         if args.mimi_fp16:
             cmd.append("--mimi-fp16")
-        if args.no_torch_compile:
-            cmd.append("--no-torch-compile")
+        if args.torch_compile:
+            cmd.append("--torch-compile")
+        if args.no_cuda_graph:
+            cmd.append("--no-cuda-graph")
         if args.paced_seconds > 0:
             cmd += ["--paced-seconds", str(args.paced_seconds)]
         if args.voice_prompt:
             cmd += ["--voice-prompt", str(args.voice_prompt)]
+        if args.ab_input_wav:
+            cmd += ["--ab-input-wav", str(args.ab_input_wav)]
         if ab_dir and name in AB_WAV_MODES:
             cmd += ["--ab-worker-out", str(ab_dir)]
         print(f"=== Running mode: {name} ===", flush=True)
@@ -588,10 +911,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--frames", type=int, default=200, help="Measured frames per mode")
     ap.add_argument("--paced-seconds", type=float, default=0.0, help="Wall-clock 80 ms paced live soak duration")
     ap.add_argument("--mimi-fp16", action="store_true", help="Cast Mimi codec from FP32 to FP16")
-    ap.add_argument("--no-torch-compile", action="store_true", help="Disable torch.compile (NO_TORCH_COMPILE=1)")
+    ap.add_argument(
+        "--torch-compile",
+        action="store_true",
+        help="Opt in to torch.compile (sets NO_TORCH_COMPILE=''); default disables it so custom HIP GEMVs are never bypassed",
+    )
+    ap.add_argument(
+        "--no-torch-compile",
+        action="store_true",
+        help="Backwards-compatible no-op (NO_TORCH_COMPILE=1 is now the default)",
+    )
+    ap.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA/HIP graph capture (sets NO_CUDA_GRAPH=1)")
     ap.add_argument("--ab-wav", type=Path, default=None, help="Output directory for seeded A/B WAV comparisons")
+    ap.add_argument(
+        "--ab-input-wav",
+        type=str,
+        default="",
+        help="Optional 24 kHz mono WAV user stimulus for A/B audio (auto-uses assets/test/input_assistant.wav if present)",
+    )
     ap.add_argument("--ab-worker-out", type=str, default="", help=argparse.SUPPRESS)
-    ap.add_argument("--ab-frames", type=int, default=125, help="Frames to synthesize for A/B audio (125 = 10 s)")
+    ap.add_argument("--ab-frames", type=int, default=175, help="Frames to synthesize for A/B audio (175 = 14 s)")
     ap.add_argument("--seed", type=int, default=42424, help="Deterministic seed for A/B comparison")
     ap.add_argument("--prompt", type=str, default=DEFAULT_PROMPT, help="System persona prompt for A/B WAV run")
     ap.add_argument("--voice-prompt", type=str, default="", help="Optional path to voice prompt .pt/.wav file")

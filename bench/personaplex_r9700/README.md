@@ -8,10 +8,13 @@ See [`docs/personaplex-duplex-plan.md`](../../docs/personaplex-duplex-plan.md) f
 
 | File in `personaplex-rocm` | Upgrade |
 |---|---|
+| `moshi/moshi/_platform_env.py` | Defaults `NO_TORCH_COMPILE=1` on ROCm even when Linux Triton is installed, preventing `@torch_compile_lazy` from bypassing custom ctypes HIP GEMV/attention/norm kernels (`not _tracing()`). |
 | `moshi/moshi/kernels/gemv.hip` | Hardware BF16 `v_dot2_f32_bf16`, `2x`-unrolled INT8 + `gemv_i8_r4`, and **RDNA 4 native `W8A16` FP8 (OCP E4M3fn)** via `v_cvt_pk_f32_fp8` (with software IEEE fallback for `gfx11xx`). All 15 kernels compile to `<= 62` VGPRs with **zero spills** (`private_segment_fixed_size = 0`) on `gfx1201`. |
 | `moshi/moshi/kernels/__init__.py` | Registers `gemv_i8_r4` and `gemv_fp8_*`, adds single-arch `gfx1201` compilation (faster startup), arch-scoped tuning cache (`fast_gemv_tuning_<arch>.json`), Linux `/opt/rocm*` clang discovery, and FP8 quantization helpers. |
 | `moshi/moshi/models/loaders.py` | Adds `PERSONAPLEX_FP8=1` streaming CPU->GPU weight quantization and **`PERSONAPLEX_DEP_Q=8`** depformer pruning (drops dead duplicated codebooks `8..15` and `depformer_emb.7`, cutting ~1.33 GiB VRAM and ~6 ms/frame). |
 | `moshi/moshi/models/lm.py` | Adds `PERSONAPLEX_DEP_Q_EXIT=8` early exit in `LMGen.depformer_step` with shape-preserving zero padding when running against a `dep_q=16` model. |
+
+A/B WAV runs in `bench_r9700.py` tear down the latency state and capture fresh deterministic greedy graphs (`use_sampling=False`), auto-load `NATF2.pt` (from `voices.tgz`) and `assets/test/input_assistant.wav` when present, and emit `clips` (RMS dBFS + transcripts) and `pairwise` (`bf16_dep8_vs_bf16_dep16`, `int8_dep8_vs_bf16_dep8`, `fp8_dep8_vs_bf16_dep8`, `fp8_dep8_vs_int8_dep8`) in `wavs/summary.json`.
 
 ## Prerequisites on `bigboi` (Linux ROCm 7.2)
 
