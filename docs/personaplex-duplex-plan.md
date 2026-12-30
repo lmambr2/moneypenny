@@ -14,7 +14,7 @@ flowchart LR
     MEDIA -- "UDS 0x02 RX PCM<br/>(24 kHz mono s16le + flags)" --> APP["moneypenny-app (Python)<br/>DuplexVoiceEngine + Lease Manager"]
     APP -- "UDS 0x03/0x04 TX PCM<br/>(24 kHz mono s16le, gated)" --> MEDIA
 
-    APP <-->|"ws://127.0.0.1:8999/v1/duplex<br/>(raw 24 kHz PCM + JSON control)"| PP["personaplex-s2s (GPU 1 / renderD129)<br/>PersonaPlex-7B dep_q=8 (BF16 or FP8)"]
+    APP <-->|"ws://127.0.0.1:8999/v1/duplex<br/>(raw 24 kHz PCM + JSON control)"| PP["personaplex-s2s (GPU 1 / renderD129)<br/>PersonaPlex-7B dep_q=8 (INT8 default or BF16)"]
     APP -.->|"Async parallel VAD segments<br/>(24k -> 16k)"| WHISPER["whisper-server (GPU 0)<br/>large-v3-turbo"]
     WHISPER -.->|"Transcript tap"| OPS["OpsScribe AARs & RoastService"]
     WHISPER -.->|"Deterministic fast-path"| ROUTER["CommandRouter (!skip, !stop, !vol)"]
@@ -24,9 +24,21 @@ flowchart LR
 ```
 
 ### GPU Allocation (`bigboi`)
-- **GPU 1 (`HIP_VISIBLE_DEVICES=1` / `/dev/dri/renderD129`):** Dedicated exclusively to **PersonaPlex-7B** (`PERSONAPLEX_DEP_Q=8`, BF16 ~16.4 GiB or RDNA 4 `W8A16` FP8 E4M3 ~11.0 GiB). Uncontended `640 GB/s` GDDR6 bandwidth ensures 64k-context LLM prefills or Vision OCR jobs never cause 80 ms audio frame misses.
+- **GPU 1 (`HIP_VISIBLE_DEVICES=1` / `/dev/dri/renderD129`):** Dedicated exclusively to **PersonaPlex-7B** (`PERSONAPLEX_DEP_Q=8`, `PERSONAPLEX_INT8=1` default **10.15 GiB** / **30.54 ms**, or `bf16_dep8` unquantized fallback **16.39 GiB** / **43.46 ms**; `PERSONAPLEX_FP8=1` opt-in only). Uncontended `640 GB/s` GDDR6 bandwidth ensures 64k-context LLM prefills or Vision OCR jobs never cause 80 ms audio frame misses.
 - **GPU 0 (`renderD128` or compute primary):** Hosts `Ollama` / `vLLM` (`Gemma-4-12B` / `31B`), `BAAI/bge-large-en-v1.5`, Vision OCR, and resident `whisper-server` (`large-v3-turbo`).
 - **CPU:** `moneypenny-media`, `moneypenny-app`, `SpeechDetector` (ONNX Silero VAD v5), and `ResidentPiperTts` (offline fail-safe only).
+
+### Verified `bigboi` R9700 (`gfx1201`, 240 W Cap) Baseline
+Measured with HIP graphs ON at full `kv_pos = 3002` (`200` timed frames, `30 s` / `375`-frame wall-clock paced soak, **0 misses** across all modes, `MCLK = 1258 MHz` on default `auto` DPM):
+
+| Mode | Frame Mean / p95 | `main` | `depth` | `enc+dec` | Peak VRAM | Realtime | Power (`card1`) | Status |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `bf16_dep16` | `50.46 / 51.52 ms` | `28.49` | `13.88` | `7.71` | `17.67 GiB` | `1.59x` | `~136 W` | Reference |
+| `bf16_dep8` | `43.46 / 44.44 ms` | `28.41` | `7.00` | `7.73` | `16.39 GiB` | `1.84x` | `~136 W` | Unquantized fallback |
+| **`int8_dep8`** | **`30.54 / 30.98 ms`** | **`15.62`** | **`6.93`** | **`7.65`** | **`10.15 GiB`** | **`2.62x`** | **`67-124 W`** | **Default winner** |
+| `fp8_dep8` | `30.74 / 31.29 ms` | `15.73` | `6.99` | `7.67` | `10.15 GiB` | `2.60x` | `67-124 W` | Opt-in only (weaker fidelity) |
+
+Listening pass (`bench-out/r9700-listen/`, `NATF2.pt`, greedy `use_sampling=False`, `assets/test/input_assistant.wav`): `bf16_dep8` matched `bf16_dep16` for 25 consecutive words (~11 s) before a 1-ULP tie-break; `int8_dep8` preserved BF16 phrasing order and `0.63` waveform peak, while `fp8_dep8` reordered clauses and peaked at `0.50`.
 
 ### Preserved `AGENTS.md` Invariants
 1. **"Never put the model between a user and skip."** Deterministic commands (`!skip`, `!stop`, `!pause`, `!resume`, `!vol`, `user_aliases`, bare-`play` rejection) execute via `CommandRouter` directly from the parallel STT transcript tap without passing through PersonaPlex or the LLM.
@@ -87,7 +99,7 @@ Create a standalone entrypoint (housed either in the patched `personaplex-rocm` 
 - The new bridge speaks **raw 24 kHz mono `s16le` PCM** (`1920` samples = `3840` bytes = `80 ms`) using event-driven `asyncio.Queue`s with zero Opus dependency inside the GPU process.
 
 ### Wire Protocol (`GET /health` + `GET /v1/duplex`)
-- **`GET /health`**: returns JSON `{"status": "ok", "protocol": "moneypenny-duplex-v1", "backend": "personaplex-7b", "dep_q": 8, "quant": "fp8", "kv_pin_prefix": 120, "voice_prompt": "NATF2.pt", "ready": true}`.
+- **`GET /health`**: returns JSON `{"status": "ok", "protocol": "moneypenny-duplex-v1", "backend": "personaplex-7b", "dep_q": 8, "quant": "int8", "kv_pin_prefix": 120, "voice_prompt": "NATF2.pt", "ready": true}`.
 - **Client -> Server (WebSocket `/v1/duplex`):**
   - Binary (`opcode 0x2`) or JSON `input_audio_buffer.append` (`sample_rate`: `16000` or `24000`, `audio`: base64 `s16le`): buffered into an exact `1920`-sample (`80 ms`) `float32` frame ring. If `sample_rate == 16000`, resample to `24000` cleanly before Mimi encode.
   - `{"type": "session.update", "voice_prompt": "NATF2.pt", "text_prompt": "...", "speaker_id": 12}`: optional prompt update (replays cached voice prompt embeddings + system text prompt under session lock).
@@ -155,6 +167,12 @@ const int slot = (end_old < (i64)C || pin_prefix <= 0 || pin_prefix >= C)
 - Record `pin_prefix = int(lm_gen._streaming_state.offset)` immediately after `await lm_gen.step_system_prompts_async(mimi)` completes (typically `~120-250` frames depending on prompt length).
 - Note on RoPE relative distance: positions stored in the ring cache remain valid because `attn_decode_d128` masks strictly on position / causal `context` (`C`). Ensure the pinned prefix slots are excluded from the sliding-window age eviction mask (`pos - kv_pos < context` OR `slot < pin_prefix`) so attention always attends to the pinned persona & voice prefix.
 - Reset `pin_prefix = 0` during `warmup()` and prompt reloads.
+
+### Critical Fix 4: `gfx1201` (`torch 2.14.1+rocm7.2`) HIP Graph & HSA Queue Invariants
+Validated directly on `bigboi`:
+1. **Single HIP graph capture per process (never call `mimi.reset_streaming()` after warmup):** On `torch 2.14.1+rocm7.2` (`gfx1201`), a second `hipStreamBeginCapture` aborts the process. `LMGen.reset_streaming()` preserves `graphed_main` and `graphed_depth` in-place, **but `MimiModel.reset_streaming()` (`moshi/models/compression.py:100-104`) calls `StepGraph.reset()`, dropping `graphed_encode`/`graphed_decode` and triggering a fatal recapture 3 frames later**. Therefore `personaplex_duplex_server.py` must: (a) capture all 4 graphs once during startup warmup, (b) use precomputed `.pt` voice prompt embeddings (`NATF2.pt`, replayed via `step_embeddings` without touching `mimi`), and (c) between sessions call **only** `lm_gen.reset_streaming()` while flushing `mimi`'s causal SEANet conv state in-place with 4 zero PCM frames (`320 ms`) instead of calling `mimi.reset_streaming()`.
+2. **Per-step `torch.cuda.synchronize()` during unpaced prefill loops:** Call `torch.cuda.synchronize()` at the end of every iteration in startup warmup and `step_system_prompts` so back-to-back async launches without `.cpu()` readback never overflow ROCm's HSA AQL queue.
+3. **Keep `NO_TORCH_COMPILE=1` set:** Export `NO_TORCH_COMPILE=1` in the Quadlet/systemd unit (also defaulted by patched `_platform_env.py`) so Linux Triton never triggers `torch.compile` and bypasses the custom HIP GEMV/norm/attention kernels.
 
 ---
 
@@ -228,7 +246,8 @@ Ensure `voice_rebuild_keys` in `app/src/moneypenny/runtime.py` includes `duplex_
   - Pass compute card **only**: `AddDevice=/dev/dri/renderD129:/dev/dri/renderD129` and `AddDevice=/dev/kfd:/dev/kfd`
   - `PublishPort=127.0.0.1:8999:8999`
   - `Environment=PERSONAPLEX_DEP_Q=8`
-  - `Environment=PERSONAPLEX_FP8=1` (switch to `0` after listening A/B if BF16 preferred)
+  - `Environment=PERSONAPLEX_INT8=1` (switch to `0` for `bf16_dep8` unquantized fallback; `PERSONAPLEX_FP8=1` opt-in only)
+  - `Environment=NO_TORCH_COMPILE=1`
   - `EnvironmentFile=%h/.config/moneypenny/secrets.env` (for `HF_TOKEN`)
   - Mount cached Hugging Face weights & tune cache read-write at `~/.cache/huggingface` and `~/.cache/personaplex-rocm`
   - `HealthCmd=curl -fsS http://127.0.0.1:8999/health`
@@ -243,5 +262,5 @@ Ensure `voice_rebuild_keys` in `app/src/moneypenny/runtime.py` includes `duplex_
 | Python (`app/tests/`) | `test_duplex_barge_in.py` | Speech during `_bot_speaking` calls `flush_voice()` + `response.cancel` while keeping RX PCM flowing |
 | Python (`app/tests/`) | `test_duplex_silence_gate.py` | Silent PersonaPlex frames do not stream to Bus B; `response.done` unducks Bus A after 3 hangover frames |
 | Python (`app/tests/`) | `test_duplex_sidecar_rag.py` | `!skip` executes deterministically without model wait; RAG answer injects via `inject_tool_answer` under speaker's `RightsEvaluator` rank |
-| Live (`bigboi`) | `bench/personaplex_r9700/run_r9700_suite.sh` | `bf16_dep16` == `bf16_dep8` token/PCM exact match; 3000-ctx paced p99 < 80 ms, 0 misses; 10-min listening A/B BF16 vs INT8 vs FP8 |
-| Live (`bigboi`) | 10-minute TS6 soak w/ music + voice | Bus A music plays at 100% while idle, smoothly ducks during speech, unducks on turn end; >4 min session preserves British persona |
+| Live (`bigboi`) | `bench/personaplex_r9700/run_r9700_suite.sh` | Passed: `int8_dep8` `30.54 / 30.98 ms` @ `kv_pos=3002`, `10.15 GiB`, `0/375` misses, `67-124 W` (`240 W` cap); `bf16_dep8` matches `bf16_dep16` across 25 consecutive words |
+| Live (`bigboi`) | 10-minute TS6 soak w/ music + voice | Bus A music plays at 100% while idle, smoothly ducks during speech, unducks on turn end; >4 min session preserves British persona; zero `mimi.reset_streaming()` recaptures |

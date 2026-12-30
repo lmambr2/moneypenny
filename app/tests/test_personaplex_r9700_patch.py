@@ -562,6 +562,47 @@ def test_compute_ab_summary_pairwise_and_greedy_identity(tmp_path: Path) -> None
     assert summary["clips"]["bf16_dep16"]["non_pad_text_tokens"] == 3
 
 
+def test_resolve_default_voice_prompt_extracts_to_writable_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import tarfile
+    import types
+
+    bench = _load_bench_module()
+    ro_hub = tmp_path / "ro_hub"
+    ro_hub.mkdir()
+    tgz_path = ro_hub / "voices.tgz"
+    with tarfile.open(tgz_path, "w:gz") as tar:
+        payload = b"stub-natf2"
+        info = tarfile.TarInfo("voices/NATF2.pt")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+
+    rw_cache = tmp_path / "rw_cache"
+    monkeypatch.setenv("PERSONAPLEX_CACHE", str(rw_cache))
+
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.hf_hub_download = lambda repo, filename: str(tgz_path)  # type: ignore[attr-defined]
+    fake_loaders = types.ModuleType("moshi.models.loaders")
+    fake_loaders.DEFAULT_REPO = "nvidia/personaplex-7b-v1"  # type: ignore[attr-defined]
+    fake_models = types.ModuleType("moshi.models")
+    fake_models.loaders = fake_loaders  # type: ignore[attr-defined]
+    fake_moshi = types.ModuleType("moshi")
+    fake_moshi.models = fake_models  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "moshi", fake_moshi)
+    monkeypatch.setitem(sys.modules, "moshi.models", fake_models)
+    monkeypatch.setitem(sys.modules, "moshi.models.loaders", fake_loaders)
+
+    resolved = bench._resolve_default_voice_prompt("", random_weights=False)
+    expected = rw_cache / "voices_pkg" / "voices" / "NATF2.pt"
+    assert resolved == str(expected)
+    assert expected.read_bytes() == b"stub-natf2"
+    assert not (ro_hub / "voices").exists()
+
+
 def test_bench_dry_run_plan_budgets() -> None:
     res = subprocess.run(
         [sys.executable, str(BENCH_SCRIPT), "--mode", "matrix", "--dry-run-plan"],

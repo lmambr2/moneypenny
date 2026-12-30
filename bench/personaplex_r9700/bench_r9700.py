@@ -354,13 +354,23 @@ def _resolve_default_voice_prompt(voice_prompt_arg: str, random_weights: bool) -
         from moshi.models import loaders
 
         voices_tgz = Path(hf_hub_download(loaders.DEFAULT_REPO, "voices.tgz"))
-        voices_dir = voices_tgz.parent / "voices"
-        if not voices_dir.exists():
+        adjacent = voices_tgz.parent / "voices" / "NATF2.pt"
+        if adjacent.is_file():
+            return str(adjacent)
+
+        cache_root = Path(
+            os.environ.get("PERSONAPLEX_CACHE")
+            or (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "personaplex-rocm")
+        )
+        extract_root = cache_root / "voices_pkg"
+        voices_dir = extract_root / "voices"
+        if not (voices_dir / "NATF2.pt").is_file():
+            extract_root.mkdir(parents=True, exist_ok=True)
             with tarfile.open(voices_tgz, "r:gz") as tar:
                 try:
-                    tar.extractall(path=voices_tgz.parent, filter="data")
+                    tar.extractall(path=extract_root, filter="data")
                 except TypeError:
-                    tar.extractall(path=voices_tgz.parent)
+                    tar.extractall(path=extract_root)
         natf2 = voices_dir / "NATF2.pt"
         if natf2.is_file():
             return str(natf2)
@@ -499,19 +509,17 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
 
     torch.cuda.reset_peak_memory_stats()
 
-    # Warmup / graph capture + optional ring KV cache fill
+    # Warmup / graph capture + optional ring KV cache fill.
+    # Drain the HSA queue every iteration so unpaced fills do not overflow ROCm AQL.
     warmup_iters = max(12, warm_kv + 2)
     with torch.no_grad():
         for i in range(warmup_iters):
             chunk = torch.randn(1, 1, frame, device=device, dtype=mimi_dtype) * 0.05
             codes = mimi.encode(chunk)
-            if i < 12 or i % 16 == 0:
-                tokens = gen.step(codes[:, :, 0:1])
-                if tokens is not None and i < 12:
-                    _ = mimi.decode(tokens[:, 1:9]).cpu()
-            else:
-                gen.step(codes[:, :, 0:1])
-    torch.cuda.synchronize()
+            tokens = gen.step(codes[:, :, 0:1])
+            if tokens is not None and i < 12:
+                _ = mimi.decode(tokens[:, 1:9]).cpu()
+            torch.cuda.synchronize()
 
     kv_pos_after_warm = int(getattr(gen._streaming_state, "offset", warm_kv))
     st = gen._streaming_state
@@ -649,77 +657,76 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
         del st, orig_main, orig_depth, gen
         torch.cuda.empty_cache()
 
-        _seed_all(int(args.seed))
-        ab_gen = LMGen(
-            lm,
-            device=device,
-            sample_rate=mimi.sample_rate,
-            frame_rate=mimi.frame_rate,
-            audio_silence_frame_cnt=int(0.5 * mimi.frame_rate),
-            use_sampling=False,
-            temp=0.0,
-            temp_text=0.0,
-        )
-        mimi.streaming_forever(1)
-        ab_gen.streaming_forever(1)
+        # Force eager mode for the listen pass: a second hipStreamBeginCapture
+        # aborts on torch 2.14.1+rocm7.2 (gfx1201).
+        prev_no_graph = os.environ.get("NO_CUDA_GRAPH")
+        os.environ["NO_CUDA_GRAPH"] = "1"
+        try:
+            _seed_all(int(args.seed))
+            ab_gen = LMGen(
+                lm,
+                device=device,
+                sample_rate=mimi.sample_rate,
+                frame_rate=mimi.frame_rate,
+                audio_silence_frame_cnt=int(0.5 * mimi.frame_rate),
+                use_sampling=False,
+                temp=0.0,
+                temp_text=0.0,
+            )
+            mimi.streaming_forever(1)
+            ab_gen.streaming_forever(1)
 
-        # Short zero warmup captures deterministic greedy use_sampling=False graphs.
-        with torch.no_grad():
-            zero_chunk = torch.zeros(1, 1, frame, device=device, dtype=mimi_dtype)
-            for _ in range(4):
-                z_codes = mimi.encode(zero_chunk)
-                z_tokens = ab_gen.step(z_codes[:, :, 0:1])
-                if z_tokens is not None:
-                    _ = mimi.decode(z_tokens[:, 1:9])
-        torch.cuda.synchronize()
-        mimi.reset_streaming()
-        ab_gen.reset_streaming()
+            sp = None
+            voice_path = ""
+            if tok_path is not None:
+                import sentencepiece
 
-        sp = None
-        voice_path = ""
-        if tok_path is not None:
-            import sentencepiece
-
-            sp = sentencepiece.SentencePieceProcessor(tok_path)
-            cleaned_prompt = args.prompt.strip()
-            if not (cleaned_prompt.startswith("<system>") and cleaned_prompt.endswith("<system>")):
-                cleaned_prompt = f"<system> {cleaned_prompt} <system>"
-            ab_gen.text_prompt_tokens = sp.encode(cleaned_prompt)
-            voice_path = _resolve_default_voice_prompt(args.voice_prompt, bool(args.random))
-            if voice_path:
-                if voice_path.endswith(".pt"):
-                    ab_gen.load_voice_prompt_embeddings(voice_path)
+                sp = sentencepiece.SentencePieceProcessor(tok_path)
+                cleaned_prompt = args.prompt.strip()
+                if not (cleaned_prompt.startswith("<system>") and cleaned_prompt.endswith("<system>")):
+                    cleaned_prompt = f"<system> {cleaned_prompt} <system>"
+                ab_gen.text_prompt_tokens = sp.encode(cleaned_prompt)
+                voice_path = _resolve_default_voice_prompt(args.voice_prompt, bool(args.random))
+                if voice_path:
+                    if voice_path.endswith(".pt"):
+                        ab_gen.load_voice_prompt_embeddings(voice_path)
+                    else:
+                        ab_gen.load_voice_prompt(voice_path)
+                    ab_gen.step_system_prompts(mimi)
+                    mimi.reset_streaming()
                 else:
-                    ab_gen.load_voice_prompt(voice_path)
-                ab_gen.step_system_prompts(mimi)
-                mimi.reset_streaming()
-            else:
-                ab_gen._step_text_prompt()
-                ab_gen._step_audio_silence()
+                    ab_gen._step_text_prompt()
+                    ab_gen._step_audio_silence()
+                torch.cuda.synchronize()
 
-        stim_pcm, stim_label = _load_ab_stimulus_pcm(
-            args.personaplex_dir,
-            args.ab_input_wav,
-            ab_frames,
-            frame,
-            int(args.seed),
-            bool(args.random),
-        )
-        text_toks: list[int] = []
-        audio_toks: list[list[int]] = []
-        wav_chunks: list[Any] = []
-        with torch.no_grad():
-            for idx in range(ab_frames):
-                sl = stim_pcm[idx * frame : (idx + 1) * frame]
-                chunk = torch.from_numpy(sl).to(device=device, dtype=mimi_dtype).view(1, 1, frame)
-                codes = mimi.encode(chunk)
-                tokens = ab_gen.step(codes[:, :, 0:1])
-                if tokens is None:
-                    continue
-                text_toks.append(int(tokens[0, 0, 0].item()))
-                audio_toks.append([int(x) for x in tokens[0, 1:9, 0].tolist()])
-                pcm = mimi.decode(tokens[:, 1:9]).float().cpu().numpy()[0, 0]
-                wav_chunks.append(pcm)
+            stim_pcm, stim_label = _load_ab_stimulus_pcm(
+                args.personaplex_dir,
+                args.ab_input_wav,
+                ab_frames,
+                frame,
+                int(args.seed),
+                bool(args.random),
+            )
+            text_toks: list[int] = []
+            audio_toks: list[list[int]] = []
+            wav_chunks: list[Any] = []
+            with torch.no_grad():
+                for idx in range(ab_frames):
+                    sl = stim_pcm[idx * frame : (idx + 1) * frame]
+                    chunk = torch.from_numpy(sl).to(device=device, dtype=mimi_dtype).view(1, 1, frame)
+                    codes = mimi.encode(chunk)
+                    tokens = ab_gen.step(codes[:, :, 0:1])
+                    if tokens is not None:
+                        text_toks.append(int(tokens[0, 0, 0].item()))
+                        audio_toks.append([int(x) for x in tokens[0, 1:9, 0].tolist()])
+                        pcm = mimi.decode(tokens[:, 1:9]).float().cpu().numpy()[0, 0]
+                        wav_chunks.append(pcm)
+                    torch.cuda.synchronize()
+        finally:
+            if prev_no_graph is None:
+                os.environ.pop("NO_CUDA_GRAPH", None)
+            else:
+                os.environ["NO_CUDA_GRAPH"] = prev_no_graph
         transcript = ""
         if sp is not None:
             content_ids = [t for t in text_toks if t > 3]

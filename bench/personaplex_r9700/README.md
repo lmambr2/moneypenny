@@ -14,7 +14,7 @@ See [`docs/personaplex-duplex-plan.md`](../../docs/personaplex-duplex-plan.md) f
 | `moshi/moshi/models/loaders.py` | Adds `PERSONAPLEX_FP8=1` streaming CPU->GPU weight quantization and **`PERSONAPLEX_DEP_Q=8`** depformer pruning (drops dead duplicated codebooks `8..15` and `depformer_emb.7`, cutting ~1.33 GiB VRAM and ~6 ms/frame). |
 | `moshi/moshi/models/lm.py` | Adds `PERSONAPLEX_DEP_Q_EXIT=8` early exit in `LMGen.depformer_step` with shape-preserving zero padding when running against a `dep_q=16` model. |
 
-A/B WAV runs in `bench_r9700.py` tear down the latency state and capture fresh deterministic greedy graphs (`use_sampling=False`), auto-load `NATF2.pt` (from `voices.tgz`) and `assets/test/input_assistant.wav` when present, and emit `clips` (RMS dBFS + transcripts) and `pairwise` (`bf16_dep8_vs_bf16_dep16`, `int8_dep8_vs_bf16_dep8`, `fp8_dep8_vs_bf16_dep8`, `fp8_dep8_vs_int8_dep8`) in `wavs/summary.json`.
+A/B WAV runs in `bench_r9700.py` tear down the latency state and run eager and greedy (`NO_CUDA_GRAPH=1`, `use_sampling=False`) after the graphed timing/soak pass to avoid ROCm 7.2 `gfx1201` second-graph-capture aborts, auto-load `NATF2.pt` (extracting `voices.tgz` into writable `~/.cache/personaplex-rocm` when the Hugging Face hub cache is read-only) and `assets/test/input_assistant.wav` when present, and emit `clips` (RMS dBFS + transcripts) and `pairwise` (`bf16_dep8_vs_bf16_dep16`, `int8_dep8_vs_bf16_dep8`, `fp8_dep8_vs_bf16_dep8`, `fp8_dep8_vs_int8_dep8`) in `wavs/summary.json`.
 
 ## Prerequisites on `bigboi` (Linux ROCm 7.2)
 
@@ -45,10 +45,11 @@ python3 bench/personaplex_r9700/apply_r9700_patch.py --target ~/personaplex-rocm
 
 ## Environment Switches
 
-- `PERSONAPLEX_DEP_Q=8` (recommended) or `16` (stock parity).
+- `PERSONAPLEX_DEP_Q=8` (verified recommended default) or `16` (stock parity).
 - `PERSONAPLEX_DEP_Q_EXIT=8` — early-exit inside `LMGen.depformer_step` without changing model weights.
-- `PERSONAPLEX_FP8=1` — RDNA 4 native `W8A16` OCP E4M3fn (mutually exclusive with `PERSONAPLEX_INT8=1`).
-- `PERSONAPLEX_INT8=1` — 2x-unrolled per-row symmetric INT8.
+- `PERSONAPLEX_INT8=1` — 2x-unrolled per-row symmetric INT8 (**verified R9700 default**: `30.54 ms` mean / `30.98 ms` p95 @ `kv_pos=3002`, `10.15 GiB`, `67-124 W` under 240 W cap).
+- `PERSONAPLEX_FP8=1` — opt-in RDNA 4 native `W8A16` OCP E4M3fn (mutually exclusive with `PERSONAPLEX_INT8=1`; same speed as INT8, weaker midrange fidelity).
+- `NO_TORCH_COMPILE=1` — defaulted on ROCm by the `_platform_env.py` patch so Linux Triton never bypasses custom HIP GEMV kernels.
 - `PERSONAPLEX_MIMI_FP16=1` (via `--mimi-fp16` in `bench_r9700.py`) — run Mimi codec in FP16.
 - `PERSONAPLEX_ALL_ARCHS=1` — compile all RDNA 3/4 targets instead of only the active GPU arch.
 
