@@ -96,6 +96,43 @@ pub fn downsample_48k_to_16k_mono(pcm: &[u8], channels: u32) -> Result<Vec<u8>> 
     Ok(out)
 }
 
+/// Downsample 48 kHz mono or stereo s16le PCM by 2x to 24 kHz mono s16le PCM.
+/// Uses a symmetric 4-tap FIR ([-1, 9, 9, -1] / 16, DC gain 1). Stereo is downmixed first.
+pub fn downsample_48k_to_24k_mono(pcm: &[u8], channels: u32) -> Result<Vec<u8>> {
+    if channels != 1 && channels != 2 {
+        return Err(AudioError::Channels(channels));
+    }
+    let samples = samples_i16(pcm)?;
+    let ch = channels as usize;
+    let total_frames = samples.len() / ch;
+    let out_frames = total_frames / 2;
+    if out_frames == 0 {
+        return Ok(Vec::new());
+    }
+    let mono: Vec<i32> = (0..total_frames)
+        .map(|f| {
+            if ch == 1 {
+                i32::from(samples[f])
+            } else {
+                (i32::from(samples[f * 2]) + i32::from(samples[f * 2 + 1])) / 2
+            }
+        })
+        .collect();
+    let mut out = Vec::with_capacity(out_frames * 2);
+    let taps: [i32; 4] = [-1, 9, 9, -1];
+    for i in 0..out_frames {
+        let mut acc: i32 = 0;
+        for (tap_idx, &tap) in taps.iter().enumerate() {
+            let f = (i * 2) + tap_idx;
+            let f = f.clamp(0, total_frames - 1);
+            acc += tap * mono[f];
+        }
+        let s = (acc / 16).clamp(-32_768, 32_767) as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok(out)
+}
+
 /// Resample arbitrary sample-rate mono or stereo s16le PCM into 48 kHz interleaved stereo s16le.
 /// Used to feed Piper TTS (22050/24000 Hz mono) or duplex S2S (16000/24000/48000 Hz) into Bus B.
 pub fn resample_to_48k_stereo(pcm: &[u8], src_rate: u32, src_channels: u32) -> Result<Vec<i16>> {
@@ -110,6 +147,26 @@ pub fn resample_to_48k_stereo(pcm: &[u8], src_rate: u32, src_channels: u32) -> R
     let src_frames = samples.len() / ch;
     if src_frames == 0 {
         return Ok(Vec::new());
+    }
+
+    if src_rate == 24_000 && src_channels == 1 {
+        // Exact 2x upsample: even output frame = source sample copied to L/R;
+        // odd output frame = average of neighboring source samples, copied to L/R.
+        let mut out = Vec::with_capacity(src_frames * 2 * 2);
+        for i in 0..(src_frames * 2) {
+            let (a, b) = if i % 2 == 0 {
+                let j = i / 2;
+                (samples[j], samples[j])
+            } else {
+                let j = i / 2;
+                let j1 = (j + 1).min(src_frames - 1);
+                (samples[j], samples[j1])
+            };
+            let v = ((i32::from(a) + i32::from(b)) / 2).clamp(-32_768, 32_767) as i16;
+            out.push(v);
+            out.push(v);
+        }
+        return Ok(out);
     }
 
     if src_rate == 48_000 && src_channels == 2 {
@@ -181,6 +238,38 @@ mod tests {
     }
 
     #[test]
+    fn downsample_48k_stereo_to_24k_mono_preserves_length_and_dc() {
+        // 960 stereo frames (20 ms @ 48 kHz) -> 480 mono frames (20 ms @ 24 kHz)
+        let stereo = vec![1000i16; 960 * 2];
+        let raw = samples_to_bytes(&stereo);
+        let down = downsample_48k_to_24k_mono(&raw, 2).unwrap();
+        assert_eq!(down.len(), 480 * 2);
+        let out_samples = samples_i16(&down).unwrap();
+        assert!(out_samples.iter().all(|&s| s == 1000));
+    }
+
+    #[test]
+    fn downsample_48k_to_24k_mono_full_scale_dc_no_overflow() {
+        for &dc in &[i16::MAX, i16::MIN] {
+            let stereo = vec![dc; 100];
+            let raw = samples_to_bytes(&stereo);
+            let down = downsample_48k_to_24k_mono(&raw, 2).unwrap();
+            let out_samples = samples_i16(&down).unwrap();
+            assert!(out_samples.iter().all(|&s| s == dc));
+        }
+    }
+
+    #[test]
+    fn resample_24k_mono_fast_path_expands_2x() {
+        let mono = vec![5000i16; 1920];
+        let raw = samples_to_bytes(&mono);
+        let up = resample_to_48k_stereo(&raw, 24_000, 1).unwrap();
+        assert_eq!(up.len(), 7680);
+        assert_eq!(up[0], 5000);
+        assert_eq!(up[1], 5000);
+    }
+
+    #[test]
     fn soft_clip_is_linear_below_knee_and_bounded_above() {
         assert_eq!(soft_clip_i16(10_000.0), 10_000);
         assert_eq!(soft_clip_i16(-20_000.0), -20_000);
@@ -188,5 +277,31 @@ mod tests {
         assert!(loud > 28_000);
         let neg_loud = soft_clip_i16(-60_000.0);
         assert!(neg_loud < -28_000);
+    }
+
+    #[test]
+    fn downsample_10khz_passes_and_22khz_is_quieter() {
+        fn tone(freq_hz: f64) -> Vec<u8> {
+            let n = 4800usize;
+            let mut bytes = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let sample = (2.0 * std::f64::consts::PI * freq_hz * i as f64 / 48_000.0).sin();
+                bytes.extend_from_slice(&((sample * 16_000.0).round() as i16).to_le_bytes());
+            }
+            bytes
+        }
+        fn rms(pcm: &[u8]) -> f64 {
+            let samples = samples_i16(pcm).unwrap();
+            let sum: f64 = samples
+                .iter()
+                .map(|sample| f64::from(*sample).powi(2))
+                .sum();
+            (sum / samples.len() as f64).sqrt()
+        }
+        let low = rms(&downsample_48k_to_24k_mono(&tone(1_000.0), 1).unwrap());
+        let mid = rms(&downsample_48k_to_24k_mono(&tone(10_000.0), 1).unwrap());
+        let high = rms(&downsample_48k_to_24k_mono(&tone(22_000.0), 1).unwrap());
+        assert!(mid > low * 0.85, "10 kHz rms {mid} vs 1 kHz {low}");
+        assert!(high < mid * 0.30, "22 kHz rms {high} vs 10 kHz {mid}");
     }
 }

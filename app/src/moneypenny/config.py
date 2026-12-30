@@ -151,6 +151,10 @@ class VoiceSettings(BaseModel):
     reply_in_voice: bool = True
     stream_tts: bool = True
     user_aliases: dict[str, str] = Field(default_factory=dict)
+    duplex_rx_rate: Literal[16000, 24000] = 24000
+    duplex_lease_sec: float = Field(default=25.0, ge=5.0, le=120.0)
+    duplex_voice_prompt: str = "NATF2.pt"
+    duplex_parallel_stt: bool = True
 
 
 class MusicSettings(BaseModel):

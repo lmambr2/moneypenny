@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::audio::codec::NativeOpus;
-use crate::audio::pcm::downsample_48k_to_16k_mono;
+use crate::audio::pcm::{downsample_48k_to_16k_mono, downsample_48k_to_24k_mono};
 use crate::audio::{AudioError, Result, SAMPLE_RATE};
 
 const IDLE_TTL: Duration = Duration::from_secs(30);
@@ -58,6 +58,7 @@ impl SpeakerDecoderPool {
         speaker_id: i32,
         codec: u8,
         opus: &[u8],
+        sample_rate: u32,
     ) -> Result<Option<DecodedVoice>> {
         let now = Instant::now();
         self.evict_stale(now);
@@ -98,7 +99,11 @@ impl SpeakerDecoderPool {
             return Ok(None);
         }
 
-        let pcm_16k = downsample_48k_to_16k_mono(&res.pcm, state.channels)?;
+        let pcm_16k = if sample_rate == 24_000 {
+            downsample_48k_to_24k_mono(&res.pcm, state.channels)?
+        } else {
+            downsample_48k_to_16k_mono(&res.pcm, state.channels)?
+        };
         Ok(Some(DecodedVoice {
             speaker_id,
             pcm_16k,
@@ -139,8 +144,8 @@ mod tests {
             let pkt_a = enc_a.encode(&samples_to_bytes(&pcm_a)).unwrap();
             let pkt_b = enc_b.encode(&samples_to_bytes(&pcm_b)).unwrap();
 
-            let out_a = pool.decode_packet(101, 4, &pkt_a).unwrap().unwrap();
-            let out_b = pool.decode_packet(202, 4, &pkt_b).unwrap().unwrap();
+            let out_a = pool.decode_packet(101, 4, &pkt_a, 16_000).unwrap().unwrap();
+            let out_b = pool.decode_packet(202, 4, &pkt_b, 16_000).unwrap().unwrap();
             assert_eq!(out_a.speaker_id, 101);
             assert_eq!(out_b.speaker_id, 202);
             assert_eq!(out_a.pcm_16k.len(), 320 * 2);

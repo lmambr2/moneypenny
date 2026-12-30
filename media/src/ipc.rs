@@ -6,7 +6,8 @@
 //!
 //! Wire format: `[u32 BE length][u8 frame_type][payload]`
 //! - `0x01`: UTF-8 JSON control message (`IpcCommand` / `IpcEvent`)
-//! - `0x02`: RX voice PCM (Rust -> Python): `[i32 BE speaker_clid][u8 flags][s16le 16kHz mono PCM]`
+//! - `0x02`: RX voice PCM (Rust -> Python): `[i32 BE speaker_clid][u8 flags][s16le mono PCM]`
+//!   bit0 = DTX, bit1 = 24 kHz (else 16 kHz), bit2 = whisper.
 //! - `0x03`: TX voice PCM (Python -> Rust): `[u32 BE utterance_id][u8 channels][u32 BE sample_rate][s16le PCM]`
 //! - `0x04`: TX voice utterance end (Python -> Rust): `[u32 BE utterance_id]`
 
@@ -27,6 +28,8 @@ pub enum IpcFrame {
     RxVoicePcm {
         speaker_id: i32,
         dtx: bool,
+        sample_rate: u32,
+        is_whisper: bool,
         pcm_16k: Vec<u8>,
     },
     TxVoicePcm {
@@ -151,6 +154,12 @@ pub enum IpcCommand {
     SetDuck {
         active: bool,
         duck_volume: Option<f64>,
+    },
+    SetRxVoiceConfig {
+        #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        sample_rate: u32,
     },
     FlushVoice,
     SetIcecast {
@@ -322,11 +331,23 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         IpcFrame::RxVoicePcm {
             speaker_id,
             dtx,
+            sample_rate,
+            is_whisper,
             pcm_16k,
         } => {
+            let mut flags: u8 = 0;
+            if *dtx {
+                flags |= 0x01;
+            }
+            if *sample_rate == 24_000 {
+                flags |= 0x02;
+            }
+            if *is_whisper {
+                flags |= 0x04;
+            }
             let mut p = Vec::with_capacity(5 + pcm_16k.len());
             p.extend_from_slice(&speaker_id.to_be_bytes());
-            p.push(u8::from(*dtx));
+            p.push(flags);
             p.extend_from_slice(pcm_16k);
             (FRAME_RX_VOICE_PCM, p)
         }
@@ -398,10 +419,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
                 ));
             }
             let speaker_id = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            let dtx = payload[4] != 0;
+            let flags = payload[4];
+            let dtx = flags & 0x01 != 0;
+            let sample_rate = if flags & 0x02 != 0 { 24_000 } else { 16_000 };
+            let is_whisper = flags & 0x04 != 0;
             Ok(Some(IpcFrame::RxVoicePcm {
                 speaker_id,
                 dtx,
+                sample_rate,
+                is_whisper,
                 pcm_16k: payload[5..].to_vec(),
             }))
         }
@@ -456,6 +482,8 @@ mod tests {
             IpcFrame::RxVoicePcm {
                 speaker_id: 42,
                 dtx: false,
+                sample_rate: 16_000,
+                is_whisper: false,
                 pcm_16k: vec![1, 2, 3, 4],
             },
             IpcFrame::TxVoicePcm {
@@ -489,6 +517,88 @@ mod tests {
         tx.write_all(&huge.to_be_bytes()).await.unwrap();
         let err = read_frame(&mut rx).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn rx_voice_flags_roundtrip() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        for flags in [0x00u8, 0x01, 0x02, 0x07] {
+            let speaker_id: i32 = 42;
+            let raw_flags_payload = {
+                let mut raw = Vec::new();
+                raw.extend_from_slice(&speaker_id.to_be_bytes());
+                raw.push(flags);
+                raw.extend_from_slice(&[7, 8, 9, 10]);
+                raw
+            };
+            tx.write_all(&((raw_flags_payload.len() + 1) as u32).to_be_bytes()).await.unwrap();
+            tx.write_all(&[FRAME_RX_VOICE_PCM]).await.unwrap();
+            tx.write_all(&raw_flags_payload).await.unwrap();
+        }
+        tx.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        while let Some(f) = read_frame(&mut rx).await.unwrap() {
+            received.push(f);
+        }
+        assert_eq!(received.len(), 4);
+        for (flags, frame) in [0x00u8, 0x01, 0x02, 0x07].iter().zip(received.iter()) {
+            match frame {
+                IpcFrame::RxVoicePcm {
+                    speaker_id,
+                    dtx,
+                    sample_rate,
+                    is_whisper,
+                    pcm_16k,
+                } => {
+                    assert_eq!(*speaker_id, 42);
+                    assert_eq!(*dtx, flags & 0x01 != 0);
+                    assert_eq!(*sample_rate, if flags & 0x02 != 0 { 24_000 } else { 16_000 });
+                    assert_eq!(*is_whisper, flags & 0x04 != 0);
+                    assert_eq!(pcm_16k, &vec![7, 8, 9, 10]);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rx_voice_write_frame_emits_bitmask_flags() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let frame = IpcFrame::RxVoicePcm {
+            speaker_id: 7,
+            dtx: true,
+            sample_rate: 24_000,
+            is_whisper: true,
+            pcm_16k: vec![1, 2],
+        };
+        write_frame(&mut tx, &frame).await.unwrap();
+        tx.shutdown().await.unwrap();
+        let got = read_frame(&mut rx).await.unwrap().unwrap();
+        match got {
+            IpcFrame::RxVoicePcm { dtx, sample_rate, is_whisper, .. } => {
+                assert!(dtx);
+                assert_eq!(sample_rate, 24_000);
+                assert!(is_whisper);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_rx_voice_config_json_shape() {
+        let cmd = IpcCommand::SetRxVoiceConfig {
+            id: None,
+            sample_rate: 24_000,
+        };
+        let raw = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(raw, r#"{"cmd":"set_rx_voice_config","sample_rate":24000}"#);
+        match serde_json::from_str::<IpcCommand>(&raw).unwrap() {
+            IpcCommand::SetRxVoiceConfig { id, sample_rate } => {
+                assert_eq!(id, None);
+                assert_eq!(sample_rate, 24_000);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

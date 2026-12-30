@@ -1,0 +1,37 @@
+# Opt-in container / Podman Quadlet recipe for resident PersonaPlex S2S server.
+# Mirrors whisper-server.container style (Podman Quadlet, rootless, GPU 1 only).
+# Image is NOT built yet — personaplex-s2s:local is a clearly local placeholder name.
+# Quadlet install (Podman): ~/.config/containers/systemd/personaplex-s2s.container
+
+[Unit]
+Description=Moneypenny v2 Resident PersonaPlex S2S Server
+After=network-online.target
+
+[Container]
+Image=personaplex-s2s:local
+ContainerName=personaplex-s2s
+PublishPort=127.0.0.1:8999:8999
+# Preserve host render/video supplementary groups in rootless Podman
+GroupAdd=keep-groups
+# Pass compute GPU ONLY (renderD129 + kfd on bigboi workstation; never renderD128)
+AddDevice=/dev/dri/renderD129:/dev/dri/renderD129
+AddDevice=/dev/kfd:/dev/kfd
+# No :Z SELinux relabel
+Environment=PERSONAPLEX_DEP_Q=8
+Environment=PERSONAPLEX_INT8=1
+Environment=NO_TORCH_COMPILE=1
+EnvironmentFile=%h/.config/moneypenny/secrets.env
+Volume=%h/.cache/huggingface:%h/.cache/huggingface
+Volume=%h/.cache/personaplex-rocm:%h/.cache/personaplex-rocm
+# NOTE: the container must NOT call mimi.reset_streaming() after the startup graph capture,
+# and must torch.cuda.synchronize() on every unpaced warmup step.
+HealthCmd=curl -fsS http://127.0.0.1:8999/health
+HealthInterval=30s
+HealthRetries=3
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

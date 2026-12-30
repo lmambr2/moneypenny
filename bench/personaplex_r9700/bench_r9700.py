@@ -655,6 +655,11 @@ def _run_single_worker(args: argparse.Namespace) -> dict[str, Any]:
         gen._stop_streaming()
         mimi._stop_streaming()
         del st, orig_main, orig_depth, gen
+        # Drop the timed-pass HIP graphs before any later capture. Their
+        # destructor aborts if it runs while a new stream is capturing.
+        import gc
+        gc.collect()
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
         # Force eager mode for the listen pass: a second hipStreamBeginCapture

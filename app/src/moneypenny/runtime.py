@@ -444,6 +444,7 @@ class AppRuntime:
                 self.ipc,
                 on_tool_call=self._on_duplex_tool_call,
                 on_transcript=self._on_voice_transcript_tap,
+                on_sidecar=self._on_duplex_sidecar,
             )
         return CascadedVoiceEngine(
             self.settings.voice,
@@ -477,6 +478,8 @@ class AppRuntime:
             "silero_vad_path",
             "duplex_ws_url",
             "vad_threshold",
+            "duplex_rx_rate",
+            "duplex_voice_prompt",
         )
         if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys):
             old_voice = self.voice
@@ -491,6 +494,10 @@ class AppRuntime:
         if old_icecast != new_settings.radio.icecast_url and self.ipc.connected:
             with contextlib.suppress(RuntimeError):
                 asyncio.get_running_loop().create_task(self.ipc.set_icecast(new_settings.radio.icecast_url))
+        if self.ipc.connected:
+            rx_rate = new_settings.voice.duplex_rx_rate if new_settings.voice.mode == "duplex" else 16000
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self.ipc.set_rx_voice_config(rx_rate))
         if (
             new_settings.bot_nickname.strip() != self._last_synced_nickname
             and self.ipc.connected
@@ -955,6 +962,11 @@ class AppRuntime:
         await self._maybe_radio_presence_gate(
             clients=clients, channels=channels, own_cid_override=moved_cid
         )
+        if isinstance(self.voice, DuplexVoiceEngine):
+            _clients, _channels, _afk, _own, humans, _non = await self._gather_ts_presence(
+                clients=clients, channels=channels, own_cid_override=moved_cid
+            )
+            self.voice.set_channel_human_count(len(humans))
 
     async def _presence_reconcile_loop(self) -> None:
         while True:
@@ -1060,8 +1072,18 @@ class AppRuntime:
         elif etype == "error":
             log.warning("media error: %s", ev.get("message"))
 
-    async def _on_rx_voice(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
-        await self.voice.push_rx_pcm(speaker_id, dtx, pcm_16k)
+    async def _on_rx_voice(
+        self,
+        speaker_id: int,
+        dtx: bool,
+        pcm_16k: bytes,
+        *,
+        sample_rate: int = 16000,
+        is_whisper: bool = False,
+    ) -> None:
+        await self.voice.push_rx_pcm(
+            speaker_id, dtx, pcm_16k, sample_rate=sample_rate, is_whisper=is_whisper
+        )
 
     async def _resolve_speaker_identity(self, speaker_id: int) -> Identity:
         clients = await self.ipc.list_clients()
@@ -1125,6 +1147,36 @@ class AppRuntime:
             return None
         self.events.publish(
             "activity", {"kind": "voice", "msg": f"{ident.name} (voice): {payload} -> {res.reply[:120]}"}
+        )
+        await self.ipc.send_chat(res.reply, target="channel")
+        return res.reply
+
+    async def _on_duplex_sidecar(
+        self, speaker_id: int, payload: str, det_cmd: str | None
+    ) -> str | None:
+        """Commands and RAG for the duplex sidecar. The reply is injected, not spoken by Piper."""
+        if det_cmd is None:
+            det_cmd = self.skills.match_voice_utterance(payload)
+        ident = await self._resolve_speaker_identity(speaker_id)
+        if det_cmd is None:
+            allowed, reason = self.rights.check_command("ask", ident)
+            if not allowed:
+                return reason
+            parts: list[str] = []
+            async for chunk in self._stream_ai_turn(payload, ident, analyst=False):
+                parts.append(chunk)
+            reply = "".join(parts).strip()
+            if reply:
+                self.events.publish(
+                    "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {reply[:120]}"}
+                )
+                await self.ipc.send_chat(reply, target="channel")
+            return reply or None
+        res = await self.router.dispatch_text(det_cmd, ident)
+        if res is None:
+            return None
+        self.events.publish(
+            "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {res.reply[:120]}"}
         )
         await self.ipc.send_chat(res.reply, target="channel")
         return res.reply

@@ -3,7 +3,8 @@
 Exact wire protocol match with `media/src/ipc.rs`:
   [u32 BE length][u8 kind][payload]
   - 0x01: Control JSON (UTF-8)
-  - 0x02: RX Voice PCM (Rust -> Python): [i32 BE speaker_clid][u8 dtx][16 kHz mono s16le]
+  - 0x02: RX Voice PCM (Rust -> Python): [i32 BE speaker_clid][u8 flags][s16le mono]
+    flags bit0=DTX, bit1=24 kHz (else 16 kHz), bit2=whisper
   - 0x03: TX Voice PCM (Python -> Rust): [u32 BE utterance_id][u8 channels][u32 BE sample_rate][s16le]
   - 0x04: TX Voice End (Python -> Rust): [u32 BE utterance_id]
 """
@@ -92,7 +93,7 @@ class MediaIpcClient:
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._voice_task: asyncio.Task[None] | None = None
-        self._rx_voice_queue: asyncio.Queue[tuple[int, bool, bytes]] = asyncio.Queue(maxsize=512)
+        self._rx_voice_queue: asyncio.Queue[tuple[int, bool, bytes, int, bool]] = asyncio.Queue(maxsize=512)
         self._bg_event_tasks: set[asyncio.Task[None]] = set()
         self._mix_subscribers: set[asyncio.Queue[bytes]] = set()
         self.connected: bool = False
@@ -177,10 +178,16 @@ class MediaIpcClient:
 
     async def _voice_worker(self) -> None:
         while not self._stop.is_set():
-            speaker_id, dtx_flag, pcm_16k = await self._rx_voice_queue.get()
+            speaker_id, dtx_flag, pcm_16k, sample_rate, is_whisper = await self._rx_voice_queue.get()
             if self._on_rx_voice is not None:
                 try:
-                    await self._on_rx_voice(speaker_id, dtx_flag, pcm_16k)
+                    await self._on_rx_voice(
+                        speaker_id,
+                        dtx_flag,
+                        pcm_16k,
+                        sample_rate=sample_rate,
+                        is_whisper=is_whisper,
+                    )
                 except Exception as exc:
                     log.warning("RX voice handler error: %s", exc)
 
@@ -211,12 +218,15 @@ class MediaIpcClient:
                 ev = strip_lone_surrogates(json.loads(payload.decode("utf-8")))
                 self._handle_control_event(ev)
             elif kind == FRAME_RX_VOICE_PCM and len(payload) >= 5:
-                speaker_id, dtx_flag = struct.unpack(">iB", payload[:5])
+                speaker_id, flags = struct.unpack(">iB", payload[:5])
+                dtx_flag = bool(flags & 0x01)
+                sample_rate = 24000 if (flags & 0x02) else 16000
+                is_whisper = bool(flags & 0x04)
                 if self._rx_voice_queue.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
                         self._rx_voice_queue.get_nowait()
                 with contextlib.suppress(asyncio.QueueFull):
-                    self._rx_voice_queue.put_nowait((speaker_id, bool(dtx_flag), payload[5:]))
+                    self._rx_voice_queue.put_nowait((speaker_id, dtx_flag, payload[5:], sample_rate, is_whisper))
             elif kind == FRAME_MIX_PCM and payload:
                 for sub_q in list(self._mix_subscribers):
                     if sub_q.full():
@@ -418,6 +428,11 @@ class MediaIpcClient:
 
     async def set_duck(self, active: bool, duck_volume: float | None = None) -> bool:
         return await self.send_cmd({"cmd": "set_duck", "active": active, "duck_volume": duck_volume})
+
+    async def set_rx_voice_config(self, sample_rate: int) -> bool:
+        if sample_rate not in (16000, 24000):
+            return False
+        return await self.send_cmd({"cmd": "set_rx_voice_config", "sample_rate": int(sample_rate)})
 
     async def flush_voice(self) -> bool:
         return await self.send_cmd({"cmd": "flush_voice"})

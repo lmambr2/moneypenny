@@ -10,7 +10,7 @@
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -91,6 +91,7 @@ async fn main() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let app_connected = Arc::new(AtomicBool::new(false));
     let tee_enabled = Arc::new(AtomicBool::new(false));
+    let rx_voice_rate = Arc::new(AtomicU32::new(16_000));
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<IpcFrame>(512);
     let (voice_tx, voice_rx) = mpsc::channel::<IpcFrame>(256);
     let ctrl_rx = Arc::new(tokio::sync::Mutex::new(ctrl_rx));
@@ -206,6 +207,7 @@ async fn main() {
         let ts_ctrl_tx = ctrl_tx.clone();
         let ts_voice_tx = voice_tx.clone();
         let ts_app_connected = Arc::clone(&app_connected);
+        let ts_rx_rate = Arc::clone(&rx_voice_rate);
         tokio::spawn(async move {
             run_ts_event_pump(
                 ts_ev_session,
@@ -213,6 +215,7 @@ async fn main() {
                 ts_ctrl_tx,
                 ts_voice_tx,
                 ts_app_connected,
+                ts_rx_rate,
             )
             .await;
         });
@@ -248,6 +251,7 @@ async fn main() {
     let accept_ctrl_tx = ctrl_tx.clone();
     let accept_ctrl_rx = Arc::clone(&ctrl_rx);
     let accept_voice_rx = Arc::clone(&voice_rx);
+    let accept_rx_rate = Arc::clone(&rx_voice_rate);
 
     tokio::select! {
         _ = async {
@@ -265,6 +269,7 @@ async fn main() {
                             accept_ctrl_tx.clone(),
                             Arc::clone(&accept_ctrl_rx),
                             Arc::clone(&accept_voice_rx),
+                            Arc::clone(&accept_rx_rate),
                         ).await;
                         accept_tee.store(false, Ordering::SeqCst);
                         accept_connected.store(false, Ordering::SeqCst);
@@ -376,6 +381,7 @@ async fn run_ts_event_pump(
     ctrl_tx: mpsc::Sender<IpcFrame>,
     voice_tx: mpsc::Sender<IpcFrame>,
     app_connected: Arc<AtomicBool>,
+    rx_voice_rate: Arc<AtomicU32>,
 ) {
     let mut rx = session.subscribe();
     #[cfg(feature = "opus")]
@@ -491,14 +497,19 @@ async fn run_ts_event_pump(
                 opus,
             } => {
                 #[cfg(feature = "opus")]
-                if app_connected.load(Ordering::Relaxed)
-                    && let Ok(Some(decoded)) = decoder_pool.decode_packet(client_id, codec, &opus)
-                {
-                    let _ = voice_tx.try_send(IpcFrame::RxVoicePcm {
-                        speaker_id: decoded.speaker_id,
-                        dtx: decoded.dtx,
-                        pcm_16k: decoded.pcm_16k,
-                    });
+                if app_connected.load(Ordering::Relaxed) {
+                    let rate = rx_voice_rate.load(Ordering::Relaxed);
+                    if let Ok(Some(decoded)) =
+                        decoder_pool.decode_packet(client_id, codec, &opus, rate)
+                    {
+                        let _ = voice_tx.try_send(IpcFrame::RxVoicePcm {
+                            speaker_id: decoded.speaker_id,
+                            dtx: decoded.dtx,
+                            sample_rate: rate,
+                            is_whisper: false, // tsclient-rs VoiceData has no whisper bit
+                            pcm_16k: decoded.pcm_16k,
+                        });
+                    }
                 }
                 #[cfg(not(feature = "opus"))]
                 let _ = (client_id, codec, opus, &voice_tx);
@@ -513,6 +524,7 @@ fn send_event(tx: &mpsc::Sender<IpcFrame>, ev: &IpcEvent) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ipc_client(
     stream: UnixStream,
     engine: Arc<MediaEngine>,
@@ -521,6 +533,7 @@ async fn handle_ipc_client(
     ctrl_tx: mpsc::Sender<IpcFrame>,
     ctrl_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<IpcFrame>>>,
     voice_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<IpcFrame>>>,
+    rx_voice_rate: Arc<AtomicU32>,
 ) {
     let (mut reader, mut writer) = stream.into_split();
 
@@ -569,7 +582,7 @@ async fn handle_ipc_client(
         match frame {
             IpcFrame::ControlJson(raw) => match serde_json::from_str::<IpcCommand>(&raw) {
                 Ok(cmd) => {
-                    dispatch_command(cmd, &engine, session.as_ref(), &tee_enabled, &ctrl_tx).await;
+                    dispatch_command(cmd, &engine, session.as_ref(), &tee_enabled, &ctrl_tx, &rx_voice_rate).await;
                 }
                 Err(e) => {
                     send_event(
@@ -646,6 +659,7 @@ async fn dispatch_command(
     session: Option<&Arc<LiveSession>>,
     tee_enabled: &Arc<AtomicBool>,
     ctrl_tx: &mpsc::Sender<IpcFrame>,
+    rx_voice_rate: &Arc<AtomicU32>,
 ) {
     match cmd {
         IpcCommand::Ping { id } => {
@@ -961,6 +975,18 @@ async fn dispatch_command(
             active,
             duck_volume,
         } => engine.set_duck(active, duck_volume),
+        IpcCommand::SetRxVoiceConfig { sample_rate, .. } => {
+            if sample_rate == 16_000 || sample_rate == 24_000 {
+                rx_voice_rate.store(sample_rate, Ordering::SeqCst);
+            } else {
+                send_event(
+                    ctrl_tx,
+                    &IpcEvent::Error {
+                        message: format!("unsupported rx voice sample rate: {sample_rate}"),
+                    },
+                );
+            }
+        }
         IpcCommand::FlushVoice => engine.flush_voice(),
         IpcCommand::SetIcecast { url } => {
             if let Err(e) = engine.set_icecast(url) {
