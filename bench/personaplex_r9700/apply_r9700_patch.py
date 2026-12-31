@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Idempotent Linux / AMD RDNA 4 (R9700, gfx1201) patcher for HrMarcussen/personaplex-rocm.
 
-Applies five targeted upgrades (verified against upstream commit 0ebc9751):
+Applies six targeted upgrades (verified against upstream commit 0ebc9751):
   1. moshi/moshi/_platform_env.py      -> defaults NO_TORCH_COMPILE=1 on ROCm so
      Linux Triton does not bypass custom ctypes HIP GEMV/attention/norm kernels
   2. moshi/moshi/kernels/gemv.hip      -> kernels/gemv_r9700.hip
      (BF16 v_dot2_f32_bf16, 2x-unrolled INT8 + r4, native RDNA4 FP8 E4M3 v_cvt_pk_f32_fp8,
       all 15 kernels <=62 VGPRs with zero register spills on gfx1201)
-  3. moshi/moshi/kernels/__init__.py   -> registers gemv_i8_r4 + gemv_fp8_*,
+  3. moshi/moshi/kernels/fused.hip     -> kernels/fused_r9700.hip
+     (device-pointer KV prefix pinning compatible with HIP graph capture, exact
+      wrapped-ring position reconstruction, causal early-step masking)
+  4. moshi/moshi/kernels/__init__.py   -> registers gemv_i8_r4 + gemv_fp8_*,
      adds single-arch gfx1201 compilation, arch-scoped tuning cache, Linux /opt/rocm*
-     clang discovery, and FP8 weight-only quantization helpers
-  4. moshi/moshi/models/loaders.py     -> adds PERSONAPLEX_FP8=1 streaming load quantization
+     clang discovery, FP8 quantization helpers, and device KV-pin tensor helpers
+  5. moshi/moshi/models/loaders.py     -> adds PERSONAPLEX_FP8=1 streaming load quantization
      and PERSONAPLEX_DEP_Q=8 checkpoint pruning (drops unused duplicated depformer 8..15)
-  5. moshi/moshi/models/lm.py          -> adds PERSONAPLEX_DEP_Q_EXIT early-exit support in
-     LMGen.depformer_step with shape-preserving zero padding
+  6. moshi/moshi/models/lm.py          -> adds PERSONAPLEX_DEP_Q_EXIT early-exit support in
+     LMGen.depformer_step and KV-prefix pin record/reset hooks
 
 Usage:
   python3 bench/personaplex_r9700/apply_r9700_patch.py --target ~/personaplex-rocm
@@ -27,18 +30,27 @@ import argparse
 import shutil
 from pathlib import Path
 
-PATCH_MARKER = "MONEYPENNY_R9700_PATCH_V1"
+PATCH_MARKER = "MONEYPENNY_R9700_PATCH_V2"
 BACKUP_SUFFIX = ".r9700.orig"
 HERE = Path(__file__).resolve().parent
 GEMV_R9700_SRC = HERE / "kernels" / "gemv_r9700.hip"
+FUSED_R9700_SRC = HERE / "kernels" / "fused_r9700.hip"
 
 TARGET_RELPATHS = (
     "moshi/moshi/_platform_env.py",
     "moshi/moshi/kernels/gemv.hip",
+    "moshi/moshi/kernels/fused.hip",
     "moshi/moshi/kernels/__init__.py",
     "moshi/moshi/models/loaders.py",
     "moshi/moshi/models/lm.py",
 )
+
+
+def _read_clean_base(dst: Path) -> str:
+    bak = dst.with_name(dst.name + BACKUP_SUFFIX)
+    if bak.is_file():
+        return bak.read_text(encoding="utf-8")
+    return dst.read_text(encoding="utf-8")
 
 
 def _replace_once(text: str, old: str, new: str, *, label: str) -> str:
@@ -314,6 +326,112 @@ def quantize_lm_fp8_(lm: torch.nn.Module) -> int:
     params.append(lm.text_linear.weight)
     return quantize_fp8_(params)
 '''
+    src = _replace_once(
+        src,
+        'def attention_step(projected: torch.Tensor, cache: torch.Tensor, end_offset: torch.Tensor,\n'
+        '                   offset: torch.Tensor, rope_freqs: torch.Tensor | None,\n'
+        '                   context: int | None) -> torch.Tensor:\n'
+        '    """One streaming token through RoPE + ring KV cache + causal attention.\n'
+        '\n'
+        '    projected: [1, 1, 3*H*D] (q, k, v), cache: [2, 1, H, C, D], end_offset and\n'
+        '    offset: int64 [1] device tensors. Mutates the cache and bumps end_offset.\n'
+        '    Returns [1, 1, H*D].\n'
+        '    """\n'
+        '    k = _get()\n'
+        '    assert k is not None\n'
+        '    _, _, H, C, D = cache.shape\n'
+        '    proj = projected.contiguous()\n'
+        '    q_rot = torch.empty(H * D, device=proj.device, dtype=proj.dtype)\n'
+        '    k.launch("rope_kv_write", (1, 1), 256, [\n'
+        '        _P(proj.data_ptr()), _P(rope_freqs.data_ptr() if rope_freqs is not None else 0),\n'
+        '        _P(offset.data_ptr()), _P(end_offset.data_ptr()), _P(cache.data_ptr()), _P(q_rot.data_ptr()),\n'
+        '        ctypes.c_int(H), ctypes.c_int(D), ctypes.c_int(C)])\n'
+        '    # Split the cache so that ~H*S blocks fill the GPU; chunk must be <= 256.\n'
+        '    S = max(1, math.ceil(C / 192)) if C > 256 else 1\n'
+        '    chunk = math.ceil(C / S)\n'
+        '    assert chunk <= 256\n'
+        '    out = torch.empty(1, 1, H * D, device=proj.device, dtype=proj.dtype)\n'
+        '    if S > 1:\n'
+        '        part_o = torch.empty(H * S * D, device=proj.device, dtype=torch.float32)\n'
+        '        part_ml = torch.empty(H * S * 2, device=proj.device, dtype=torch.float32)\n'
+        '    else:\n'
+        '        part_o = part_ml = out  # unused by the kernel when S == 1\n'
+        '    name = "attn_decode_d128" if D == 128 else "attn_decode_d64"\n'
+        '    k.launch(name, (H, S), 256, [\n'
+        '        _P(q_rot.data_ptr()), _P(cache.data_ptr()), _P(end_offset.data_ptr()), _P(offset.data_ptr()),\n'
+        '        _P(part_o.data_ptr()), _P(part_ml.data_ptr()), _P(out.data_ptr()),\n'
+        '        ctypes.c_int(H), ctypes.c_int(C), ctypes.c_int(S), ctypes.c_int(chunk),\n'
+        '        ctypes.c_int(-1 if context is None else int(context)), ctypes.c_float(1.0 / math.sqrt(D))])',
+        '_KV_PIN = 0\n'
+        '_KV_PIN_TENSORS: dict[int, torch.Tensor] = {}\n'
+        '\n'
+        '\n'
+        'def _get_kv_pin_tensor(device: torch.device) -> torch.Tensor:\n'
+        '    idx = device.index if device.index is not None else 0\n'
+        '    t = _KV_PIN_TENSORS.get(idx)\n'
+        '    if t is None or t.device != device:\n'
+        '        t = torch.tensor([_KV_PIN], dtype=torch.int32, device=device)\n'
+        '        _KV_PIN_TENSORS[idx] = t\n'
+        '    return t\n'
+        '\n'
+        '\n'
+        'def set_kv_pin(frames: int) -> None:\n'
+        '    """Pin the first `frames` KV slots via a stable device scalar; zero disables."""\n'
+        '    global _KV_PIN\n'
+        '    _KV_PIN = max(0, int(frames))\n'
+        '    for t in _KV_PIN_TENSORS.values():\n'
+        '        t.fill_(_KV_PIN)\n'
+        '\n'
+        '\n'
+        'def kv_pin() -> int:\n'
+        '    return _KV_PIN\n'
+        '\n'
+        '\n'
+        'def attention_step(projected: torch.Tensor, cache: torch.Tensor, end_offset: torch.Tensor,\n'
+        '                   offset: torch.Tensor, rope_freqs: torch.Tensor | None,\n'
+        '                   context: int | None, pin_prefix: int | None = None) -> torch.Tensor:\n'
+        '    """One streaming token through RoPE + ring KV cache + causal attention.\n'
+        '\n'
+        '    projected: [1, 1, 3*H*D] (q, k, v), cache: [2, 1, H, C, D], end_offset and\n'
+        '    offset: int64 [1] device tensors. Mutates the cache and bumps end_offset.\n'
+        '    Returns [1, 1, H*D].\n'
+        '    """\n'
+        '    k = _get()\n'
+        '    assert k is not None\n'
+        '    _, _, H, C, D = cache.shape\n'
+        '    proj = projected.contiguous()\n'
+        '    q_rot = torch.empty(H * D, device=proj.device, dtype=proj.dtype)\n'
+        '    if C > 256:\n'
+        '        pin_t = _get_kv_pin_tensor(proj.device)\n'
+        '        if pin_prefix is not None and not torch.cuda.is_current_stream_capturing():\n'
+        '            pin_t = torch.tensor([max(0, int(pin_prefix))], dtype=torch.int32, device=proj.device)\n'
+        '        pin_ptr = pin_t.data_ptr()\n'
+        '    else:\n'
+        '        pin_ptr = 0\n'
+        '    k.launch("rope_kv_write", (1, 1), 256, [\n'
+        '        _P(proj.data_ptr()), _P(rope_freqs.data_ptr() if rope_freqs is not None else 0),\n'
+        '        _P(offset.data_ptr()), _P(end_offset.data_ptr()), _P(cache.data_ptr()), _P(q_rot.data_ptr()),\n'
+        '        ctypes.c_int(H), ctypes.c_int(D), ctypes.c_int(C), _P(pin_ptr)])\n'
+        '    # Split the cache so that ~H*S blocks fill the GPU; chunk must be <= 256.\n'
+        '    S = max(1, math.ceil(C / 192)) if C > 256 else 1\n'
+        '    chunk = math.ceil(C / S)\n'
+        '    assert chunk <= 256\n'
+        '    out = torch.empty(1, 1, H * D, device=proj.device, dtype=proj.dtype)\n'
+        '    if S > 1:\n'
+        '        part_o = torch.empty(H * S * D, device=proj.device, dtype=torch.float32)\n'
+        '        part_ml = torch.empty(H * S * 2, device=proj.device, dtype=torch.float32)\n'
+        '    else:\n'
+        '        part_o = part_ml = out  # unused by the kernel when S == 1\n'
+        '    name = "attn_decode_d128" if D == 128 else "attn_decode_d64"\n'
+        '    k.launch(name, (H, S), 256, [\n'
+        '        _P(q_rot.data_ptr()), _P(cache.data_ptr()), _P(end_offset.data_ptr()), _P(offset.data_ptr()),\n'
+        '        _P(part_o.data_ptr()), _P(part_ml.data_ptr()), _P(out.data_ptr()),\n'
+        '        ctypes.c_int(H), ctypes.c_int(C), ctypes.c_int(S), ctypes.c_int(chunk),\n'
+        '        ctypes.c_int(-1 if context is None else int(context)), ctypes.c_float(1.0 / math.sqrt(D)),\n'
+        '        _P(pin_ptr)])',
+        label="kernels.attention_step_kv_pin",
+    )
+
     return src + fp8_helpers
 
 
@@ -616,6 +734,19 @@ def _patch_lm(src: str) -> str:
 
     src = _replace_once(
         src,
+        '    def reset(self):\n'
+        '        self.offset = 0\n'
+        '        self.provided[:] = False',
+        '    def reset(self):\n'
+        '        self.offset = 0\n'
+        '        self.provided[:] = False\n'
+        '        from ..kernels import set_kv_pin\n'
+        '        set_kv_pin(0)',
+        label="lm.state_reset_kv_pin",
+    )
+
+    src = _replace_once(
+        src,
         '        self.voice_prompt_embeddings: Optional[torch.Tensor] = None\n'
         '        #self.voice_prompt_mimi_streaming_state: Optional[StreamingStateDict] = None',
         '        self.voice_prompt_embeddings: Optional[torch.Tensor] = None\n'
@@ -624,6 +755,47 @@ def _patch_lm(src: str) -> str:
         '        self.dep_q_exit: Optional[int] = int(_dep_exit) if _dep_exit else None\n'
         '        #self.voice_prompt_mimi_streaming_state: Optional[StreamingStateDict] = None',
         label="lm.dep_q_exit_init",
+    )
+
+    src = _replace_once(
+        src,
+        '    async def step_system_prompts_async(self, mimi, is_alive: Optional[Callable]=None):\n'
+        '        await self._step_voice_prompt_async(mimi, is_alive)\n'
+        '        await self._step_audio_silence_async(is_alive)\n'
+        '        await self._step_text_prompt_async(is_alive)\n'
+        '        await self._step_audio_silence_async(is_alive)\n'
+        '\n'
+        '    def step_system_prompts(self, mimi):\n'
+        '        self._step_voice_prompt(mimi)\n'
+        '        self._step_audio_silence()\n'
+        '        self._step_text_prompt()\n'
+        '        self._step_audio_silence()',
+        '    async def step_system_prompts_async(self, mimi, is_alive: Optional[Callable]=None):\n'
+        '        await self._step_voice_prompt_async(mimi, is_alive)\n'
+        '        await self._step_audio_silence_async(is_alive)\n'
+        '        await self._step_text_prompt_async(is_alive)\n'
+        '        await self._step_audio_silence_async(is_alive)\n'
+        '        self._record_kv_pin()\n'
+        '\n'
+        '    def step_system_prompts(self, mimi):\n'
+        '        self._step_voice_prompt(mimi)\n'
+        '        self._step_audio_silence()\n'
+        '        self._step_text_prompt()\n'
+        '        self._step_audio_silence()\n'
+        '        self._record_kv_pin()\n'
+        '\n'
+        '    def _record_kv_pin(self) -> None:\n'
+        '        """Pin system + voice prompt KV slots across ring wraparound."""\n'
+        '        from ..kernels import set_kv_pin\n'
+        '        pin = 0\n'
+        '        for module in self.lm_model.modules():\n'
+        '            state = getattr(module, "_streaming_state", None)\n'
+        '            offset = getattr(state, "offset_cpu", None)\n'
+        '            if isinstance(offset, int) and offset > 0:\n'
+        '                pin = offset\n'
+        '                break\n'
+        '        set_kv_pin(pin)',
+        label="lm.step_system_prompts_kv_pin",
     )
 
     src = _replace_once(
@@ -705,6 +877,8 @@ def revert_patch(target: Path) -> int:
 def apply_patch(target: Path) -> int:
     if not GEMV_R9700_SRC.is_file():
         raise FileNotFoundError(f"Missing kernel source: {GEMV_R9700_SRC}")
+    if not FUSED_R9700_SRC.is_file():
+        raise FileNotFoundError(f"Missing kernel source: {FUSED_R9700_SRC}")
 
     for rel in TARGET_RELPATHS:
         fp = target / rel
@@ -716,23 +890,27 @@ def apply_patch(target: Path) -> int:
         return 0
 
     # Prepare all transformed contents before writing anything so failures leave target clean.
+    # _read_clean_base reads .r9700.orig when upgrading V1 -> V2 in-place.
     platform_env_dst = target / "moshi/moshi/_platform_env.py"
     gemv_dst = target / "moshi/moshi/kernels/gemv.hip"
+    fused_dst = target / "moshi/moshi/kernels/fused.hip"
     kernels_init_dst = target / "moshi/moshi/kernels/__init__.py"
     loaders_dst = target / "moshi/moshi/models/loaders.py"
     lm_dst = target / "moshi/moshi/models/lm.py"
 
     staged: list[tuple[Path, str]] = []
     if not _is_patched(platform_env_dst):
-        staged.append((platform_env_dst, _patch_platform_env(platform_env_dst.read_text(encoding="utf-8"))))
+        staged.append((platform_env_dst, _patch_platform_env(_read_clean_base(platform_env_dst))))
     if not _is_patched(gemv_dst):
         staged.append((gemv_dst, GEMV_R9700_SRC.read_text(encoding="utf-8")))
+    if not _is_patched(fused_dst):
+        staged.append((fused_dst, FUSED_R9700_SRC.read_text(encoding="utf-8")))
     if not _is_patched(kernels_init_dst):
-        staged.append((kernels_init_dst, _patch_kernels_init(kernels_init_dst.read_text(encoding="utf-8"))))
+        staged.append((kernels_init_dst, _patch_kernels_init(_read_clean_base(kernels_init_dst))))
     if not _is_patched(loaders_dst):
-        staged.append((loaders_dst, _patch_loaders(loaders_dst.read_text(encoding="utf-8"))))
+        staged.append((loaders_dst, _patch_loaders(_read_clean_base(loaders_dst))))
     if not _is_patched(lm_dst):
-        staged.append((lm_dst, _patch_lm(lm_dst.read_text(encoding="utf-8"))))
+        staged.append((lm_dst, _patch_lm(_read_clean_base(lm_dst))))
 
     for dst, content in staged:
         bak = dst.with_name(dst.name + BACKUP_SUFFIX)
@@ -746,7 +924,7 @@ def apply_patch(target: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Apply Linux / RDNA 4 R9700 patch to HrMarcussen/personaplex-rocm")
     ap.add_argument("--target", required=True, type=Path, help="Path to HrMarcussen/personaplex-rocm checkout")
-    ap.add_argument("--check", action="store_true", help="Verify whether all 5 target files are patched")
+    ap.add_argument("--check", action="store_true", help="Verify whether all 6 target files are patched")
     ap.add_argument("--revert", action="store_true", help="Restore .r9700.orig backups")
     args = ap.parse_args(argv)
 

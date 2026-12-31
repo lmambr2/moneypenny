@@ -19,6 +19,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = REPO_ROOT / "bench" / "personaplex_r9700"
 GEMV_HIP = BENCH_DIR / "kernels" / "gemv_r9700.hip"
+FUSED_HIP = BENCH_DIR / "kernels" / "fused_r9700.hip"
 PATCHER = BENCH_DIR / "apply_r9700_patch.py"
 BENCH_SCRIPT = BENCH_DIR / "bench_r9700.py"
 
@@ -40,6 +41,14 @@ EXPECTED_KERNELS = (
     "gemv_fp8_sk4",
 )
 
+EXPECTED_FUSED_KERNELS = (
+    "rope_kv_write",
+    "attn_decode_d128",
+    "attn_decode_d64",
+    "attn_combine",
+    "rmsnorm_bf16",
+)
+
 
 def _has_hip_device_compiler() -> bool:
     return shutil.which("clang") is not None and (
@@ -59,7 +68,7 @@ def _load_patcher_module() -> Any:
 
 
 def _build_synthetic_personaplex_repo(root: Path) -> None:
-    """Create minimal 4-file fixture matching HrMarcussen/personaplex-rocm commit 0ebc9751."""
+    """Create minimal 6-file fixture matching HrMarcussen/personaplex-rocm commit 0ebc9751."""
     (root / "moshi/moshi/kernels").mkdir(parents=True)
     (root / "moshi/moshi/models").mkdir(parents=True)
 
@@ -75,6 +84,7 @@ def configure() -> None:
     )
 
     (root / "moshi/moshi/kernels/gemv.hip").write_text("// upstream gemv\n", encoding="utf-8")
+    (root / "moshi/moshi/kernels/fused.hip").write_text("// upstream fused\n", encoding="utf-8")
 
     (root / "moshi/moshi/kernels/__init__.py").write_text(
         '''_SOURCES = {
@@ -128,6 +138,42 @@ def fast_linear(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None)
         if qe is not None:
             return _int8_linear(x, qe[0], qe[1], b)
     return None
+
+def attention_step(projected: torch.Tensor, cache: torch.Tensor, end_offset: torch.Tensor,
+                   offset: torch.Tensor, rope_freqs: torch.Tensor | None,
+                   context: int | None) -> torch.Tensor:
+    """One streaming token through RoPE + ring KV cache + causal attention.
+
+    projected: [1, 1, 3*H*D] (q, k, v), cache: [2, 1, H, C, D], end_offset and
+    offset: int64 [1] device tensors. Mutates the cache and bumps end_offset.
+    Returns [1, 1, H*D].
+    """
+    k = _get()
+    assert k is not None
+    _, _, H, C, D = cache.shape
+    proj = projected.contiguous()
+    q_rot = torch.empty(H * D, device=proj.device, dtype=proj.dtype)
+    k.launch("rope_kv_write", (1, 1), 256, [
+        _P(proj.data_ptr()), _P(rope_freqs.data_ptr() if rope_freqs is not None else 0),
+        _P(offset.data_ptr()), _P(end_offset.data_ptr()), _P(cache.data_ptr()), _P(q_rot.data_ptr()),
+        ctypes.c_int(H), ctypes.c_int(D), ctypes.c_int(C)])
+    # Split the cache so that ~H*S blocks fill the GPU; chunk must be <= 256.
+    S = max(1, math.ceil(C / 192)) if C > 256 else 1
+    chunk = math.ceil(C / S)
+    assert chunk <= 256
+    out = torch.empty(1, 1, H * D, device=proj.device, dtype=proj.dtype)
+    if S > 1:
+        part_o = torch.empty(H * S * D, device=proj.device, dtype=torch.float32)
+        part_ml = torch.empty(H * S * 2, device=proj.device, dtype=torch.float32)
+    else:
+        part_o = part_ml = out  # unused by the kernel when S == 1
+    name = "attn_decode_d128" if D == 128 else "attn_decode_d64"
+    k.launch(name, (H, S), 256, [
+        _P(q_rot.data_ptr()), _P(cache.data_ptr()), _P(end_offset.data_ptr()), _P(offset.data_ptr()),
+        _P(part_o.data_ptr()), _P(part_ml.data_ptr()), _P(out.data_ptr()),
+        ctypes.c_int(H), ctypes.c_int(C), ctypes.c_int(S), ctypes.c_int(chunk),
+        ctypes.c_int(-1 if context is None else int(context)), ctypes.c_float(1.0 / math.sqrt(D))])
+    return out
 ''',
         encoding="utf-8",
     )
@@ -232,10 +278,27 @@ def _get_moshi_lm_with_offload():
     )
 
     (root / "moshi/moshi/models/lm.py").write_text(
-        '''class LMGen:
+        '''class _LMGenState:
+    def reset(self):
+        self.offset = 0
+        self.provided[:] = False
+
+class LMGen:
     def __init__(self):
         self.voice_prompt_embeddings: Optional[torch.Tensor] = None
         #self.voice_prompt_mimi_streaming_state: Optional[StreamingStateDict] = None
+
+    async def step_system_prompts_async(self, mimi, is_alive: Optional[Callable]=None):
+        await self._step_voice_prompt_async(mimi, is_alive)
+        await self._step_audio_silence_async(is_alive)
+        await self._step_text_prompt_async(is_alive)
+        await self._step_audio_silence_async(is_alive)
+
+    def step_system_prompts(self, mimi):
+        self._step_voice_prompt(mimi)
+        self._step_audio_silence()
+        self._step_text_prompt()
+        self._step_audio_silence()
 
     def depformer_step(self):
         with lm_model.depformer.streaming(B):
@@ -372,6 +435,172 @@ static float as_f_host(u32 u) {{ float f; memcpy(&f, &u, 4); return f; }}
     assert lib.decode_fp8_e4m3fn_sw(0xFE) == -448.0
 
 
+def test_fused_r9700_compiles_and_has_zero_spills_on_gfx1201(tmp_path: Path) -> None:
+    if not _has_hip_device_compiler():
+        pytest.skip("clang/lld not installed")
+
+    hsaco = tmp_path / "fused_r9700.hsaco"
+    res = subprocess.run(
+        [
+            "clang",
+            "-x",
+            "hip",
+            "--cuda-device-only",
+            "-nogpuinc",
+            "-nogpulib",
+            "-std=c++17",
+            "-O3",
+            "-Wall",
+            "-Wextra",
+            "--offload-arch=gfx1201",
+            "--offload-arch=gfx1100",
+            "-o",
+            str(hsaco),
+            str(FUSED_HIP),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"clang failed:\n{res.stderr}"
+    assert res.stderr.strip() == "", f"Unexpected compiler warnings:\n{res.stderr}"
+    assert hsaco.stat().st_size > 5_000
+
+    asm_path = tmp_path / "fused_r9700.s"
+    res_s = subprocess.run(
+        [
+            "clang",
+            "-x",
+            "hip",
+            "--cuda-device-only",
+            "-nogpuinc",
+            "-nogpulib",
+            "-std=c++17",
+            "-O3",
+            "--offload-arch=gfx1201",
+            "-S",
+            "-o",
+            str(asm_path),
+            str(FUSED_HIP),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_s.returncode == 0, res_s.stderr
+    asm = asm_path.read_text(encoding="utf-8")
+
+    blocks = re.split(r"\.amdhsa_kernel\s+", asm)[1:]
+    found_kernels: dict[str, tuple[int, int]] = {}
+    for blk in blocks:
+        name = blk.splitlines()[0].strip()
+        m_vgpr = re.search(r"\.amdhsa_next_free_vgpr\s+(\d+)", blk)
+        m_spill = re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)", blk)
+        assert m_vgpr and m_spill, f"Missing descriptor fields for {name}"
+        found_kernels[name] = (int(m_vgpr.group(1)), int(m_spill.group(1)))
+
+    for kname in EXPECTED_FUSED_KERNELS:
+        assert kname in found_kernels, f"Missing fused kernel symbol {kname}"
+        vgprs, spill_bytes = found_kernels[kname]
+        assert spill_bytes == 0, f"{kname} spilled {spill_bytes} bytes"
+        assert vgprs <= 64, f"{kname} exceeded 64 VGPR budget ({vgprs})"
+
+
+def test_fused_kv_pin_ring_wrap_and_causal_mask_10k_steps(tmp_path: Path) -> None:
+    if shutil.which("clang") is None:
+        pytest.skip("clang not installed")
+
+    src = FUSED_HIP.read_text(encoding="utf-8")
+    m_slot = re.search(
+        r"const int raw_pin = pin_ptr \? \*pin_ptr : 0;.*?\(C - p_eff\)\);",
+        src,
+        re.S,
+    )
+    m_mask = re.search(
+        r"const i64 idx = \(i64\)j;.*?const bool valid = .*?;",
+        src,
+        re.S,
+    )
+    assert m_slot is not None and m_mask is not None
+
+    harness = f"""
+#include <stdbool.h>
+#include <stdint.h>
+typedef long long i64;
+
+int compute_slot(i64 end_old, int C, const int* pin_ptr) {{
+    {m_slot.group(0)}
+    return slot;
+}}
+
+int eval_mask(int j, i64 end_new, i64 pos_q, int C, int context, const int* pin_ptr, i64* out_pk) {{
+    const i64 end_index = end_new % (i64)C;
+    const int raw_pin = pin_ptr ? *pin_ptr : 0;
+    const int p_eff = (raw_pin > 0 && raw_pin < C) ? raw_pin : 0;
+    {m_mask.group(0)}
+    *out_pk = pk;
+    return valid ? 1 : 0;
+}}
+"""
+    c_file = tmp_path / "kv_pin.c"
+    so_file = tmp_path / "kv_pin.so"
+    c_file.write_text(harness, encoding="utf-8")
+    res = subprocess.run(["clang", "-shared", "-fPIC", "-O2", "-o", str(so_file), str(c_file)], capture_output=True)
+    assert res.returncode == 0, res.stderr.decode()
+
+    lib = ctypes.CDLL(str(so_file))
+    lib.compute_slot.argtypes = [ctypes.c_longlong, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.compute_slot.restype = ctypes.c_int
+    lib.eval_mask.argtypes = [
+        ctypes.c_int,
+        ctypes.c_longlong,
+        ctypes.c_longlong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_longlong),
+    ]
+    lib.eval_mask.restype = ctypes.c_int
+
+    def _run_sim(cap: int, pin_val: int, steps: int) -> None:
+        pin_c = ctypes.c_int(pin_val)
+        pin_ptr = ctypes.byref(pin_c)
+        written = [-1] * cap
+        pk_out = ctypes.c_longlong(0)
+        for pos_q in range(steps):
+            slot = lib.compute_slot(pos_q, cap, pin_ptr)
+            assert 0 <= slot < cap
+            if pin_val > 0 and pos_q >= pin_val:
+                assert slot >= pin_val, f"Pinned slot overwritten at pos_q={pos_q}: slot={slot}"
+            written[slot] = pos_q
+            end_new = pos_q + 1
+            for j in range(cap):
+                valid = lib.eval_mask(j, end_new, pos_q, cap, cap, pin_ptr, ctypes.byref(pk_out))
+                pk = pk_out.value
+                wp = written[j]
+                if wp < 0:
+                    assert valid == 0, f"Unwritten slot j={j} valid at pos_q={pos_q} (pin={pin_val})"
+                    continue
+                if pin_val > 0 and pos_q < pin_val and j > pos_q:
+                    assert valid == 0, f"Non-causal future pinned slot j={j} at pos_q={pos_q}"
+                    continue
+                if pin_val == 0 and end_new >= cap and j == (end_new % cap):
+                    # Upstream RingKVCache.complete uses `delta <= 0`, masking the wrap slot (cap - 1 active keys).
+                    assert pk == end_new and valid == 0
+                    continue
+                assert pk == wp, f"pos_q={pos_q} j={j} pin={pin_val}: pk={pk} != written={wp}"
+                if pin_val > 0 and j < pin_val:
+                    assert valid == 1, f"Pinned slot j={j} masked at pos_q={pos_q}"
+                else:
+                    expected_valid = 1 if (0 <= (pos_q - wp) < cap) else 0
+                    assert valid == expected_valid, (
+                        f"pos_q={pos_q} j={j} wp={wp} pin={pin_val}: valid={valid} != {expected_valid}"
+                    )
+
+    _run_sim(cap=300, pin_val=32, steps=10_000)
+    _run_sim(cap=300, pin_val=0, steps=1_000)
+
+
 def test_patcher_apply_idempotent_check_and_revert(tmp_path: Path) -> None:
     target = tmp_path / "personaplex-rocm"
     _build_synthetic_personaplex_repo(target)
@@ -379,15 +608,31 @@ def test_patcher_apply_idempotent_check_and_revert(tmp_path: Path) -> None:
 
     orig_loaders = (target / "moshi/moshi/models/loaders.py").read_text(encoding="utf-8")
     assert mod.check_patch(target) is False
-    assert mod.apply_patch(target) == 5
+    assert mod.apply_patch(target) == 6
     assert mod.check_patch(target) is True
     # Re-applying is a clean no-op
     assert mod.apply_patch(target) == 0
 
     patched_platform_env = (target / "moshi/moshi/_platform_env.py").read_text(encoding="utf-8")
     assert 'is_rocm_build() or importlib.util.find_spec("triton") is None' in patched_platform_env
+    patched_kernels_init = (target / "moshi/moshi/kernels/__init__.py").read_text(encoding="utf-8")
+    assert "_get_kv_pin_tensor" in patched_kernels_init
+    assert "_KV_PIN_TENSORS" in patched_kernels_init
+    patched_lm = (target / "moshi/moshi/models/lm.py").read_text(encoding="utf-8")
+    assert "set_kv_pin(0)" in patched_lm
+    assert "self._record_kv_pin()" in patched_lm
 
-    # Incremental upgrade: if only _platform_env.py is reverted, re-applying patches just that 1 file.
+    # Incremental V1 -> V2 upgrade: simulate V1 markers on already-patched files with .r9700.orig backups.
+    for rel in mod.TARGET_RELPATHS:
+        fp = target / rel
+        if rel.endswith("fused.hip"):
+            continue
+        fp.write_text(fp.read_text(encoding="utf-8").replace(mod.PATCH_MARKER, "MONEYPENNY_R9700_PATCH_V1"), "utf-8")
+    assert mod.check_patch(target) is False
+    assert mod.apply_patch(target) == 5
+    assert mod.check_patch(target) is True
+
+    # Incremental single-file repair: revert only _platform_env.py.
     platform_env_file = target / "moshi/moshi/_platform_env.py"
     platform_env_bak = platform_env_file.with_name(platform_env_file.name + mod.BACKUP_SUFFIX)
     platform_env_file.write_text(platform_env_bak.read_text(encoding="utf-8"), encoding="utf-8")
@@ -459,7 +704,7 @@ def test_patcher_apply_idempotent_check_and_revert(tmp_path: Path) -> None:
     assert state_dict["depformer.layers.0.self_attn.in_proj_weight"].shape == (8, 3)
 
     # Revert restores exact original file contents
-    assert mod.revert_patch(target) == 5
+    assert mod.revert_patch(target) == 6
     assert mod.check_patch(target) is False
     assert (target / "moshi/moshi/models/loaders.py").read_text(encoding="utf-8") == orig_loaders
 

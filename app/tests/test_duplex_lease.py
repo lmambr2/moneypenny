@@ -175,3 +175,29 @@ class TestDuplexLease:
         duplex_engine.note_transcript(3, "moneypenny what is the doctrine")
         assert duplex_engine._lease_speaker_id == 3
         assert duplex_engine._lease_expires_at > time.time()
+
+
+@pytest.mark.asyncio
+async def test_runtime_hello_sends_set_rx_voice_config_for_duplex():
+    from types import SimpleNamespace
+
+    from moneypenny.config import AppSettings
+    from moneypenny.runtime import AppRuntime
+
+    settings = AppSettings(voice=VoiceSettings(mode="duplex", duplex_rx_rate=24000))
+    ipc = MagicMock()
+    ipc.set_icecast = AsyncMock()
+    ipc.set_rx_voice_config = AsyncMock()
+    ipc.ts_connected = False
+    fake_rt = SimpleNamespace(
+        settings=settings,
+        ipc=ipc,
+        _adopt_live_playback=AsyncMock(),
+    )
+    await AppRuntime._on_ipc_event(fake_rt, {"event": "hello"})
+    ipc.set_rx_voice_config.assert_awaited_once_with(24000)
+
+    settings.voice.mode = "cascaded"
+    ipc.set_rx_voice_config.reset_mock()
+    await AppRuntime._on_ipc_event(fake_rt, {"event": "hello"})
+    ipc.set_rx_voice_config.assert_awaited_once_with(16000)

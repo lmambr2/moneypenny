@@ -985,6 +985,12 @@ class AppRuntime:
         if etype == "hello":
             if self.settings.radio.icecast_url.strip():
                 await self.ipc.set_icecast(self.settings.radio.icecast_url.strip())
+            rx_rate = (
+                self.settings.voice.duplex_rx_rate
+                if self.settings.voice.mode == "duplex"
+                else 16000
+            )
+            await self.ipc.set_rx_voice_config(rx_rate)
             await self._adopt_live_playback()
             if self.ipc.ts_connected:
                 await self._sync_bot_nickname()

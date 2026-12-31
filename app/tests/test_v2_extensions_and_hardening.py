@@ -562,6 +562,7 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
 
     cfg = VoiceSettings(mode="duplex", duplex_ws_url=f"ws://127.0.0.1:{port}/v1/duplex")
     duplex = DuplexVoiceEngine(cfg, ipc, on_tool_call=on_tool, on_transcript=on_tap)
+    duplex.set_channel_human_count(1)
     duplex.start()
     try:
         for _ in range(30):
@@ -585,7 +586,7 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
 
         # Verify <200 ms speech-onset barge-in triggers flush_voice while assistant is speaking
         duplex._bot_speaking = True
-        await duplex.push_rx_pcm(9, False, loud_20ms)
+        await duplex.push_rx_pcm(5, False, loud_20ms)
         assert flushed >= 1
     finally:
         await duplex.close()

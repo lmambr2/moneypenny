@@ -51,6 +51,7 @@ build/
 *.log
 logs/
 tmp/
+/bench-out/
 .DS_Store
 Thumbs.db
 .idea/

@@ -1,21 +1,28 @@
 """PersonaPlex full-duplex bridge: raw 24 kHz PCM, no Opus inside the GPU process.
 
-The 80 ms model step is injected. This module does not import torch and does not
-load weights. ``ready`` stays false until a caller attaches a real step that has
-finished its single startup graph capture. Do not call ``mimi.reset_streaming()``
-after that capture.
+Provides ``PersonaPlexBridge`` (injectable step clock for unit tests) plus
+``load_personaplex_runtime`` and ``main`` for live ROCm inference on R9700.
+All 4 HIP graphs are captured once at startup; never call
+``mimi.reset_streaming()`` after that capture (it drops ``StepGraph`` and
+triggers a fatal second ``hipStreamBeginCapture`` on ``gfx1201``).
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import contextlib
 import hashlib
 import json
 import logging
+import os
 import struct
+import sys
+import tarfile
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from moneypenny.duplex_gate import PendingText, TxGate
 
@@ -23,7 +30,14 @@ log = logging.getLogger(__name__)
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 FRAME_24K = 1920  # 80 ms at 24 kHz
+FRAME_PERIOD_S = 0.080
 StepFn = Callable[[list[float], int | None], tuple[int, list[float]]]
+
+DEFAULT_PERSONA_PROMPT = (
+    "You are Colonel Moneypenny, a sharp, composed, disciplined British military "
+    "operations officer and radio DJ serving an org on TeamSpeak. Be concise, direct, "
+    "and accurate."
+)
 
 
 def health_payload(
@@ -90,6 +104,7 @@ class DuplexSession:
         gate: TxGate | None = None,
         pending: PendingText | None = None,
         voice_prompt: str = "NATF2.pt",
+        turn_tail_frames: int = 100,
     ) -> None:
         self.step = step
         self.encode = encode or (lambda _text: [])
@@ -98,11 +113,16 @@ class DuplexSession:
         self.voice_prompt = voice_prompt
         self.pin_prefix = 0
         self.idle = False
+        self.turn_tail_frames = max(0, int(turn_tail_frames))
+        self._tail_remaining = 0
         self._buf: list[float] = []
 
     def note_prompt_frames(self, frames: int) -> None:
         """Record the KV prefix length after system-prompt warmup. Zero during warmup."""
         self.pin_prefix = max(0, int(frames))
+
+    def has_pending_work(self) -> bool:
+        return bool(self.pending._queue) or self.gate.speaking or self._tail_remaining > 0
 
     def handle_json(self, message: dict) -> list[dict]:
         kind = str(message.get("type") or "")
@@ -150,6 +170,8 @@ class DuplexSession:
         samples = s16le_to_f32(pcm)
         if sample_rate == 16000:
             samples = resample_16k_to_24k(samples)
+        if samples:
+            self._tail_remaining = self.turn_tail_frames
         self.idle = False
         self._buf.extend(samples)
         return self._drain()
@@ -157,8 +179,29 @@ class DuplexSession:
     def push_idle(self) -> list[dict]:
         """One silent 80 ms step. The gate drops it unless a forced token is queued."""
         self.idle = True
+        self._tail_remaining = 0
         self._buf = [0.0] * FRAME_24K
         return self._drain()
+
+    def tick_silence(self) -> list[dict]:
+        """Step one silent 80 ms frame when no client PCM is arriving."""
+        if self._tail_remaining > 0:
+            self._tail_remaining -= 1
+        forced = self.pending.pop_forced()
+        token, pcm = self.step([0.0] * FRAME_24K, forced)
+        outbound = self._format_gate_events(token, pcm, forced=forced is not None)
+        if self.gate.speaking:
+            self._tail_remaining = max(self._tail_remaining, self.gate.hangover_frames + 2)
+        return outbound
+
+    def _format_gate_events(self, token: int, pcm: list[float], *, forced: bool) -> list[dict]:
+        outbound: list[dict] = []
+        for event in self.gate.feed(int(token), list(pcm), forced=forced):
+            if event["kind"] == "pcm":
+                outbound.append({"kind": "pcm", "pcm": f32_to_s16le(event["pcm"])})
+            else:
+                outbound.append({"kind": "response.done"})
+        return outbound
 
     def _drain(self) -> list[dict]:
         outbound: list[dict] = []
@@ -170,11 +213,9 @@ class DuplexSession:
                 token, pcm = self.step([0.0] * FRAME_24K, None)
             else:
                 token, pcm = self.step(frame, forced)
-            for event in self.gate.feed(int(token), list(pcm), forced=forced is not None):
-                if event["kind"] == "pcm":
-                    outbound.append({"kind": "pcm", "pcm": f32_to_s16le(event["pcm"])})
-                else:
-                    outbound.append({"kind": "response.done"})
+            outbound.extend(self._format_gate_events(token, pcm, forced=forced is not None))
+            if self.gate.speaking:
+                self._tail_remaining = max(self._tail_remaining, self.gate.hangover_frames + 2)
         return outbound
 
 
@@ -221,21 +262,30 @@ class PersonaPlexBridge:
         host: str = "127.0.0.1",
         port: int = 8999,
         ready: bool = False,
+        dep_q: int = 8,
+        quant: str = "int8",
+        kv_pin_prefix: int = 0,
         voice_prompt: str = "NATF2.pt",
         encode: Callable[[str], list[int]] | None = None,
+        on_session_close: Callable[[], None] | None = None,
     ) -> None:
         self.step = step
         self.host = host
         self.port = port
         self.ready = ready
+        self.dep_q = int(dep_q)
+        self.quant = str(quant)
         self.voice_prompt = voice_prompt
         self.encode = encode
-        self.pin_prefix = 0
+        self.on_session_close = on_session_close
+        self.pin_prefix = max(0, int(kv_pin_prefix))
         self._server: asyncio.Server | None = None
 
     def health(self) -> dict:
         return health_payload(
             ready=self.ready,
+            dep_q=self.dep_q,
+            quant=self.quant,
             kv_pin_prefix=self.pin_prefix,
             voice_prompt=self.voice_prompt,
         )
@@ -302,33 +352,62 @@ class PersonaPlexBridge:
         await writer.drain()
         await self._run_socket(reader, writer)
 
+    async def _emit_events(self, writer: asyncio.StreamWriter, events: list[dict]) -> None:
+        if not events:
+            return
+        for event in events:
+            if event["kind"] == "pcm":
+                writer.write(_server_frame(0x2, event["pcm"]))
+            else:
+                body = json.dumps({"type": "response.done"}).encode("utf-8")
+                writer.write(_server_frame(0x1, body))
+        await writer.drain()
+
     async def _run_socket(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         session = DuplexSession(self.step, encode=self.encode, voice_prompt=self.voice_prompt)
-        while True:
-            frame = await _read_client_frame(reader)
-            if frame is None:
-                return
-            opcode, payload = frame
-            if opcode == 0x8:
-                return
-            if opcode == 0x2:
-                events = session.push_pcm(payload, 24000)
-            elif opcode == 0x1:
-                try:
-                    message = json.loads(payload.decode("utf-8"))
-                except json.JSONDecodeError:
+        session.note_prompt_frames(self.pin_prefix)
+        read_task: asyncio.Task[tuple[int, bytes] | None] | None = None
+        try:
+            while True:
+                if read_task is None:
+                    read_task = asyncio.create_task(_read_client_frame(reader))
+                if session.has_pending_work():
+                    done, _ = await asyncio.wait({read_task}, timeout=FRAME_PERIOD_S)
+                    if read_task not in done:
+                        events = session.tick_silence()
+                        await self._emit_events(writer, events)
+                        continue
+                frame = await read_task
+                read_task = None
+                if frame is None:
+                    return
+                opcode, payload = frame
+                if opcode == 0x8:
+                    return
+                if opcode == 0x9:
+                    writer.write(_server_frame(0xA, payload))
+                    await writer.drain()
                     continue
-                events = session.handle_json(message)
-            else:
-                continue
-            self.pin_prefix = session.pin_prefix
-            for event in events:
-                if event["kind"] == "pcm":
-                    writer.write(_server_frame(0x2, event["pcm"]))
+                if opcode == 0x2:
+                    events = session.push_pcm(payload, 24000)
+                elif opcode == 0x1:
+                    try:
+                        message = json.loads(payload.decode("utf-8"))
+                    except json.JSONDecodeError:
+                        continue
+                    events = session.handle_json(message)
                 else:
-                    body = json.dumps({"type": "response.done"}).encode("utf-8")
-                    writer.write(_server_frame(0x1, body))
-            await writer.drain()
+                    continue
+                self.pin_prefix = session.pin_prefix
+                await self._emit_events(writer, events)
+        finally:
+            if read_task is not None and not read_task.done():
+                read_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await read_task
+            if self.on_session_close is not None:
+                with contextlib.suppress(Exception):
+                    self.on_session_close()
 
     async def _send_http(
         self,
@@ -354,10 +433,203 @@ def silence_step(_frame: list[float], _forced: int | None) -> tuple[int, list[fl
     return 3, [0.0] * FRAME_24K
 
 
-async def serve_bridge(host: str = "127.0.0.1", port: int = 8999) -> None:
-    """Serve /health. The model step is not loaded here; ready stays false."""
-    bridge = PersonaPlexBridge(silence_step, host=host, port=port, ready=False)
-    bound = await bridge.start()
-    log.info("personaplex duplex bridge listening on %s:%s (model not loaded)", host, bound)
+def _resolve_voice_prompt_path(voice_prompt_arg: str) -> str:
+    candidate = Path(voice_prompt_arg).expanduser()
+    if candidate.is_file():
+        return str(candidate)
+    from huggingface_hub import hf_hub_download
+    from moshi.models import loaders
+
+    target_name = Path(voice_prompt_arg).name or "NATF2.pt"
+    voices_tgz = Path(hf_hub_download(loaders.DEFAULT_REPO, "voices.tgz"))
+    adjacent = voices_tgz.parent / "voices" / target_name
+    if adjacent.is_file():
+        return str(adjacent)
+
+    cache_root = Path(
+        os.environ.get("PERSONAPLEX_CACHE")
+        or (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "personaplex-rocm")
+    )
+    extract_root = cache_root / "voices_pkg"
+    voices_dir = extract_root / "voices"
+    out_file = voices_dir / target_name
+    if not out_file.is_file():
+        extract_root.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(voices_tgz, "r:gz") as tar:
+            tar.extractall(path=extract_root, filter="data")
+    if out_file.is_file():
+        return str(out_file)
+    raise FileNotFoundError(f"Voice prompt {target_name!r} not found in voices.tgz")
+
+
+def load_personaplex_runtime(
+    personaplex_dir: Path | None = None,
+    *,
+    voice_prompt: str = "NATF2.pt",
+    persona_prompt: str = DEFAULT_PERSONA_PROMPT,
+) -> dict[str, Any]:
+    """Load PersonaPlex-7B on ROCm with single startup graph capture and KV pinning."""
+    os.environ.setdefault("NO_TORCH_COMPILE", "1")
+    os.environ.setdefault("PERSONAPLEX_DEP_Q", "8")
+    if os.environ.get("PERSONAPLEX_FP8", "0").lower() in ("0", "", "false", "no", "off"):
+        os.environ.setdefault("PERSONAPLEX_INT8", "1")
+
+    if personaplex_dir is not None:
+        moshi_root = Path(personaplex_dir).expanduser().resolve() / "moshi"
+        if not moshi_root.is_dir():
+            raise FileNotFoundError(f"Expected moshi package directory at {moshi_root}")
+        if str(moshi_root) not in sys.path:
+            sys.path.insert(0, str(moshi_root))
+
+    import sentencepiece
+    import torch
+    from huggingface_hub import hf_hub_download
+    from moshi import kernels as moshi_kernels
+    from moshi.models import loaders
+    from moshi.models.lm import LMGen
+
+    device = torch.device("cuda")
+    mimi_w = hf_hub_download(loaders.DEFAULT_REPO, loaders.MIMI_NAME)
+    lm_w = hf_hub_download(loaders.DEFAULT_REPO, loaders.MOSHI_NAME)
+    tok_path = hf_hub_download(loaders.DEFAULT_REPO, loaders.TEXT_TOKENIZER_NAME)
+    mimi = loaders.get_mimi(mimi_w, device)
+    lm = loaders.get_moshi_lm(lm_w, device=device)
+    mimi.eval()
+    lm.eval()
+    sp = sentencepiece.SentencePieceProcessor(tok_path)
+
+    lm_gen = LMGen(
+        lm,
+        device=device,
+        sample_rate=mimi.sample_rate,
+        frame_rate=mimi.frame_rate,
+        audio_silence_frame_cnt=int(0.5 * mimi.frame_rate),
+    )
+    mimi.streaming_forever(1)
+    lm_gen.streaming_forever(1)
+
+    zero_frame = torch.zeros(1, 1, FRAME_24K, device=device, dtype=torch.float32)
+
+    def _flush_mimi_inplace() -> None:
+        # Flush causal SEANet conv state in-place; never call mimi.reset_streaming()
+        # because StepGraph.reset() triggers a fatal second capture on gfx1201.
+        with torch.no_grad():
+            for _ in range(4):
+                _ = mimi.encode(zero_frame)
+            torch.cuda.synchronize()
+
+    # Single startup HIP graph capture with per-step HSA queue drain.
+    with torch.no_grad():
+        for _ in range(8):
+            codes = mimi.encode(zero_frame)
+            tokens = lm_gen.step(codes[:, :, 0:1])
+            if tokens is not None:
+                _ = mimi.decode(tokens[:, 1:9]).cpu()
+            torch.cuda.synchronize()
+
+    cleaned_prompt = persona_prompt.strip()
+    if not (cleaned_prompt.startswith("<system>") and cleaned_prompt.endswith("<system>")):
+        cleaned_prompt = f"<system> {cleaned_prompt} <system>"
+    lm_gen.reset_streaming()
+    lm_gen.text_prompt_tokens = sp.encode(cleaned_prompt)
+    resolved_voice = _resolve_voice_prompt_path(voice_prompt)
+    if resolved_voice.endswith(".pt"):
+        lm_gen.load_voice_prompt_embeddings(resolved_voice)
+    else:
+        lm_gen.load_voice_prompt(resolved_voice)
+    lm_gen.step_system_prompts(mimi)
+    torch.cuda.synchronize()
+    _flush_mimi_inplace()
+
+    pin_val = int(moshi_kernels.kv_pin()) if hasattr(moshi_kernels, "kv_pin") else 0
+    quant = "fp8" if os.environ.get("PERSONAPLEX_FP8", "0").lower() not in ("0", "", "false", "no", "off") else (
+        "int8" if os.environ.get("PERSONAPLEX_INT8", "0").lower() not in ("0", "", "false", "no", "off") else "bf16"
+    )
+
+    def _step(frame_f32: list[float], forced_tok: int | None) -> tuple[int, list[float]]:
+        with torch.no_grad():
+            chunk = torch.tensor(frame_f32, dtype=torch.float32, device=device).view(1, 1, FRAME_24K)
+            codes = mimi.encode(chunk)
+            text_tensor = (
+                torch.tensor([int(forced_tok)], dtype=torch.long, device=device)
+                if forced_tok is not None
+                else None
+            )
+            tokens = lm_gen.step(codes[:, :, 0:1], text_token=text_tensor)
+            if tokens is None:
+                torch.cuda.synchronize()
+                return 3, [0.0] * FRAME_24K
+            text_id = int(tokens[0, 0, 0].item())
+            pcm_out = mimi.decode(tokens[:, 1:9]).float().cpu().numpy()[0, 0].tolist()
+            return text_id, pcm_out
+
+    return {
+        "step": _step,
+        "encode": lambda text: [int(t) for t in sp.encode(text)],
+        "on_session_close": _flush_mimi_inplace,
+        "pin_prefix": pin_val,
+        "dep_q": int(lm.dep_q),
+        "quant": quant,
+        "voice_prompt": Path(resolved_voice).name,
+    }
+
+
+async def serve_bridge(
+    host: str = "127.0.0.1",
+    port: int = 8999,
+    *,
+    runtime: dict[str, Any] | None = None,
+) -> None:
+    """Serve /health and /v1/duplex with an optional loaded PersonaPlex runtime."""
+    if runtime is None:
+        bridge = PersonaPlexBridge(silence_step, host=host, port=port, ready=False)
+        log.info("personaplex duplex bridge listening on %s:%s (model not loaded)", host, port)
+    else:
+        bridge = PersonaPlexBridge(
+            runtime["step"],
+            host=host,
+            port=port,
+            ready=True,
+            dep_q=runtime["dep_q"],
+            quant=runtime["quant"],
+            kv_pin_prefix=runtime["pin_prefix"],
+            voice_prompt=runtime["voice_prompt"],
+            encode=runtime["encode"],
+            on_session_close=runtime["on_session_close"],
+        )
+        log.info(
+            "personaplex duplex bridge ready on %s:%s (quant=%s dep_q=%d kv_pin=%d voice=%s)",
+            host,
+            port,
+            runtime["quant"],
+            runtime["dep_q"],
+            runtime["pin_prefix"],
+            runtime["voice_prompt"],
+        )
+    await bridge.start()
     assert bridge._server is not None
     await bridge._server.serve_forever()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Moneypenny v2 PersonaPlex full-duplex server")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8999)
+    ap.add_argument("--personaplex-dir", type=Path, default=None)
+    ap.add_argument("--voice-prompt", default=os.environ.get("PERSONAPLEX_VOICE_PROMPT", "NATF2.pt"))
+    ap.add_argument("--persona-prompt", default=os.environ.get("PERSONAPLEX_PERSONA_PROMPT", DEFAULT_PERSONA_PROMPT))
+    ap.add_argument("--no-model", action="store_true", help="Serve /health only with ready=false")
+    args = ap.parse_args(argv)
+    runtime = None
+    if not args.no_model:
+        runtime = load_personaplex_runtime(
+            args.personaplex_dir,
+            voice_prompt=args.voice_prompt,
+            persona_prompt=args.persona_prompt,
+        )
+    asyncio.run(serve_bridge(args.host, args.port, runtime=runtime))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

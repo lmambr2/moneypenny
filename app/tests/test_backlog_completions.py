@@ -102,6 +102,7 @@ class _FakeIpc:
         self.flushed = 0
         self.tx_pcm: list[bytes] = []
         self.tx_ended = 0
+        self.rx_voice_rates: list[int] = []
         self.clients: list[dict[str, Any]] = [
             {"id": 1, "nickname": "Moneypenny", "channel_id": 5, "client_type": 0, "server_groups": []},
             {"id": 10, "nickname": "Commander", "channel_id": 5, "client_type": 0, "server_groups": ["6"]},
@@ -119,6 +120,10 @@ class _FakeIpc:
         return True
 
     async def set_icecast(self, _url: str | None) -> bool:
+        return True
+
+    async def set_rx_voice_config(self, sample_rate: int) -> bool:
+        self.rx_voice_rates.append(sample_rate)
         return True
 
     async def set_nickname(self, nickname: str) -> bool:
@@ -252,6 +257,7 @@ async def test_duplex_server_live_loopback_turn_tool_text_and_barge_in() -> None
             on_tool_call=on_tool,
             on_transcript=on_tr,
         )
+        engine.set_channel_human_count(1)
         engine.start()
         try:
             for _ in range(50):
@@ -306,6 +312,7 @@ async def test_whisper_broadcast_op_broadcast_and_nickname_sync(tmp_path: Path) 
     # Live nickname sync on hello and reload_settings
     await runtime._on_ipc_event({"event": "hello", "ts_connected": True})
     assert fake_ipc.nicknames == ["Moneypenny"]
+    assert fake_ipc.rx_voice_rates == [16000]
     updated = runtime.settings.model_copy(deep=True)
     updated.bot_nickname = "Col. Penny"
     runtime.reload_settings(updated)

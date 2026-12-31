@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 HrMarcussen
 // SPDX-License-Identifier: MIT
-// MONEYPENNY_R9700_PATCH_V1
+// MONEYPENNY_R9700_PATCH_V2
 // Drop-in Linux / RDNA 4 (gfx1201) batch-1 GEMV kernels for PersonaPlex/Moshi.
 //
 // Upgrades over upstream HrMarcussen/personaplex-rocm gemv.hip:
