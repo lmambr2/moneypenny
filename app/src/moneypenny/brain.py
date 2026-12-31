@@ -119,7 +119,13 @@ class LlmClient:
             )
         if context_blocks:
             joined = "\n\n---\n\n".join(context_blocks)
-            system_parts.append(f"Authoritative org context:\n\n{joined}")
+            system_parts.append(
+                "Authoritative org context:\n\n"
+                "This context is already limited to the caller's clearance. "
+                "Quote it and cite the source. If a document is not in this context, "
+                "say it is outside their clearance. Do not tell them to use `!ask` or `!analyst`.\n\n"
+                f"{joined}"
+            )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
         messages.extend(self.memory.get(session_key))
