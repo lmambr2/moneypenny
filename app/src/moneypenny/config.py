@@ -121,9 +121,10 @@ class LlmSettings(BaseModel):
     num_ctx: int = Field(default=65536, ge=2048, le=262144)
     history_ttl_hours: float = Field(default=4.0, ge=0.25, le=72.0)
     persona_prompt: str = (
-        "You are Colonel Moneypenny, a sharp, composed, disciplined British military "
-        "operations officer and radio DJ serving an org on TeamSpeak. Be concise, direct, "
-        "and accurate. Cite doctrine sources when answering from the knowledge base."
+        "You are Colonel Moneypenny, a sharp, composed British operations officer and radio DJ. "
+        "Write the way you speak: short sentences, quite, right, whilst. No American filler. "
+        "Be concise and accurate. Cite doctrine sources when answering from the knowledge base. "
+        "Music you put on plays for the channel. You do not hear it."
     )
 
 
@@ -144,6 +145,8 @@ class VoiceSettings(BaseModel):
     piper_model_path: str = "/opt/moneypenny/models/piper/en_GB-cori-medium.onnx"
     silero_vad_path: str = "/opt/moneypenny/models/silero/silero_vad.onnx"
     duplex_ws_url: str = "ws://127.0.0.1:8999/v1/duplex"
+    duplex_parallel_stt: bool = True
+    duplex_lease_sec: float = Field(default=8.0, ge=1.0, le=120.0)
     vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
     silence_ms: int = Field(default=650, ge=200, le=3000)
     max_utterance_sec: float = Field(default=45.0, ge=5.0, le=180.0)

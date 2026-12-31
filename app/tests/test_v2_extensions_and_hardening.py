@@ -571,6 +571,7 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
         assert duplex._ws_connected is True
 
         loud_20ms = struct.pack("<320h", *([8000] * 320))
+        duplex.note_transcript(5, "Moneypenny")
         await duplex.push_rx_pcm(5, False, loud_20ms)
 
         for _ in range(40):
@@ -585,7 +586,7 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
 
         # Verify <200 ms speech-onset barge-in triggers flush_voice while assistant is speaking
         duplex._bot_speaking = True
-        await duplex.push_rx_pcm(9, False, loud_20ms)
+        await duplex.push_rx_pcm(5, False, loud_20ms)
         assert flushed >= 1
     finally:
         await duplex.close()

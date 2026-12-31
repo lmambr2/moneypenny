@@ -394,6 +394,7 @@ class _SpeakerBuffer:
 UtteranceHandler = Callable[[int, str], Awaitable[str | None]]
 TranscriptTap = Callable[[int, str], Awaitable[None]]
 DuplexToolHandler = Callable[[int, str, str], Awaitable[str]]
+SidecarHandler = Callable[[int, str, str | None], Awaitable[str | None]]
 
 
 class CascadedVoiceEngine:
@@ -680,13 +681,25 @@ class DuplexVoiceEngine:
         *,
         on_tool_call: DuplexToolHandler | None = None,
         on_transcript: TranscriptTap | None = None,
+        on_sidecar: SidecarHandler | None = None,
+        stt_api_key: str = "",
     ) -> None:
         self.settings = settings
         self.ipc = ipc
         self.on_tool_call = on_tool_call
         self.on_transcript = on_transcript
+        self.on_sidecar = on_sidecar
         self.vad = SpeechDetector(settings.silero_vad_path, settings.vad_threshold)
         self.fallback_tts = ResidentPiperTts(settings.piper_model_path)
+        self._stt = (
+            WhisperServerClient(settings.whisper_url, model=settings.whisper_model, api_key=stt_api_key)
+            if settings.duplex_parallel_stt
+            else None
+        )
+        self._sidecar_buffers: dict[int, _SpeakerBuffer] = {}
+        self._sidecar_tasks: set[asyncio.Task[None]] = set()
+        self._lease_speaker_id: int | None = None
+        self._lease_until = 0.0
         self._active_utterance: int = 0
         self._bot_speaking: bool = False
         self._ws_connected: bool = False
@@ -700,12 +713,97 @@ class DuplexVoiceEngine:
             self._stop.clear()
             self._supervisor_task = asyncio.create_task(self._duplex_supervisor(), name="duplex-s2s")
 
+    def note_transcript(self, speaker_id: int, text: str) -> None:
+        """Open the floor only when the wake word was actually said."""
+        if extract_wake_payload(text, self.settings.wake_words) is None:
+            return
+        self._lease_speaker_id = int(speaker_id)
+        self._lease_until = time.time() + max(1.0, float(self.settings.duplex_lease_sec))
+
+    async def handle_sidecar_text(self, speaker_id: int, text: str) -> None:
+        payload = extract_wake_payload(text, self.settings.wake_words)
+        if payload is None or self.on_sidecar is None:
+            return
+        self.note_transcript(speaker_id, text)
+        if not payload.strip():
+            return
+        accepted, det_cmd = voice_command_shape_ok(payload, self.settings.user_aliases)
+        if not accepted:
+            return
+        try:
+            reply = await self.on_sidecar(speaker_id, payload, det_cmd)
+        except Exception:
+            log.exception("duplex sidecar failed")
+            return
+        if not reply or not self._ws_connected or self._ws is None:
+            return
+        filler = "Right." if det_cmd else "One moment."
+        with contextlib.suppress(Exception):
+            await self._ws.send_json({"type": "inject_tool_answer", "text": reply, "filler": filler})
+
+    async def _feed_sidecar(self, speaker_id: int, pcm_16k: bytes) -> None:
+        if self._stt is None:
+            return
+        now_ms = time.monotonic() * 1000.0
+        buf = self._sidecar_buffers.setdefault(speaker_id, _SpeakerBuffer())
+        speaking = self.vad.is_speech(speaker_id, pcm_16k)
+        if speaking:
+            if not buf.in_speech:
+                buf.in_speech = True
+                buf.started_ms = now_ms
+            buf.last_speech_ms = now_ms
+            buf.pcm.extend(pcm_16k)
+            if len(buf.pcm) >= int(max(5.0, float(self.settings.max_utterance_sec)) * 16000 * 2):
+                self._schedule_sidecar(speaker_id, buf)
+        elif buf.in_speech:
+            buf.pcm.extend(pcm_16k)
+            if (now_ms - buf.last_speech_ms) >= self.settings.silence_ms:
+                self._schedule_sidecar(speaker_id, buf)
+
+    def _schedule_sidecar(self, speaker_id: int, buf: _SpeakerBuffer) -> None:
+        audio = bytes(buf.pcm)
+        buf.pcm.clear()
+        buf.in_speech = False
+        self.vad.reset_speaker(speaker_id)
+        if len(audio) < 6400:
+            return
+        task = asyncio.create_task(self._process_sidecar(speaker_id, audio))
+        self._sidecar_tasks.add(task)
+        task.add_done_callback(self._sidecar_tasks.discard)
+
+    async def _process_sidecar(self, speaker_id: int, audio: bytes) -> None:
+        if self._stt is None:
+            return
+        transcript = await self._stt.transcribe(audio)
+        if transcript:
+            await self.handle_sidecar_text(speaker_id, transcript)
+
+    async def _send_idle_silence(self) -> None:
+        if not self._ws_connected or self._ws is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._ws.send_json(
+                {
+                    "type": "input_audio_buffer.append",
+                    "sample_rate": 16000,
+                    "audio": base64.b64encode(b"\x00\x00" * 320).decode("ascii"),
+                }
+            )
+
     async def push_rx_pcm(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
         if self.settings.mode != "duplex" or dtx or not pcm_16k:
             return
         if self._supervisor_task is None:
             self.start()
-        # Sub-200ms natural barge-in: flush Bus B immediately when a human interrupts!
+        if self.settings.duplex_parallel_stt:
+            await self._feed_sidecar(speaker_id, pcm_16k)
+        now = time.time()
+        if self._lease_speaker_id is not None and now > self._lease_until:
+            self._lease_speaker_id = None
+            await self._send_idle_silence()
+        if self._lease_speaker_id is None or speaker_id != self._lease_speaker_id:
+            return
+        self._lease_until = now + max(1.0, float(self.settings.duplex_lease_sec))
         if self._bot_speaking and self.vad.is_speech(speaker_id, pcm_16k):
             await self.interrupt()
         if self._rx_queue.full():
@@ -784,11 +882,13 @@ class DuplexVoiceEngine:
                     self._active_utterance = 0
                 self._bot_speaking = False
                 await self.ipc.set_duck(False)
-            elif etype == "transcript" and self.on_transcript is not None:
+            elif etype == "transcript":
                 spk = int(ev.get("speaker_id", 0))
                 txt = str(ev.get("text") or "").strip()
                 if txt:
-                    await self.on_transcript(spk, txt)
+                    self.note_transcript(spk, txt)
+                    if self.on_transcript is not None:
+                        await self.on_transcript(spk, txt)
             elif etype == "tool_call" and self.on_tool_call is not None:
                 spk = int(ev.get("speaker_id", 0))
                 name = str(ev.get("name") or ev.get("command") or "")
@@ -796,6 +896,7 @@ class DuplexVoiceEngine:
                 call_id = str(ev.get("call_id") or "")
                 reply = await self.on_tool_call(spk, name, args)
                 await ws.send_json({"type": "tool_result", "call_id": call_id, "output": reply})
+                await ws.send_json({"type": "inject_tool_answer", "text": reply, "filler": "Right."})
 
     async def push_duplex_tx_pcm(self, pcm: bytes, *, sample_rate: int = 24000, channels: int = 1) -> None:
         if not pcm:
@@ -851,6 +952,8 @@ class DuplexVoiceEngine:
 
     async def close(self) -> None:
         self._stop.set()
+        for task in list(self._sidecar_tasks):
+            task.cancel()
         if self._supervisor_task:
             self._supervisor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
