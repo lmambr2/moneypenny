@@ -39,6 +39,11 @@ from moneypenny.ipc_client import MediaIpcClient
 
 log = logging.getLogger(__name__)
 
+# One 20 ms frame of detected speech used to cancel her reply. A trailing
+# syllable or a noise blip then cut her off mid-word. 160 ms is still inside
+# the barge-in budget and ignores a single frame.
+_BARGE_IN_MS = 160.0
+
 # Transport verbs allowed after wake word — bare "play" without a title is explicitly rejected.
 _SAFE_VOICE_COMMANDS: dict[str, str] = {
     "skip": "!skip",
@@ -768,6 +773,7 @@ class DuplexVoiceEngine:
         self._tasks: set[asyncio.Task[None]] = set()
         self._active_utterance: int = 0
         self._bot_speaking: bool = False
+        self._barge_ms: float = 0.0
         self._ws_connected: bool = False
         self._ws: _Rfc6455Client | None = None
         self._stop = asyncio.Event()
@@ -777,6 +783,10 @@ class DuplexVoiceEngine:
         self._lease_speaker_id: int | None = None
         self._lease_expires_at: float = 0.0
         self._channel_human_count: int = 0
+        # Two frames (160 ms) before the mixer starts, so a late frame does not
+        # open a hole. After that, each frame goes straight through.
+        self._tx_hold: list[tuple[bytes, int, int]] = []
+        self._tx_primed = False
 
     def _enqueue_rx(self, speaker_id: int, pcm: bytes, sample_rate: int) -> None:
         if self._rx_queue.full():
@@ -923,7 +933,7 @@ class DuplexVoiceEngine:
             return
 
         self._lease_expires_at = now + max(1.0, float(self.settings.duplex_lease_sec))
-        if self._bot_speaking and speech:
+        if self._barge_in_due(speech, pcm_for_vad):
             await self.interrupt()
         self._enqueue_rx(speaker_id, pcm_16k, sample_rate)
 
@@ -982,6 +992,9 @@ class DuplexVoiceEngine:
             return
         self._preroll.pop(speaker_id, None)
         self._discard_rx_queue()
+        self._tx_hold.clear()
+        self._tx_primed = False
+        self._barge_ms = 0.0
         if self._bot_speaking or self._active_utterance:
             self._active_utterance = 0
             self._bot_speaking = False
@@ -1019,6 +1032,7 @@ class DuplexVoiceEngine:
                 self._ws = None
                 self._ws_connected = False
                 self._bot_speaking = False
+                self._barge_ms = 0.0
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=backoff)
             except TimeoutError:
@@ -1057,11 +1071,7 @@ class DuplexVoiceEngine:
                     ch = int(ev.get("channels", 1))
                     await self.push_duplex_tx_pcm(base64.b64decode(b64), sample_rate=sr, channels=ch)
             elif etype in ("turn_end", "response.done", "response.audio.done"):
-                if self._active_utterance:
-                    await self.ipc.end_voice_utterance(self._active_utterance)
-                    self._active_utterance = 0
-                self._bot_speaking = False
-                await self.ipc.set_duck(False)
+                await self._finish_duplex_tx()
             elif etype == "transcript":
                 spk = int(ev.get("speaker_id", 0))
                 txt = str(ev.get("text") or "").strip()
@@ -1080,13 +1090,47 @@ class DuplexVoiceEngine:
     async def push_duplex_tx_pcm(self, pcm: bytes, *, sample_rate: int = 24000, channels: int = 1) -> None:
         if not pcm:
             return
+        self._bot_speaking = True
+        # The lease used to run from the last thing you said. Her reply ate
+        # that time, and an 8 s pause then wiped the conversation before the
+        # next sentence.
+        self._touch_lease()
+        if self._tx_primed:
+            await self._send_tx_frame(pcm, sample_rate=sample_rate, channels=channels)
+            return
+        self._tx_hold.append((pcm, sample_rate, channels))
+        if len(self._tx_hold) < 2:
+            return
+        self._tx_primed = True
+        await self._release_tx_hold()
+
+    async def _release_tx_hold(self) -> None:
+        while self._tx_hold:
+            pcm, sample_rate, channels = self._tx_hold.pop(0)
+            await self._send_tx_frame(pcm, sample_rate=sample_rate, channels=channels)
+
+    async def _send_tx_frame(self, pcm: bytes, *, sample_rate: int, channels: int) -> None:
         if self._active_utterance == 0:
             self._active_utterance = self.ipc.next_utterance_id()
             await self.ipc.set_duck(True, self.settings.duck_volume)
             lead_in = b"\x00\x00" * ((sample_rate // 25) * max(1, channels))
             pcm = lead_in + pcm
-        self._bot_speaking = True
         await self.ipc.push_voice_pcm(self._active_utterance, pcm, sample_rate=sample_rate, channels=channels)
+
+    async def _finish_duplex_tx(self) -> None:
+        await self._release_tx_hold()
+        self._tx_primed = False
+        self._bot_speaking = False
+        self._barge_ms = 0.0
+        if self._active_utterance:
+            await self.ipc.end_voice_utterance(self._active_utterance)
+            self._active_utterance = 0
+        await self.ipc.set_duck(False)
+
+    def _touch_lease(self) -> None:
+        if self._lease_speaker_id is None:
+            return
+        self._lease_expires_at = time.time() + max(1.0, float(self.settings.duplex_lease_sec))
 
     async def speak(self, text: str) -> bool:
         if not text.strip():
@@ -1111,9 +1155,20 @@ class DuplexVoiceEngine:
             await self.speak(text)
         return text
 
+    def _barge_in_due(self, speech: bool, pcm_16k: bytes) -> bool:
+        """True once speech has run for `_BARGE_IN_MS` while she is talking."""
+        if not self._bot_speaking or not speech or not pcm_16k:
+            self._barge_ms = 0.0
+            return False
+        self._barge_ms += (len(pcm_16k) // 2) / 16000.0 * 1000.0
+        return self._barge_ms >= _BARGE_IN_MS
+
     async def interrupt(self) -> None:
+        self._tx_hold.clear()
+        self._tx_primed = False
         self._active_utterance = 0
         self._bot_speaking = False
+        self._barge_ms = 0.0
         if self._ws is not None and self._ws_connected:
             with contextlib.suppress(Exception):
                 await self._ws.send_json({"type": "response.cancel"})

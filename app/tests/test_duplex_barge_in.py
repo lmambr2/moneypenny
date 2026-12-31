@@ -68,7 +68,7 @@ class TestDuplexBargeIn:
         
         # Mock VAD to report speech (RMS fallback will trigger with loud audio)
         # Create loud PCM data that will trigger RMS VAD (>= 500.0)
-        samples = np.full(3200, 10000, dtype=np.int16)  # 100ms at 16kHz
+        samples = np.full(3200, 10000, dtype=np.int16)  # 200 ms at 16 kHz
         pcm_data = samples.tobytes()
         
         # Push audio from the lease speaker (speaker 1)
@@ -114,4 +114,63 @@ class TestDuplexBargeIn:
         assert mock_ipc.set_duck.call_count == 0
         
         # Verify no response.cancel was sent
+        assert mock_ws.send_json.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_one_frame_does_not_cut_her_off(self, duplex_engine, mock_ipc):
+        """A single 20 ms speech frame must not cancel the reply."""
+        duplex_engine._bot_speaking = True
+        duplex_engine._lease_speaker_id = 1
+        duplex_engine._lease_expires_at = time.time() + 25.0
+        mock_ws = AsyncMock()
+        duplex_engine._ws = mock_ws
+        duplex_engine._ws_connected = True
+
+        pcm_data = np.full(320, 10000, dtype=np.int16).tobytes()
+        await duplex_engine.push_rx_pcm(1, False, pcm_data, sample_rate=16000, is_whisper=False)
+
+        assert mock_ipc.flush_voice.call_count == 0
+        assert mock_ws.send_json.call_count == 0
+        assert duplex_engine._bot_speaking is True
+
+    @pytest.mark.asyncio
+    async def test_sustained_speech_still_barges(self, duplex_engine, mock_ipc):
+        """160 ms of continuous speech still cuts her off."""
+        duplex_engine._bot_speaking = True
+        duplex_engine._lease_speaker_id = 1
+        duplex_engine._lease_expires_at = time.time() + 25.0
+        mock_ws = AsyncMock()
+        duplex_engine._ws = mock_ws
+        duplex_engine._ws_connected = True
+
+        pcm_data = np.full(320, 10000, dtype=np.int16).tobytes()
+        for _ in range(7):
+            await duplex_engine.push_rx_pcm(1, False, pcm_data, sample_rate=16000, is_whisper=False)
+        assert mock_ipc.flush_voice.call_count == 0
+
+        await duplex_engine.push_rx_pcm(1, False, pcm_data, sample_rate=16000, is_whisper=False)
+        assert mock_ipc.flush_voice.call_count == 1
+        assert mock_ws.send_json.call_args[0][0]["type"] == "response.cancel"
+
+    @pytest.mark.asyncio
+    async def test_barge_timer_does_not_carry_into_the_next_sentence(self, duplex_engine, mock_ipc):
+        """Speech that never reached 160 ms must not count against the next sentence."""
+        duplex_engine._bot_speaking = True
+        duplex_engine._lease_speaker_id = 1
+        duplex_engine._lease_expires_at = time.time() + 25.0
+        mock_ws = AsyncMock()
+        duplex_engine._ws = mock_ws
+        duplex_engine._ws_connected = True
+
+        pcm_data = np.full(320, 10000, dtype=np.int16).tobytes()
+        for _ in range(7):
+            await duplex_engine.push_rx_pcm(1, False, pcm_data, sample_rate=16000, is_whisper=False)
+        assert mock_ipc.flush_voice.call_count == 0
+
+        await duplex_engine._finish_duplex_tx()
+        duplex_engine._bot_speaking = True
+        duplex_engine._lease_expires_at = time.time() + 25.0
+        await duplex_engine.push_rx_pcm(1, False, pcm_data, sample_rate=16000, is_whisper=False)
+
+        assert mock_ipc.flush_voice.call_count == 0
         assert mock_ws.send_json.call_count == 0
