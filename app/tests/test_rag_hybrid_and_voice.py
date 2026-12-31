@@ -206,3 +206,26 @@ async def test_whisper_client_supports_whisper_cpp_and_openai_v1_transcriptions(
         assert calls_c == ["/v1/audio/transcriptions"]
     finally:
         await client_c.close()
+
+    # Case D: local whisper-cli server speaks raw PCM on POST /asr
+    seen_d: list[tuple[str, bytes, str]] = []
+
+    async def handler_d(request: httpx.Request) -> httpx.Response:
+        seen_d.append((request.url.path, request.content, request.headers.get("x-sample-rate", "")))
+        if request.url.path == "/asr" and request.headers.get("x-sample-rate") == "16000":
+            return httpx.Response(200, json={"text": " Moneypenny "})
+        return httpx.Response(404)
+
+    client_d = WhisperServerClient("http://stt.local:9000")
+    await client_d._client.aclose()
+    client_d._client = httpx.AsyncClient(transport=httpx.MockTransport(handler_d))
+    try:
+        assert await client_d.transcribe(sample_pcm) == "Moneypenny"
+        assert client_d._resolved_mode == "pcm_asr"
+        assert [row[0] for row in seen_d] == ["/inference", "/v1/audio/transcriptions", "/asr"]
+        assert seen_d[-1][1] == sample_pcm
+        seen_d.clear()
+        assert await client_d.transcribe(sample_pcm) == "Moneypenny"
+        assert [row[0] for row in seen_d] == ["/asr"]
+    finally:
+        await client_d.close()
