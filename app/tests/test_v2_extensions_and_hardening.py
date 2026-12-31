@@ -242,6 +242,22 @@ async def test_streaming_sentence_splitter_and_piper_stream(tmp_path: Path) -> N
     await engine.close()
 
 
+def test_context_prompt_quotes_cleared_doctrine_without_a_second_gate() -> None:
+    cfg = LlmSettings(backend="ollama", primary_url="http://mock.local/v1")
+    secrets = Secrets("", "", "", "", "", "", "", "", "", "s")
+    llm = LlmClient(cfg, secrets)
+    messages = llm._build_messages(
+        "what is fleet doctrine",
+        session_key="s1",
+        context_blocks=["[Doctrine: 4.8 Ship Weapons.md (restricted) — Kraken]\nBody."],
+        analyst=False,
+    )
+    system = messages[0]["content"]
+    assert "already limited to the caller's clearance" in system
+    assert "Do not tell them to use `!ask` or `!analyst`" in system
+    assert "4.8 Ship Weapons.md" in system
+
+
 @pytest.mark.asyncio
 async def test_llm_openai_tool_calling_loop_executes_brain_disposer() -> None:
     router = CommandRouter(RightsEvaluator(RightsSettings()))

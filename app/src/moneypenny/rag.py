@@ -69,6 +69,8 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         title = hm.group(2).strip() if hm else ""
 
     classification = str(meta.get("classification") or default_classification).strip().lower()
+    if classification == "secret":
+        classification = "classified"
     raw_tags = meta.get("tags") or []
     if isinstance(raw_tags, str):
         tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
