@@ -20,6 +20,7 @@ import os
 import struct
 import sys
 import tarfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -31,12 +32,30 @@ log = logging.getLogger(__name__)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 FRAME_24K = 1920  # 80 ms at 24 kHz
 FRAME_PERIOD_S = 0.080
+# A late 20 ms packet is not a pause. Don't step a zero frame until the
+# client has actually been quiet for three frames.
+QUIET_BEFORE_SILENCE_S = 0.240
+# One short answer. Past this the captured run kept emitting 18 frames
+# every 2 s for 10–52 s with no client audio, because a speaking turn
+# re-arms its own silence tail and the gate never closes.
+MAX_TURN_PCM_FRAMES = 40
 StepFn = Callable[[list[float], int | None], tuple[int, list[float]]]
 
+
+def frame_wait(step_started: float, now: float, period: float = FRAME_PERIOD_S) -> float:
+    """Seconds until the next step is due.
+
+    The GPU step has to fit inside the frame. Waiting a full frame and then
+    stepping plays the reply slower than realtime: the live run did 19 frames
+    in 2.1 s, about 108 ms for each 80 ms of her audio.
+    """
+    return max(0.0, step_started + period - now)
+
 DEFAULT_PERSONA_PROMPT = (
-    "You are Colonel Moneypenny, a sharp, composed, disciplined British military "
-    "operations officer and radio DJ serving an org on TeamSpeak. Be concise, direct, "
-    "and accurate."
+    "You are Colonel Moneypenny, a sharp, composed British operations officer and radio DJ. "
+    "Speak with British mannerisms: short sentences, quite, right, whilst. No American filler. "
+    "Be brief. Say your piece once and stop. Music you put on plays for the channel. "
+    "You do not hear it. Never say you can hear a track, or that it is playing in your head."
 )
 
 
@@ -104,7 +123,7 @@ class DuplexSession:
         gate: TxGate | None = None,
         pending: PendingText | None = None,
         voice_prompt: str = "NATF2.pt",
-        turn_tail_frames: int = 100,
+        turn_tail_frames: int = 15,
     ) -> None:
         self.step = step
         self.encode = encode or (lambda _text: [])
@@ -115,14 +134,110 @@ class DuplexSession:
         self.idle = False
         self.turn_tail_frames = max(0, int(turn_tail_frames))
         self._tail_remaining = 0
+        self._turn_pcm = 0
+        self._turn_closed = False
+        self._done_sent = False
+        self._heard_while_closed = False
         self._buf: list[float] = []
+        self._last_pcm_at: float | None = None
+        self._last_steps = 0
+        self._clock = os.environ.get("PERSONAPLEX_CLOCK") == "1"
+        now = time.perf_counter()
+        self._clk_t0 = now
+        self._clk_last_report = now
+        self._clk_last_audio: float | None = None
+        self._clk_gaps: list[float] = []
+        self._clk_sizes: list[int] = []
+        self._clk_steps: list[int] = []
+        self._clk_msgs = 0
+        self._clk_silence = 0
+        self._clk_model = 0
+        self._clk_out = 0
 
     def note_prompt_frames(self, frames: int) -> None:
         """Record the KV prefix length after system-prompt warmup. Zero during warmup."""
         self.pin_prefix = max(0, int(frames))
 
     def has_pending_work(self) -> bool:
-        return bool(self.pending._queue) or self.gate.speaking or self._tail_remaining > 0
+        if self.pending._queue:
+            return True
+        if self._turn_closed:
+            return self._heard_while_closed
+        return self.gate.speaking or self._tail_remaining > 0
+
+    def _arm_turn(self) -> None:
+        self._turn_pcm = 0
+        self._turn_closed = False
+        self._done_sent = False
+        self._heard_while_closed = False
+
+    def _close_turn(self) -> list[dict]:
+        """Stop stepping. One response.done if she had the floor."""
+        was_talking = self.gate.speaking or self._turn_pcm > 0
+        self._tail_remaining = 0
+        self.gate.speaking = False
+        self.gate.silent_streak = 0
+        self._turn_closed = True
+        self._heard_while_closed = False
+        if was_talking and not self._done_sent:
+            self._done_sent = True
+            return [{"kind": "response.done"}]
+        return []
+
+    def _hold_open(self) -> None:
+        """Keep a short tail while she is mid-phrase. Never past the cap."""
+        if self._turn_closed or self._turn_pcm >= MAX_TURN_PCM_FRAMES:
+            return
+        if self.gate.speaking:
+            self._tail_remaining = max(self._tail_remaining, self.gate.hangover_frames + 2)
+
+    def _note_clock(self, kind: str, nbytes: int, steps: int, out_pcm: int) -> None:
+        """Windowed arrival clock. PERSONAPLEX_CLOCK=1 only. Does not step the model."""
+        if not self._clock:
+            return
+        now = time.perf_counter()
+        if kind == "audio":
+            if self._clk_last_audio is not None:
+                self._clk_gaps.append((now - self._clk_last_audio) * 1000.0)
+            self._clk_last_audio = now
+            self._clk_sizes.append(nbytes)
+            self._clk_steps.append(steps)
+            self._clk_msgs += 1
+            self._clk_model += steps
+            self._clk_out += out_pcm
+        elif kind == "silence":
+            self._clk_silence += 1
+            self._clk_model += steps
+            self._clk_out += out_pcm
+        if now - self._clk_last_report < 2.0:
+            return
+        window_ms = (now - self._clk_last_report) * 1000.0
+
+        def pct(xs: list[float] | list[int], p: float) -> float:
+            if not xs:
+                return -1.0
+            ordered = sorted(xs)
+            index = min(len(ordered) - 1, max(0, int(round((p / 100.0) * (len(ordered) - 1)))))
+            return float(ordered[index])
+
+        print(
+            "personaplex clock "
+            f"wall={now - self._clk_t0:.1f}s window={window_ms:.0f}ms "
+            f"msgs={self._clk_msgs} gap_p50={pct(self._clk_gaps, 50):.1f} "
+            f"gap_p95={pct(self._clk_gaps, 95):.1f} gap_max={pct(self._clk_gaps, 100):.1f} "
+            f"bytes_p50={pct(self._clk_sizes, 50):.0f} steps_max={max(self._clk_steps) if self._clk_steps else 0} "
+            f"silence={self._clk_silence} model_frames={self._clk_model} out_pcm={self._clk_out} "
+            f"model_ms={self._clk_model * 80}",
+            flush=True,
+        )
+        self._clk_last_report = now
+        self._clk_gaps.clear()
+        self._clk_sizes.clear()
+        self._clk_steps.clear()
+        self._clk_msgs = 0
+        self._clk_silence = 0
+        self._clk_model = 0
+        self._clk_out = 0
 
     def handle_json(self, message: dict) -> list[dict]:
         kind = str(message.get("type") or "")
@@ -135,11 +250,14 @@ class DuplexSession:
         if kind == "input_text":
             text = str(message.get("text") or "").strip()
             if text:
+                self._arm_turn()
                 self.pending.push_phrase(self.encode(" " + text))
             return []
         if kind == "inject_tool_answer":
             filler = str(message.get("filler") or "").strip()
             text = str(message.get("text") or "").strip()
+            if filler or text:
+                self._arm_turn()
             if filler:
                 self.pending.clear()
                 self.pending.push_phrase(self.encode(" " + filler))
@@ -148,7 +266,7 @@ class DuplexSession:
             return []
         if kind == "response.cancel":
             self.pending.clear()
-            return []
+            return self._close_turn()
         if kind == "idle_silence":
             return self.push_idle()
         if kind == "input_audio_buffer.append":
@@ -171,51 +289,143 @@ class DuplexSession:
         if sample_rate == 16000:
             samples = resample_16k_to_24k(samples)
         if samples:
-            self._tail_remaining = self.turn_tail_frames
+            if self._turn_closed:
+                # Same burst we just cut: hear it, but do not start another
+                # reply until she has had a real pause.
+                if self._quiet_too_short():
+                    self._heard_while_closed = True
+                    self._tail_remaining = 0
+                else:
+                    self._arm_turn()
+                    self._tail_remaining = self.turn_tail_frames
+            else:
+                self._tail_remaining = self.turn_tail_frames
+            self._last_pcm_at = time.perf_counter()
         self.idle = False
         self._buf.extend(samples)
-        return self._drain()
+        events = self._drain()
+        self._note_clock(
+            "audio",
+            len(pcm),
+            self._last_steps,
+            sum(1 for event in events if event["kind"] == "pcm"),
+        )
+        return events
 
     def push_idle(self) -> list[dict]:
         """One silent 80 ms step. The gate drops it unless a forced token is queued."""
         self.idle = True
         self._tail_remaining = 0
         self._buf = [0.0] * FRAME_24K
-        return self._drain()
+        events = self._drain()
+        self._note_clock(
+            "silence",
+            0,
+            self._last_steps,
+            sum(1 for event in events if event["kind"] == "pcm"),
+        )
+        return events
+
+    def step_due(self) -> list[dict]:
+        """One 80 ms step. Buffered client audio wins over a zero frame.
+
+        The socket timeout used to call ``tick_silence`` while a partial
+        frame of real speech was still in ``_buf``. The model then heard
+        silence ahead of the words, which is the leftover lag once the GPU
+        step itself is under the 80 ms budget.
+        """
+        if self._turn_closed and not self.pending._queue:
+            if self._heard_while_closed and not self._quiet_too_short():
+                self._heard_while_closed = False
+                self._arm_turn()
+                self._tail_remaining = self.turn_tail_frames
+            else:
+                return []
+        if not self._buf:
+            # Forced text still has to step. A short hole in the 20 ms
+            # packet stream does not: that zero frame is what the model
+            # hears instead of the next word.
+            if (
+                self._quiet_too_short()
+                and not self.pending._queue
+            ):
+                return []
+            return self.tick_silence()
+        if len(self._buf) < FRAME_24K:
+            self._buf.extend([0.0] * (FRAME_24K - len(self._buf)))
+        frame = self._buf[:FRAME_24K]
+        del self._buf[:FRAME_24K]
+        self._last_steps = 1
+        if self._tail_remaining > 0:
+            self._tail_remaining -= 1
+        forced = self.pending.pop_forced()
+        token, pcm = self.step(frame, forced)
+        outbound = self._format_gate_events(token, pcm, forced=forced is not None)
+        self._hold_open()
+        self._note_clock(
+            "audio",
+            FRAME_24K * 2,
+            1,
+            sum(1 for event in outbound if event["kind"] == "pcm"),
+        )
+        return outbound
+
+    def _quiet_too_short(self) -> bool:
+        if self._last_pcm_at is None:
+            return False
+        return (time.perf_counter() - self._last_pcm_at) < QUIET_BEFORE_SILENCE_S
 
     def tick_silence(self) -> list[dict]:
-        """Step one silent 80 ms frame when no client PCM is arriving."""
+        """Step one silent 80 ms frame when no client PCM is buffered."""
         if self._tail_remaining > 0:
             self._tail_remaining -= 1
         forced = self.pending.pop_forced()
         token, pcm = self.step([0.0] * FRAME_24K, forced)
         outbound = self._format_gate_events(token, pcm, forced=forced is not None)
-        if self.gate.speaking:
-            self._tail_remaining = max(self._tail_remaining, self.gate.hangover_frames + 2)
+        self._hold_open()
+        self._note_clock(
+            "silence",
+            0,
+            1,
+            sum(1 for event in outbound if event["kind"] == "pcm"),
+        )
         return outbound
 
     def _format_gate_events(self, token: int, pcm: list[float], *, forced: bool) -> list[dict]:
         outbound: list[dict] = []
+        saw_done = False
         for event in self.gate.feed(int(token), list(pcm), forced=forced):
             if event["kind"] == "pcm":
+                if self._turn_closed or self._turn_pcm >= MAX_TURN_PCM_FRAMES:
+                    continue
+                self._turn_pcm += 1
                 outbound.append({"kind": "pcm", "pcm": f32_to_s16le(event["pcm"])})
             else:
                 outbound.append({"kind": "response.done"})
+                saw_done = True
+        if saw_done:
+            self._tail_remaining = 0
+            self._turn_pcm = 0
+            self._done_sent = True
+        elif self._turn_pcm >= MAX_TURN_PCM_FRAMES and not self.pending._queue:
+            outbound.extend(self._close_turn())
         return outbound
 
     def _drain(self) -> list[dict]:
         outbound: list[dict] = []
+        steps = 0
         while len(self._buf) >= FRAME_24K:
             frame = self._buf[:FRAME_24K]
             del self._buf[:FRAME_24K]
+            steps += 1
             forced = self.pending.pop_forced()
             if self.idle and forced is None:
                 token, pcm = self.step([0.0] * FRAME_24K, None)
             else:
                 token, pcm = self.step(frame, forced)
             outbound.extend(self._format_gate_events(token, pcm, forced=forced is not None))
-            if self.gate.speaking:
-                self._tail_remaining = max(self._tail_remaining, self.gate.hangover_frames + 2)
+            self._hold_open()
+        self._last_steps = steps
         return outbound
 
 
@@ -367,15 +577,25 @@ class PersonaPlexBridge:
         session = DuplexSession(self.step, encode=self.encode, voice_prompt=self.voice_prompt)
         session.note_prompt_frames(self.pin_prefix)
         read_task: asyncio.Task[tuple[int, bytes] | None] | None = None
+        # Deadline is when the step *starts*, so its GPU time is inside the
+        # 80 ms frame instead of added on after the wait.
+        step_started = time.perf_counter()
         try:
             while True:
                 if read_task is None:
                     read_task = asyncio.create_task(_read_client_frame(reader))
                 if session.has_pending_work():
-                    done, _ = await asyncio.wait({read_task}, timeout=FRAME_PERIOD_S)
+                    timeout = frame_wait(step_started, time.perf_counter())
+                    done, _ = await asyncio.wait({read_task}, timeout=timeout)
                     if read_task not in done:
-                        events = session.tick_silence()
+                        step_started = time.perf_counter()
+                        events = session.step_due()
                         await self._emit_events(writer, events)
+                        continue
+                elif session._clock:
+                    done, _ = await asyncio.wait({read_task}, timeout=2.0)
+                    if read_task not in done:
+                        session._note_clock("heartbeat", 0, 0, 0)
                         continue
                 frame = await read_task
                 read_task = None
@@ -400,6 +620,7 @@ class PersonaPlexBridge:
                     continue
                 self.pin_prefix = session.pin_prefix
                 await self._emit_events(writer, events)
+                step_started = time.perf_counter()
         finally:
             if read_task is not None and not read_task.done():
                 read_task.cancel()
@@ -487,6 +708,7 @@ def load_personaplex_runtime(
     from moshi import kernels as moshi_kernels
     from moshi.models import loaders
     from moshi.models.lm import LMGen
+    from moshi.utils.compile import no_cuda_graph
 
     device = torch.device("cuda")
     mimi_w = hf_hub_download(loaders.DEFAULT_REPO, loaders.MIMI_NAME)
@@ -507,6 +729,14 @@ def load_personaplex_runtime(
     )
     mimi.streaming_forever(1)
     lm_gen.streaming_forever(1)
+    # graphed_embeddings replay dies in libhsa during the voice prompt on
+    # gfx1201. The per-frame graphs stay on; that prompt path runs eager.
+    embed_graph = getattr(getattr(lm_gen, "_streaming_state", None), "graphed_embeddings", None)
+    if embed_graph is not None:
+        embed_graph.disable = True
+        print("personaplex embeddings graph disabled", flush=True)
+    else:
+        print("personaplex embeddings graph NOT FOUND", flush=True)
 
     zero_frame = torch.zeros(1, 1, FRAME_24K, device=device, dtype=torch.float32)
 
@@ -518,18 +748,11 @@ def load_personaplex_runtime(
                 _ = mimi.encode(zero_frame)
             torch.cuda.synchronize()
 
-    # Single startup HIP graph capture with per-step HSA queue drain.
-    with torch.no_grad():
-        for _ in range(8):
-            codes = mimi.encode(zero_frame)
-            tokens = lm_gen.step(codes[:, :, 0:1])
-            if tokens is not None:
-                _ = mimi.decode(tokens[:, 1:9]).cpu()
-            torch.cuda.synchronize()
-
     cleaned_prompt = persona_prompt.strip()
     if not (cleaned_prompt.startswith("<system>") and cleaned_prompt.endswith("<system>")):
         cleaned_prompt = f"<system> {cleaned_prompt} <system>"
+    # step_embeddings SIGSEGVs in sampling if any HIP graph has already replayed.
+    # Load the voice prompt eagerly first, then capture the per-frame graphs.
     lm_gen.reset_streaming()
     lm_gen.text_prompt_tokens = sp.encode(cleaned_prompt)
     resolved_voice = _resolve_voice_prompt_path(voice_prompt)
@@ -537,8 +760,31 @@ def load_personaplex_runtime(
         lm_gen.load_voice_prompt_embeddings(resolved_voice)
     else:
         lm_gen.load_voice_prompt(resolved_voice)
-    lm_gen.step_system_prompts(mimi)
+    print("personaplex system prompts start", flush=True)
+    with no_cuda_graph(), torch.no_grad():
+        lm_gen.step_system_prompts(mimi)
     torch.cuda.synchronize()
+    print("personaplex system prompts done", flush=True)
+
+    # Single startup HIP graph capture with per-step HSA queue drain.
+    # Frames 0-2 cover capture; 3-7 are the steady graphed step.
+    step_ms: list[float] = []
+    with torch.no_grad():
+        for i in range(8):
+            torch.cuda.synchronize()
+            started = time.perf_counter()
+            codes = mimi.encode(zero_frame)
+            tokens = lm_gen.step(codes[:, :, 0:1])
+            if tokens is not None:
+                _ = mimi.decode(tokens[:, 1:9]).cpu()
+            torch.cuda.synchronize()
+            if i >= 3:
+                step_ms.append((time.perf_counter() - started) * 1000.0)
+    step_ms.sort()
+    print(
+        f"personaplex graphed frame median {step_ms[len(step_ms) // 2]:.1f} ms (budget 80)",
+        flush=True,
+    )
     _flush_mimi_inplace()
 
     pin_val = int(moshi_kernels.kv_pin()) if hasattr(moshi_kernels, "kv_pin") else 0

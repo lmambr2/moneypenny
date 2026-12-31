@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -11,11 +12,22 @@ from moneypenny.config import VoiceSettings
 from moneypenny.ipc_client import MediaIpcClient
 from moneypenny.personaplex_duplex_server import (
     FRAME_24K,
+    FRAME_PERIOD_S,
+    MAX_TURN_PCM_FRAMES,
     DuplexSession,
     PersonaPlexBridge,
+    frame_wait,
     silence_step,
 )
 from moneypenny.voice import DuplexVoiceEngine
+
+
+def test_reply_clock_fits_the_gpu_step_inside_the_frame():
+    started = 10.0
+    # 28 ms is the measured step. The rest of the 80 ms frame is the wait.
+    assert frame_wait(started, started + 0.028) == pytest.approx(FRAME_PERIOD_S - 0.028)
+    # A step that already used the whole frame must not add another one.
+    assert frame_wait(started, started + 0.090) == 0.0
 
 
 def _loud_then_quiet():
@@ -52,6 +64,116 @@ def test_non_numeric_sample_rate_is_dropped():
         }
     )
     assert events == []
+
+
+def test_step_due_steps_buffered_speech_not_silence():
+    seen: list[list[float]] = []
+
+    def step(frame, _forced):
+        seen.append(list(frame))
+        return 3, [0.0] * FRAME_24K
+
+    session = DuplexSession(step, turn_tail_frames=15)
+    session.push_pcm(b"\x10\x00" * 480, 24000)
+    assert seen == []
+    session.step_due()
+    assert len(seen) == 1
+    assert seen[0][0] != 0.0
+    assert seen[0][-1] == 0.0
+
+
+def test_step_due_is_silent_only_when_the_buffer_is_empty():
+    seen: list[list[float]] = []
+
+    def step(frame, _forced):
+        seen.append(list(frame))
+        return 3, [0.0] * FRAME_24K
+
+    session = DuplexSession(step, turn_tail_frames=2)
+    session._tail_remaining = 1
+    session.step_due()
+    assert seen == [[0.0] * FRAME_24K]
+    assert session._tail_remaining == 0
+
+
+def test_step_due_waits_out_a_short_gap_before_inserting_silence():
+    calls: list[float] = []
+
+    def step(frame, _forced):
+        calls.append(frame[0])
+        return 3, [0.0] * FRAME_24K
+
+    session = DuplexSession(step, turn_tail_frames=15)
+    session.push_pcm(b"\x10\x00" * FRAME_24K, 24000)
+    assert len(calls) == 1
+    assert session.step_due() == []
+    assert len(calls) == 1
+    session._last_pcm_at = time.perf_counter() - 1.0
+    session.step_due()
+    assert len(calls) == 2
+    assert calls[1] == 0.0
+
+
+def test_a_speaking_turn_closes_after_one_short_answer():
+    calls = {"n": 0}
+
+    def step(_frame, _forced):
+        calls["n"] += 1
+        return 32, [0.2] * FRAME_24K
+
+    session = DuplexSession(step, turn_tail_frames=15)
+    session.push_pcm(b"\x10\x00" * 160, 16000)
+    session._last_pcm_at = time.perf_counter() - 1.0
+    session._tail_remaining = 15
+    kinds: list[str] = []
+    for _ in range(MAX_TURN_PCM_FRAMES + 20):
+        events = session.step_due()
+        kinds.extend(event["kind"] for event in events)
+        if session._turn_closed:
+            break
+    assert kinds.count("pcm") == MAX_TURN_PCM_FRAMES
+    assert kinds.count("response.done") == 1
+    assert session._tail_remaining == 0
+    assert session.has_pending_work() is False
+    before = calls["n"]
+    assert session.step_due() == []
+    assert calls["n"] == before
+
+
+def test_cancel_ends_the_turn_and_a_short_gap_does_not_restart_it():
+    def step(_frame, _forced):
+        return 32, [0.2] * FRAME_24K
+
+    session = DuplexSession(step, turn_tail_frames=15)
+    session.push_pcm(b"\x10\x00" * FRAME_24K, 24000)
+    assert session.gate.speaking is True
+    done = session.handle_json({"type": "response.cancel"})
+    assert [event["kind"] for event in done] == ["response.done"]
+    assert session.step_due() == []
+    assert session.has_pending_work() is False
+    # Packets still arriving are the same burst. She stays shut.
+    again = session.push_pcm(b"\x10\x00" * FRAME_24K, 24000)
+    assert [event["kind"] for event in again] == []
+    assert session._turn_closed is True
+    # After a real pause the next utterance may be answered.
+    session._last_pcm_at = time.perf_counter() - 1.0
+    session._heard_while_closed = True
+    resumed = session.step_due()
+    assert session._turn_closed is False
+    assert any(event["kind"] == "pcm" for event in resumed)
+
+
+def test_natural_done_does_not_keep_feeding_silence():
+    session = DuplexSession(_loud_then_quiet(), turn_tail_frames=15)
+    frame = b"\x00\x00" * FRAME_24K
+    session.push_pcm(frame, 24000)
+    session.push_pcm(frame, 24000)
+    session.push_pcm(frame, 24000)
+    fourth = session.push_pcm(frame, 24000)
+    assert "response.done" in [event["kind"] for event in fourth]
+    assert session._tail_remaining == 0
+    assert session.gate.speaking is False
+    assert session.has_pending_work() is False
 
 
 def test_silent_frames_are_not_emitted():
