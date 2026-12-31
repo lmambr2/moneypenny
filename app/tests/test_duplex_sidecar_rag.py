@@ -46,7 +46,7 @@ async def test_skip_injects_without_calling_the_model(engine):
     sent = engine._ws.send_json.await_args.args[0]
     assert sent["type"] == "inject_tool_answer"
     assert sent["text"] == "Skipped."
-    assert sent["filler"] == "On it."
+    assert sent["filler"] == "Right."
 
 
 @pytest.mark.asyncio
@@ -62,7 +62,7 @@ async def test_rag_answer_is_injected_for_the_leased_speaker(engine):
     assert sent == {
         "type": "inject_tool_answer",
         "text": "Stay with your wing.",
-        "filler": "Checking now.",
+        "filler": "Right.",
     }
     assert engine._lease_speaker_id == 4
 

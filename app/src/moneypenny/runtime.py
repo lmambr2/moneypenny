@@ -445,6 +445,7 @@ class AppRuntime:
                 on_tool_call=self._on_duplex_tool_call,
                 on_transcript=self._on_voice_transcript_tap,
                 on_sidecar=self._on_duplex_sidecar,
+                stt_api_key=self.secrets.stt_api_key,
             )
         return CascadedVoiceEngine(
             self.settings.voice,
@@ -477,6 +478,10 @@ class AppRuntime:
             "piper_model_path",
             "silero_vad_path",
             "duplex_ws_url",
+            "duplex_parallel_stt",
+            "kws_model_dir",
+            "duplex_require_wake",
+            "duplex_sidecar_llm",
             "vad_threshold",
             "duplex_rx_rate",
             "duplex_voice_prompt",
@@ -1060,7 +1065,10 @@ class AppRuntime:
             await self._reconcile_ts_presence()
         elif etype in ("ts_client_leave", "ts_client_moved"):
             if etype == "ts_client_leave":
-                self._speaker_names.pop(int(ev.get("client_id", 0)), None)
+                cid = int(ev.get("client_id", 0))
+                self._speaker_names.pop(cid, None)
+                if hasattr(self.voice, "remove_speaker"):
+                    self.voice.remove_speaker(cid)
             self.events.publish("activity", {"kind": etype, "msg": str(ev)})
             await self._reconcile_ts_presence()
         elif etype == "ts_disconnected":
@@ -1157,14 +1165,26 @@ class AppRuntime:
         await self.ipc.send_chat(res.reply, target="channel")
         return res.reply
 
+    @staticmethod
+    def _clean_for_speech(text: str) -> str:
+        cleaned = re.sub(r"https?://\S+", "", text)
+        cleaned = cleaned.replace("**", "").replace("`", "")
+        cleaned = " ".join(cleaned.split())
+        if len(cleaned) > 280:
+            cleaned = cleaned[:277].rstrip() + "..."
+        return cleaned
+
     async def _on_duplex_sidecar(
         self, speaker_id: int, payload: str, det_cmd: str | None
     ) -> str | None:
-        """Commands and RAG for the duplex sidecar. The reply is injected, not spoken by Piper."""
-        if det_cmd is None:
+        """Option 1 sidecar: deterministic commands only unless duplex_sidecar_llm is enabled."""
+        llm_allowed = self.settings.llm.enabled and self.settings.voice.duplex_sidecar_llm
+        if det_cmd is None and llm_allowed:
             det_cmd = self.skills.match_voice_utterance(payload)
         ident = await self._resolve_speaker_identity(speaker_id)
         if det_cmd is None:
+            if not llm_allowed:
+                return None
             allowed, reason = self.rights.check_command("ask", ident)
             if not allowed:
                 return reason
@@ -1172,12 +1192,15 @@ class AppRuntime:
             async for chunk in self._stream_ai_turn(payload, ident, analyst=False):
                 parts.append(chunk)
             reply = "".join(parts).strip()
-            if reply:
-                self.events.publish(
-                    "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {reply[:120]}"}
-                )
-                await self.ipc.send_chat(reply, target="channel")
-            return reply or None
+            if not reply or reply.startswith(
+                ("AI assistant is disabled in settings.", "Unable to reach LLM backend")
+            ):
+                return None
+            self.events.publish(
+                "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {reply[:120]}"}
+            )
+            await self.ipc.send_chat(reply, target="channel")
+            return self._clean_for_speech(reply) or None
         res = await self.router.dispatch_text(det_cmd, ident)
         if res is None:
             return None
@@ -1185,7 +1208,7 @@ class AppRuntime:
             "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {res.reply[:120]}"}
         )
         await self.ipc.send_chat(res.reply, target="channel")
-        return res.reply
+        return self._clean_for_speech(res.reply) or None
 
     # ── Deterministic Command Handlers ───────────────────────────────────────
 

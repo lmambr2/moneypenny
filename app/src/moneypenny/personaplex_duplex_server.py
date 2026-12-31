@@ -35,10 +35,9 @@ FRAME_PERIOD_S = 0.080
 # A late 20 ms packet is not a pause. Don't step a zero frame until the
 # client has actually been quiet for three frames.
 QUIET_BEFORE_SILENCE_S = 0.240
-# One short answer. Past this the captured run kept emitting 18 frames
-# every 2 s for 10–52 s with no client audio, because a speaking turn
-# re-arms its own silence tail and the gate never closes.
-MAX_TURN_PCM_FRAMES = 40
+# Runaway safety ceiling (20 s at 80 ms/frame). Normal replies end cleanly
+# via TxGate hangover -> response.done, which zeroes the tail immediately.
+MAX_TURN_PCM_FRAMES = 250
 StepFn = Callable[[list[float], int | None], tuple[int, list[float]]]
 
 
@@ -120,19 +119,25 @@ class DuplexSession:
         step: StepFn,
         *,
         encode: Callable[[str], list[int]] | None = None,
+        encode_pieces: Callable[[str], list[tuple[int, str]]] | None = None,
         gate: TxGate | None = None,
         pending: PendingText | None = None,
         voice_prompt: str = "NATF2.pt",
         turn_tail_frames: int = 15,
+        max_turn_pcm_frames: int = MAX_TURN_PCM_FRAMES,
+        on_reset: Callable[[], None] | None = None,
     ) -> None:
         self.step = step
         self.encode = encode or (lambda _text: [])
+        self.encode_pieces = encode_pieces
         self.gate = gate or TxGate()
         self.pending = pending or PendingText()
         self.voice_prompt = voice_prompt
         self.pin_prefix = 0
         self.idle = False
         self.turn_tail_frames = max(0, int(turn_tail_frames))
+        self.max_turn_pcm_frames = max(1, int(max_turn_pcm_frames))
+        self.on_reset = on_reset
         self._tail_remaining = 0
         self._turn_pcm = 0
         self._turn_closed = False
@@ -159,11 +164,38 @@ class DuplexSession:
         self.pin_prefix = max(0, int(frames))
 
     def has_pending_work(self) -> bool:
-        if self.pending._queue:
+        if self.pending.has_tokens():
             return True
         if self._turn_closed:
             return self._heard_while_closed
         return self.gate.speaking or self._tail_remaining > 0
+
+    def next_step_wait(self, step_started: float, now: float) -> float:
+        """Seconds until the next step, holding off mid-word zero padding while packets arrive."""
+        wait_s = frame_wait(step_started, now)
+        if 0 < len(self._buf) < FRAME_24K and not self.pending.has_tokens() and self._last_pcm_at is not None:
+            quiet_rem = (self._last_pcm_at + QUIET_BEFORE_SILENCE_S) - now
+            if quiet_rem > 0:
+                wait_s = max(wait_s, quiet_rem)
+        return wait_s
+
+    def _queue_spoken_text(self, text: str) -> None:
+        if self.encode_pieces is not None:
+            self.pending.push_paced_pieces(self.encode_pieces(" " + text))
+        else:
+            self.pending.push_phrase(self.encode(" " + text))
+
+    def reset_conversation(self) -> list[dict]:
+        """Clear pending audio/text and rewind the runtime KV cache to the pinned prompt."""
+        outbound = self._close_turn()
+        self._buf.clear()
+        self.pending.clear()
+        self._turn_closed = False
+        self._done_sent = False
+        self._last_steps = 0
+        if self.on_reset is not None:
+            self.on_reset()
+        return outbound
 
     def _arm_turn(self) -> None:
         self._turn_pcm = 0
@@ -185,8 +217,8 @@ class DuplexSession:
         return []
 
     def _hold_open(self) -> None:
-        """Keep a short tail while she is mid-phrase. Never past the cap."""
-        if self._turn_closed or self._turn_pcm >= MAX_TURN_PCM_FRAMES:
+        """Keep a short tail while she is mid-phrase. Never past the cap unless forced text remains."""
+        if self._turn_closed or (self._turn_pcm >= self.max_turn_pcm_frames and not self.pending.has_tokens()):
             return
         if self.gate.speaking:
             self._tail_remaining = max(self._tail_remaining, self.gate.hangover_frames + 2)
@@ -247,28 +279,35 @@ class DuplexSession:
                 self.voice_prompt = prompt
             self.pin_prefix = 0
             return []
+        if kind == "session.reset":
+            return self.reset_conversation()
         if kind == "input_text":
             text = str(message.get("text") or "").strip()
             if text:
                 self._arm_turn()
-                self.pending.push_phrase(self.encode(" " + text))
+                self._queue_spoken_text(text)
             return []
         if kind == "inject_tool_answer":
             filler = str(message.get("filler") or "").strip()
             text = str(message.get("text") or "").strip()
             if filler or text:
+                self._buf.clear()
+                self.pending.clear()
+                if self.on_reset is not None:
+                    self.on_reset()
                 self._arm_turn()
             if filler:
-                self.pending.clear()
-                self.pending.push_phrase(self.encode(" " + filler))
+                self._queue_spoken_text(filler)
             if text:
-                self.pending.push_phrase(self.encode(" " + text))
+                self._queue_spoken_text(text)
             return []
         if kind == "response.cancel":
             self.pending.clear()
             return self._close_turn()
         if kind == "idle_silence":
-            return self.push_idle()
+            outbound = self.reset_conversation()
+            self.idle = True
+            return outbound
         if kind == "input_audio_buffer.append":
             raw = message.get("audio") or ""
             try:
@@ -334,7 +373,7 @@ class DuplexSession:
         silence ahead of the words, which is the leftover lag once the GPU
         step itself is under the 80 ms budget.
         """
-        if self._turn_closed and not self.pending._queue:
+        if self._turn_closed and not self.pending.has_tokens():
             if self._heard_while_closed and not self._quiet_too_short():
                 self._heard_while_closed = False
                 self._arm_turn()
@@ -345,10 +384,7 @@ class DuplexSession:
             # Forced text still has to step. A short hole in the 20 ms
             # packet stream does not: that zero frame is what the model
             # hears instead of the next word.
-            if (
-                self._quiet_too_short()
-                and not self.pending._queue
-            ):
+            if self._quiet_too_short() and not self.pending.has_tokens():
                 return []
             return self.tick_silence()
         if len(self._buf) < FRAME_24K:
@@ -360,7 +396,7 @@ class DuplexSession:
             self._tail_remaining -= 1
         forced = self.pending.pop_forced()
         token, pcm = self.step(frame, forced)
-        outbound = self._format_gate_events(token, pcm, forced=forced is not None)
+        outbound = self._format_gate_events(token, pcm, forced=forced not in (None, 3))
         self._hold_open()
         self._note_clock(
             "audio",
@@ -381,7 +417,7 @@ class DuplexSession:
             self._tail_remaining -= 1
         forced = self.pending.pop_forced()
         token, pcm = self.step([0.0] * FRAME_24K, forced)
-        outbound = self._format_gate_events(token, pcm, forced=forced is not None)
+        outbound = self._format_gate_events(token, pcm, forced=forced not in (None, 3))
         self._hold_open()
         self._note_clock(
             "silence",
@@ -396,7 +432,9 @@ class DuplexSession:
         saw_done = False
         for event in self.gate.feed(int(token), list(pcm), forced=forced):
             if event["kind"] == "pcm":
-                if self._turn_closed or self._turn_pcm >= MAX_TURN_PCM_FRAMES:
+                if self._turn_closed or (
+                    self._turn_pcm >= self.max_turn_pcm_frames and not self.pending.has_tokens()
+                ):
                     continue
                 self._turn_pcm += 1
                 outbound.append({"kind": "pcm", "pcm": f32_to_s16le(event["pcm"])})
@@ -407,7 +445,7 @@ class DuplexSession:
             self._tail_remaining = 0
             self._turn_pcm = 0
             self._done_sent = True
-        elif self._turn_pcm >= MAX_TURN_PCM_FRAMES and not self.pending._queue:
+        elif self._turn_pcm >= self.max_turn_pcm_frames and not self.pending.has_tokens():
             outbound.extend(self._close_turn())
         return outbound
 
@@ -423,7 +461,7 @@ class DuplexSession:
                 token, pcm = self.step([0.0] * FRAME_24K, None)
             else:
                 token, pcm = self.step(frame, forced)
-            outbound.extend(self._format_gate_events(token, pcm, forced=forced is not None))
+            outbound.extend(self._format_gate_events(token, pcm, forced=forced not in (None, 3)))
             self._hold_open()
         self._last_steps = steps
         return outbound
@@ -477,7 +515,10 @@ class PersonaPlexBridge:
         kv_pin_prefix: int = 0,
         voice_prompt: str = "NATF2.pt",
         encode: Callable[[str], list[int]] | None = None,
+        encode_pieces: Callable[[str], list[tuple[int, str]]] | None = None,
+        on_reset: Callable[[], None] | None = None,
         on_session_close: Callable[[], None] | None = None,
+        max_turn_pcm_frames: int = MAX_TURN_PCM_FRAMES,
     ) -> None:
         self.step = step
         self.host = host
@@ -487,7 +528,10 @@ class PersonaPlexBridge:
         self.quant = str(quant)
         self.voice_prompt = voice_prompt
         self.encode = encode
+        self.encode_pieces = encode_pieces
+        self.on_reset = on_reset
         self.on_session_close = on_session_close
+        self.max_turn_pcm_frames = max(1, int(max_turn_pcm_frames))
         self.pin_prefix = max(0, int(kv_pin_prefix))
         self._server: asyncio.Server | None = None
 
@@ -574,7 +618,14 @@ class PersonaPlexBridge:
         await writer.drain()
 
     async def _run_socket(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        session = DuplexSession(self.step, encode=self.encode, voice_prompt=self.voice_prompt)
+        session = DuplexSession(
+            self.step,
+            encode=self.encode,
+            encode_pieces=self.encode_pieces,
+            voice_prompt=self.voice_prompt,
+            max_turn_pcm_frames=self.max_turn_pcm_frames,
+            on_reset=self.on_reset,
+        )
         session.note_prompt_frames(self.pin_prefix)
         read_task: asyncio.Task[tuple[int, bytes] | None] | None = None
         # Deadline is when the step *starts*, so its GPU time is inside the
@@ -585,7 +636,7 @@ class PersonaPlexBridge:
                 if read_task is None:
                     read_task = asyncio.create_task(_read_client_frame(reader))
                 if session.has_pending_work():
-                    timeout = frame_wait(step_started, time.perf_counter())
+                    timeout = session.next_step_wait(step_started, time.perf_counter())
                     done, _ = await asyncio.wait({read_task}, timeout=timeout)
                     if read_task not in done:
                         step_started = time.perf_counter()
@@ -608,6 +659,8 @@ class PersonaPlexBridge:
                     writer.write(_server_frame(0xA, payload))
                     await writer.drain()
                     continue
+                session._last_steps = 0
+                t_before = time.perf_counter()
                 if opcode == 0x2:
                     events = session.push_pcm(payload, 24000)
                 elif opcode == 0x1:
@@ -620,7 +673,8 @@ class PersonaPlexBridge:
                     continue
                 self.pin_prefix = session.pin_prefix
                 await self._emit_events(writer, events)
-                step_started = time.perf_counter()
+                if session._last_steps > 0:
+                    step_started = t_before
         finally:
             if read_task is not None and not read_task.done():
                 read_task.cancel()
@@ -766,6 +820,47 @@ def load_personaplex_runtime(
     torch.cuda.synchronize()
     print("personaplex system prompts done", flush=True)
 
+    # Snapshot the pinned post-prompt state before capturing per-frame HIP graphs.
+    # Restoring in-place keeps tensor pointers fixed (zero second capture on gfx1201)
+    # and wipes the 8 graph-capture warmup steps as well as ended/canceled turns.
+    pin_val = int(moshi_kernels.kv_pin()) if hasattr(moshi_kernels, "kv_pin") else 0
+    lm_state = lm_gen._streaming_state
+    assert lm_state is not None
+    saved_lm_offset = int(lm_state.offset)
+    saved_lm_cache = lm_state.cache.clone()
+    saved_lm_provided = lm_state.provided.clone()
+    saved_transformer_states: list[tuple[Any, int | None, int | None, int | None]] = []
+    for mod in lm.transformer.modules():
+        st = getattr(mod, "_streaming_state", None)
+        if st is None:
+            continue
+        kv_end = int(st.kv_cache.end_offset.item()) if hasattr(st, "kv_cache") else None
+        st_off = (
+            int(st.offset.item())
+            if hasattr(st, "offset") and isinstance(st.offset, torch.Tensor)
+            else None
+        )
+        st_off_cpu = getattr(st, "offset_cpu", None)
+        saved_cpu = int(st_off_cpu) if isinstance(st_off_cpu, int) else None
+        if kv_end is not None or st_off is not None or saved_cpu is not None:
+            saved_transformer_states.append((st, kv_end, st_off, saved_cpu))
+
+    def _reset_to_pinned_prompt() -> None:
+        with torch.no_grad():
+            if hasattr(moshi_kernels, "set_kv_pin"):
+                moshi_kernels.set_kv_pin(pin_val)
+            lm_state.offset = saved_lm_offset
+            lm_state.cache.copy_(saved_lm_cache)
+            lm_state.provided.copy_(saved_lm_provided)
+            for st, kv_end, st_off, saved_cpu in saved_transformer_states:
+                if kv_end is not None:
+                    st.kv_cache.end_offset.fill_(kv_end)
+                if st_off is not None:
+                    st.offset.fill_(st_off)
+                if saved_cpu is not None:
+                    st.offset_cpu = saved_cpu
+        _flush_mimi_inplace()
+
     # Single startup HIP graph capture with per-step HSA queue drain.
     # Frames 0-2 cover capture; 3-7 are the steady graphed step.
     step_ms: list[float] = []
@@ -785,9 +880,8 @@ def load_personaplex_runtime(
         f"personaplex graphed frame median {step_ms[len(step_ms) // 2]:.1f} ms (budget 80)",
         flush=True,
     )
-    _flush_mimi_inplace()
+    _reset_to_pinned_prompt()
 
-    pin_val = int(moshi_kernels.kv_pin()) if hasattr(moshi_kernels, "kv_pin") else 0
     quant = "fp8" if os.environ.get("PERSONAPLEX_FP8", "0").lower() not in ("0", "", "false", "no", "off") else (
         "int8" if os.environ.get("PERSONAPLEX_INT8", "0").lower() not in ("0", "", "false", "no", "off") else "bf16"
     )
@@ -812,7 +906,9 @@ def load_personaplex_runtime(
     return {
         "step": _step,
         "encode": lambda text: [int(t) for t in sp.encode(text)],
-        "on_session_close": _flush_mimi_inplace,
+        "encode_pieces": lambda text: [(int(t), str(sp.id_to_piece(int(t)))) for t in sp.encode(text)],
+        "on_reset": _reset_to_pinned_prompt,
+        "on_session_close": _reset_to_pinned_prompt,
         "pin_prefix": pin_val,
         "dep_q": int(lm.dep_q),
         "quant": quant,
@@ -841,6 +937,8 @@ async def serve_bridge(
             kv_pin_prefix=runtime["pin_prefix"],
             voice_prompt=runtime["voice_prompt"],
             encode=runtime["encode"],
+            encode_pieces=runtime.get("encode_pieces"),
+            on_reset=runtime.get("on_reset"),
             on_session_close=runtime["on_session_close"],
         )
         log.info(

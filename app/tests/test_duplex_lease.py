@@ -132,7 +132,8 @@ class TestDuplexLease:
     async def test_expired_frame_does_not_reopen_a_solo_lease(
         self, duplex_engine, voice_settings, mock_ipc
     ):
-        """The frame that discovers expiry is dropped, even when this pilot is alone."""
+        """When duplex_require_wake is False, the expiry frame is dropped and the next reopens solo lease."""
+        duplex_engine.settings.duplex_require_wake = False
         duplex_engine._channel_human_count = 1
         mock_ws = AsyncMock()
         duplex_engine._ws = mock_ws
@@ -148,14 +149,27 @@ class TestDuplexLease:
         assert duplex_engine._rx_queue.qsize() == 2
 
     @pytest.mark.asyncio
-    async def test_human_count_1_opens_lease(
+    async def test_human_count_1_requires_wake_by_default(
         self, duplex_engine, voice_settings, mock_ipc
     ):
-        """Human count 1 opens the lease without a wake word."""
-        # Set channel human count to 1
+        """Default duplex_require_wake=True holds solo-channel audio off the model until wake word."""
         duplex_engine._channel_human_count = 1
-        
-        # Create a mock WebSocket
+        mock_ws = AsyncMock()
+        duplex_engine._ws = mock_ws
+        duplex_engine._ws_connected = True
+
+        pcm_data = b"\x00" * 3200
+        await duplex_engine.push_rx_pcm(1, False, pcm_data, sample_rate=16000, is_whisper=False)
+        assert duplex_engine._lease_speaker_id is None
+        assert duplex_engine._rx_queue.empty()
+
+    @pytest.mark.asyncio
+    async def test_human_count_1_opens_lease_when_require_wake_disabled(
+        self, duplex_engine, voice_settings, mock_ipc
+    ):
+        """Human count 1 opens the lease without a wake word only when duplex_require_wake=False."""
+        duplex_engine.settings.duplex_require_wake = False
+        duplex_engine._channel_human_count = 1
         mock_ws = AsyncMock()
         duplex_engine._ws = mock_ws
         duplex_engine._ws_connected = True

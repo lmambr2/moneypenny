@@ -121,9 +121,10 @@ class LlmSettings(BaseModel):
     num_ctx: int = Field(default=65536, ge=2048, le=262144)
     history_ttl_hours: float = Field(default=4.0, ge=0.25, le=72.0)
     persona_prompt: str = (
-        "You are Colonel Moneypenny, a sharp, composed, disciplined British military "
-        "operations officer and radio DJ serving an org on TeamSpeak. Be concise, direct, "
-        "and accurate. Cite doctrine sources when answering from the knowledge base."
+        "You are Colonel Moneypenny, a sharp, composed British operations officer and radio DJ. "
+        "Write the way you speak: short sentences, quite, right, whilst. No American filler. "
+        "Be concise and accurate. Cite doctrine sources when answering from the knowledge base. "
+        "Music you put on plays for the channel. You do not hear it."
     )
 
 
@@ -155,6 +156,9 @@ class VoiceSettings(BaseModel):
     duplex_lease_sec: float = Field(default=25.0, ge=5.0, le=120.0)
     duplex_voice_prompt: str = "NATF2.pt"
     duplex_parallel_stt: bool = True
+    kws_model_dir: str = ""
+    duplex_require_wake: bool = True
+    duplex_sidecar_llm: bool = False
 
 
 class MusicSettings(BaseModel):

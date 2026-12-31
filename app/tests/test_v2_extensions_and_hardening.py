@@ -560,7 +560,11 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
     async def on_tap(spk: int, text: str) -> None:
         tapped.append((spk, text))
 
-    cfg = VoiceSettings(mode="duplex", duplex_ws_url=f"ws://127.0.0.1:{port}/v1/duplex")
+    cfg = VoiceSettings(
+        mode="duplex",
+        duplex_ws_url=f"ws://127.0.0.1:{port}/v1/duplex",
+        duplex_parallel_stt=False,
+    )
     duplex = DuplexVoiceEngine(cfg, ipc, on_tool_call=on_tool, on_transcript=on_tap)
     duplex.set_channel_human_count(1)
     duplex.start()
@@ -572,6 +576,7 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
         assert duplex._ws_connected is True
 
         loud_20ms = struct.pack("<320h", *([8000] * 320))
+        duplex.note_transcript(5, "Moneypenny")
         await duplex.push_rx_pcm(5, False, loud_20ms)
 
         for _ in range(40):
