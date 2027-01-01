@@ -12,7 +12,7 @@ from collections import deque
 class TxGate:
     """Emit PCM while speaking, then response.done after the hangover."""
 
-    def __init__(self, onset_rms: float = 0.008, hangover_frames: int = 3) -> None:
+    def __init__(self, onset_rms: float = 0.008, hangover_frames: int = 8) -> None:
         self.onset_rms = onset_rms
         self.hangover_frames = hangover_frames
         self.speaking = False

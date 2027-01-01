@@ -170,11 +170,14 @@ def test_cancel_ends_the_turn_and_a_short_gap_does_not_restart_it():
 def test_natural_done_does_not_keep_feeding_silence():
     session = DuplexSession(_loud_then_quiet(), turn_tail_frames=15)
     frame = b"\x00\x00" * FRAME_24K
-    session.push_pcm(frame, 24000)
-    session.push_pcm(frame, 24000)
-    session.push_pcm(frame, 24000)
-    fourth = session.push_pcm(frame, 24000)
-    assert "response.done" in [event["kind"] for event in fourth]
+    done_at = None
+    for n in range(1, session.gate.hangover_frames + 2):
+        events = session.push_pcm(frame, 24000)
+        if "response.done" in [event["kind"] for event in events]:
+            done_at = n
+            break
+    # One loud frame, then the hangover of quiet frames, and done on the last.
+    assert done_at == session.gate.hangover_frames + 1
     assert session._tail_remaining == 0
     assert session.gate.speaking is False
     assert session.has_pending_work() is False
@@ -189,14 +192,12 @@ def test_silent_frames_are_not_emitted():
 def test_hangover_then_response_done():
     session = DuplexSession(_loud_then_quiet())
     frame = b"\x00\x00" * FRAME_24K
-    first = session.push_pcm(frame, 24000)
-    assert [event["kind"] for event in first] == ["pcm"]
-    second = session.push_pcm(frame, 24000)
-    third = session.push_pcm(frame, 24000)
-    fourth = session.push_pcm(frame, 24000)
-    assert [event["kind"] for event in second] == ["pcm"]
-    assert [event["kind"] for event in third] == ["pcm"]
-    assert [event["kind"] for event in fourth] == ["pcm", "response.done"]
+    kinds: list[list[str]] = []
+    for _ in range(session.gate.hangover_frames + 1):
+        kinds.append([event["kind"] for event in session.push_pcm(frame, 24000)])
+    assert kinds[0] == ["pcm"]
+    assert all(kind == ["pcm"] for kind in kinds[1:-1])
+    assert kinds[-1] == ["pcm", "response.done"]
 
 
 @pytest.mark.asyncio
