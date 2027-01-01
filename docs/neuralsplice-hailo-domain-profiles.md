@@ -44,5 +44,25 @@
 ## 4. Phased Implementation Checklist
 
 ### Phase 1: `AppSettings` + Profile Registry (`config.py`, `profiles/`, `control.py`, `mcp_server.py`)
-- [ ] Add new fields to `AppSettings` + SQLite migration in `db/`.
-- [ ] Create `app/src/moneypenny/profiles/` (`base.py`, `star_citizen.py`, `valheim.py`, `dev_solo.py`, `__init__.py`).
+- [x] Add new fields to `AppSettings` + SQLite migration in `db/`.
+- [x] Create `app/src/moneypenny/profiles/` (`base.py`, `star_citizen.py`, `valheim.py`, `dev_solo.py`, `__init__.py`).
+- [x] Gate `economy.py`, `valheim.py`, and `mcp_server.py` on `active_profiles`.
+- [x] Add `app/tests/test_profiles.py` and pass `./scripts/ci-validate.sh`.
+
+### Phase 2: Two-Stage Model-Agnostic Vision OCR (`ocr.py`, `brain.py`)
+- [x] Add Stage-1 `/v1/vision/scene` client call to `hailo-usb-hub` (with timeout + graceful `triage_error`).
+- [x] Wire matched labels into `brain.py::vision_extract_json()` using active profile Pydantic JSON schemas and `AppSettings.vision_vlm_model`.
+- [x] Support `solo_legacy` bypass (`vision_triage_enabled = False` + explicit `forced_label`).
+- [x] Add `app/tests/test_vision_router.py` and pass `./scripts/ci-validate.sh`.
+
+### Phase 3: Hailo Whisper + Duplex Audit Tap + Reranker (`voice.py`, `rag.py`)
+- [ ] Verify `WhisperServerClient` targets `hailo-usb-hub` `/v1/audio/transcriptions` cleanly.
+- [ ] Add optional non-blocking `_audit_tap()` to `DuplexVoiceEngine` (swallowing `httpx.HTTPError`) feeding `OpsScribe` and `BrainDisposer`.
+- [ ] Wire `rag.py` `/rerank` to `npu_hub_url/v1/rerank` with silent fallback to local RRF.
+- [ ] Add `app/tests/test_voice_npu.py` and `app/tests/test_rag_rerank.py`; pass `./scripts/ci-validate.sh`.
+
+### Phase 4: Operator Console & `deploy/` (`web/`, `deploy/`)
+- [ ] Add `runtime_tier`, `active_profiles`, and NPU settings + `/metrics` health badge to `app/src/moneypenny/web/`.
+- [ ] Add `deploy/systemd/hailo-usb-hub.service` and `deploy/systemd/neuralsplice.service` (`Wants=` in `moneypenny-app.service`).
+- [ ] Add `--with-hailo-hub` and `--with-neuralsplice` flags to `deploy/deploy-server.sh`.
+- [ ] Run `./scripts/ci-validate.sh` and confirm 100% pass.
