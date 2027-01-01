@@ -1,0 +1,26 @@
+# Optional NeuralSplice NPU middleware proxy user systemd unit.
+# Machine-specific overrides (upstream LLM/Strata URL, extra flags) belong in:
+#   ~/.config/systemd/user/neuralsplice.service.d/override.conf
+# deploy-server.sh preserves existing ~/.config/systemd/user/*.service files unless --install-units is passed.
+
+[Unit]
+Description=Moneypenny v2 NeuralSplice NPU Middleware Proxy (Optional)
+After=network-online.target hailo-usb-hub.service
+Wants=hailo-usb-hub.service
+
+[Service]
+Type=simple
+WorkingDirectory=/media/storage/moneypenny
+EnvironmentFile=-%h/.config/moneypenny/secrets.env
+Environment=NEURALSPLICE_HOST=127.0.0.1
+Environment=NEURALSPLICE_PORT=18092
+Environment=NPU_HUB_URL=http://127.0.0.1:18095
+ExecStart=%h/.local/bin/neuralsplice --host ${NEURALSPLICE_HOST} --port ${NEURALSPLICE_PORT} --npu-hub-url ${NPU_HUB_URL}
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

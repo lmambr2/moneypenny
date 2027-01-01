@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def _read_secret(env_name: str, cred_name: str | None = None) -> str:
@@ -291,14 +291,58 @@ class ValheimSettings(BaseModel):
     strata_model: str = ""
 
 
+BUILTIN_PROFILES: tuple[str, ...] = ("star_citizen", "valheim", "dev_solo")
+
+BUILTIN_PROFILE_VISION_ROUTES: dict[str, tuple[str, ...]] = {
+    "star_citizen": ("terminal_price", "commodity_kiosk", "refinery_terminal", "hangar_roster"),
+    "valheim": ("valheim_mod_list", "valheim_bepinex_log", "valheim_server_panel"),
+    "dev_solo": ("code_screenshot", "terminal_traceback"),
+}
+
+
+def validate_active_profiles(
+    active_profiles: list[str],
+    *,
+    vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
+) -> list[str]:
+    """Validate selected domain profiles and reject unknown names or duplicate OCR vision routes."""
+    routes_map = (
+        vision_routes_by_profile
+        if vision_routes_by_profile is not None
+        else BUILTIN_PROFILE_VISION_ROUTES
+    )
+    cleaned = [str(p).strip() for p in active_profiles if str(p).strip()]
+    unknown = [p for p in cleaned if p not in routes_map]
+    if unknown:
+        raise ValueError(f"Unknown profile(s): {', '.join(unknown)}")
+
+    seen_profiles: set[str] = set()
+    route_owners: dict[str, str] = {}
+    for prof in cleaned:
+        if prof in seen_profiles:
+            raise ValueError(f"Duplicate active profile: {prof}")
+        seen_profiles.add(prof)
+        for route in routes_map[prof]:
+            if route in route_owners:
+                raise ValueError(
+                    f"Duplicate OCR vision route '{route}' across profiles '{route_owners[route]}' and '{prof}'"
+                )
+            route_owners[route] = prof
+    return cleaned
+
+
 class AppSettings(BaseModel):
     bot_nickname: str = "Moneypenny"
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
     auto_follow: bool = True
     idle_channel: str = ""
+    runtime_tier: Literal["solo_legacy", "hybrid_npu", "org_full"] = "solo_legacy"
+    active_profiles: list[str] = Field(default_factory=lambda: ["star_citizen"])
     npu_enabled: bool = False
     npu_hub_url: str = "http://127.0.0.1:18095"
     npu_timeout_s: float = Field(default=5.0, gt=0.0, le=60.0)
+    vision_triage_enabled: bool = False
+    vision_vlm_model: str = ""
     duplex_audit_tap_enabled: bool = False
     music: MusicSettings = Field(default_factory=MusicSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
@@ -311,6 +355,11 @@ class AppSettings(BaseModel):
     roast: RoastSettings = Field(default_factory=RoastSettings)
     mcp: McpSettings = Field(default_factory=McpSettings)
     valheim: ValheimSettings = Field(default_factory=ValheimSettings)
+
+    @field_validator("active_profiles")
+    @classmethod
+    def _validate_profiles(cls, value: list[str]) -> list[str]:
+        return validate_active_profiles(value)
 
 
 @dataclass(frozen=True, slots=True)
