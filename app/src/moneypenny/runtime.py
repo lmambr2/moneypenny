@@ -69,11 +69,20 @@ from moneypenny.valheim import ValheimModService
 from moneypenny.voice import (
     CascadedVoiceEngine,
     DuplexVoiceEngine,
+    SidecarReply,
     VoiceEngine,
+    clean_for_speech,
     voice_command_shape_ok,
 )
 
 log = logging.getLogger(__name__)
+
+_VOICE_SIDECAR_SYSTEM_PROMPT = (
+    "You are answering a live TeamSpeak voice query via the sidecar. "
+    "Use any provided org context or tools to answer accurately. "
+    "Respond in 1 to 2 short spoken British English sentences. "
+    "Do not use markdown, bullet lists, filenames, or !commands."
+)
 
 _BAN_DURATION_RE = re.compile(
     r"^(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks)$",
@@ -1201,18 +1210,16 @@ class AppRuntime:
 
     @staticmethod
     def _clean_for_speech(text: str) -> str:
-        cleaned = re.sub(r"https?://\S+", "", text)
-        cleaned = cleaned.replace("**", "").replace("`", "")
-        cleaned = " ".join(cleaned.split())
-        if len(cleaned) > 280:
-            cleaned = cleaned[:277].rstrip() + "..."
-        return cleaned
+        return clean_for_speech(text)
 
     async def _on_duplex_sidecar(
         self, speaker_id: int, payload: str, det_cmd: str | None
-    ) -> str | None:
+    ) -> SidecarReply | None:
         """Option 1 sidecar: deterministic commands only unless duplex_sidecar_llm is enabled."""
         llm_allowed = self.settings.llm.enabled and self.settings.voice.duplex_sidecar_llm
+        bare_doctrine = payload.strip().rstrip(".?!").lower() in {"doctrine", "list doctrine", "doctrine list"}
+        if det_cmd is None and bare_doctrine:
+            det_cmd = "!doctrine"
         if det_cmd is None and llm_allowed:
             det_cmd = self.skills.match_voice_utterance(payload)
         ident = await self._resolve_speaker_identity(speaker_id)
@@ -1221,11 +1228,17 @@ class AppRuntime:
                 return None
             allowed, reason = self.rights.check_command("ask", ident)
             if not allowed:
-                return reason
-            parts: list[str] = []
-            async for chunk in self._stream_ai_turn(payload, ident, analyst=False):
-                parts.append(chunk)
-            reply = "".join(parts).strip()
+                return SidecarReply(chat_text=reason, spoken_text=clean_for_speech(reason) or None)
+            context = await self._gather_ai_context(payload, ident)
+            reply = await self.llm.chat(
+                payload,
+                session_key=f"{ident.uid or ident.name}:chat",
+                context_blocks=context,
+                analyst=False,
+                disposer=self.disposer,
+                caller=ident,
+                extra_system=_VOICE_SIDECAR_SYSTEM_PROMPT,
+            )
             if not reply or reply.startswith(
                 ("AI assistant is disabled in settings.", "Unable to reach LLM backend")
             ):
@@ -1234,7 +1247,7 @@ class AppRuntime:
                 "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {reply[:120]}"}
             )
             await self.ipc.send_chat(reply, target="channel")
-            return self._clean_for_speech(reply) or None
+            return SidecarReply(chat_text=reply, spoken_text=clean_for_speech(reply) or None)
         res = await self.router.dispatch_text(det_cmd, ident)
         if res is None:
             return None
@@ -1242,7 +1255,11 @@ class AppRuntime:
             "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {res.reply[:120]}"}
         )
         await self.ipc.send_chat(res.reply, target="channel")
-        return self._clean_for_speech(res.reply) or None
+        if bare_doctrine and det_cmd == "!doctrine" and res.ok:
+            spoken: str | None = "I've posted the accessible doctrine list in chat. Which topic do you need?"
+        else:
+            spoken = clean_for_speech(res.reply) or None
+        return SidecarReply(chat_text=res.reply, spoken_text=spoken)
 
     # ── Deterministic Command Handlers ───────────────────────────────────────
 
@@ -1286,6 +1303,7 @@ class AppRuntime:
         self.router.register("skills", self._cmd_skills)
         self.router.register("newchat", self._cmd_newchat)
         self.router.register("doctrine", self._cmd_doctrine)
+        self.router.register("doctrine_search", self._cmd_doctrine_search)
         self.router.register("export", self._cmd_export)
         self.router.register("remember", self._cmd_remember)
         self.router.register("recall", self._cmd_recall)
@@ -2196,6 +2214,19 @@ class AppRuntime:
             return CommandResult(True, f"No accessible doctrine matches for `{cmd.raw_args}`.")
         lines = [f"- **{h.payload['source']}** ({h.payload['heading']}): {h.payload['content'][:220]}..." for h in hits]
         return CommandResult(True, "\n".join(lines))
+
+    async def _cmd_doctrine_search(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
+        query = cmd.raw_args.strip()
+        if not query:
+            return CommandResult(False, "Usage: `!doctrine_search <query>`")
+        hits = await self.doctrine.search(query, ident, top_k=4)
+        if not hits:
+            return CommandResult(True, f"No accessible doctrine matches for `{query}`.")
+        blocks = [
+            f"[{h.payload['source']} — {h.payload['heading']}] {h.payload['content'].strip()}"
+            for h in hits
+        ]
+        return CommandResult(True, "\n\n".join(blocks))
 
     async def _cmd_export(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
         if len(cmd.args) < 2:

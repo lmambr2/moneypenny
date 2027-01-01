@@ -176,6 +176,7 @@ LLM_SAFE_COMMANDS: set[str] = {
     "crew",
     "patchdiff",
     "doctrine",
+    "doctrine_search",
     "valheim-mods",
 }
 
@@ -248,7 +249,10 @@ class BrainDisposer:
                 "or Star Citizen economy command on behalf of the caller when requested."
             )
         )
-        args_desc = "Arguments for the command (e.g. 'synthwave' or 'quantanium 32 dinyx')."
+        args_desc = (
+            "Arguments for the command (e.g. 'synthwave' or 'quantanium 32 dinyx'). "
+            "Use doctrine_search '<topic>' to search org doctrine snippets."
+        )
         if has_ts_admin:
             args_desc += (
                 " TS syntax: kick/channelkick '<nick> [reason]'; "

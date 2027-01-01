@@ -605,9 +605,10 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
         assert tool_results[0]["output"] == "Skipped track."
         assert tapped == [(5, "Target sighted")]
 
-        # Verify <200 ms speech-onset barge-in triggers flush_voice while assistant is speaking
+        # Verify <200 ms sustained speech (160 ms = 8 x 20 ms frames) triggers flush_voice while speaking
         duplex._bot_speaking = True
-        await duplex.push_rx_pcm(5, False, loud_20ms)
+        for _ in range(8):
+            await duplex.push_rx_pcm(5, False, loud_20ms)
         assert flushed >= 1
     finally:
         await duplex.close()

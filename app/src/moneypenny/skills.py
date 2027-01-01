@@ -48,7 +48,7 @@ LEGACY_SKILL_TOOL_MAP: dict[str, tuple[str, ...]] = {
     "now": ("np",),
     "list_library_docs": ("doctrine",),
     "read_library_doc": ("doctrine",),
-    "search_doctrine": ("doctrine",),
+    "search_doctrine": ("doctrine", "doctrine_search"),
     "move_client": ("moveclient",),
     "move_all_clients": ("moveall",),
 }

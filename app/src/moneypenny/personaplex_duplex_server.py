@@ -22,6 +22,7 @@ import sys
 import tarfile
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,8 @@ QUIET_BEFORE_SILENCE_S = 0.240
 # Runaway safety ceiling (20 s at 80 ms/frame). Normal replies end cleanly
 # via TxGate hangover -> response.done, which zeroes the tail immediately.
 MAX_TURN_PCM_FRAMES = 250
+# Cap queued client audio in paced mode (480 ms) so bursts never build lag.
+MAX_BUFFERED_FRAMES = 6
 StepFn = Callable[[list[float], int | None], tuple[int, list[float]]]
 
 
@@ -93,13 +96,25 @@ def f32_to_s16le(samples: list[float]) -> bytes:
     return bytes(out)
 
 
-def resample_16k_to_24k(samples: list[float]) -> list[float]:
-    """3:2 linear resample. 1280 samples at 16 kHz become one 1920-sample frame."""
+def resample_16k_to_24k(samples: list[float], prev: float | None = None) -> list[float]:
+    """3:2 linear resample. 1280 samples at 16 kHz become one 1920-sample frame.
+
+    Passing ``prev`` (the final 16 kHz sample of the preceding chunk) maintains
+    continuous interpolation across 20 ms packet boundaries.
+    """
     count = len(samples)
     if count == 0:
         return []
     out_n = count * 3 // 2
     out: list[float] = []
+    if prev is not None:
+        ext = [float(prev), *samples]
+        for index in range(out_n):
+            src = index * 2 / 3
+            i0 = int(src)
+            frac = src - i0
+            out.append(ext[i0] + (ext[i0 + 1] - ext[i0]) * frac)
+        return out
     last = count - 1
     for index in range(out_n):
         src = index * 2 / 3
@@ -144,8 +159,10 @@ class DuplexSession:
         self._done_sent = False
         self._heard_while_closed = False
         self._buf: list[float] = []
+        self._resample_prev: float | None = None
         self._last_pcm_at: float | None = None
         self._last_steps = 0
+        self._generation = 0
         self._clock = os.environ.get("PERSONAPLEX_CLOCK") == "1"
         now = time.perf_counter()
         self._clk_t0 = now
@@ -168,12 +185,17 @@ class DuplexSession:
             return True
         if self._turn_closed:
             return self._heard_while_closed
-        return self.gate.speaking or self._tail_remaining > 0
+        return self.gate.speaking or self._tail_remaining > 0 or len(self._buf) > 0
 
     def next_step_wait(self, step_started: float, now: float) -> float:
         """Seconds until the next step, holding off mid-word zero padding while packets arrive."""
         wait_s = frame_wait(step_started, now)
-        if 0 < len(self._buf) < FRAME_24K and not self.pending.has_tokens() and self._last_pcm_at is not None:
+        if (
+            len(self._buf) < FRAME_24K
+            and not self.pending.has_tokens()
+            and not self.gate.speaking
+            and self._last_pcm_at is not None
+        ):
             quiet_rem = (self._last_pcm_at + QUIET_BEFORE_SILENCE_S) - now
             if quiet_rem > 0:
                 wait_s = max(wait_s, quiet_rem)
@@ -185,15 +207,16 @@ class DuplexSession:
         else:
             self.pending.push_phrase(self.encode(" " + text))
 
-    def reset_conversation(self) -> list[dict]:
+    def reset_conversation(self, *, run_hook: bool = True) -> list[dict]:
         """Clear pending audio/text and rewind the runtime KV cache to the pinned prompt."""
         outbound = self._close_turn()
         self._buf.clear()
+        self._resample_prev = None
         self.pending.clear()
         self._turn_closed = False
         self._done_sent = False
         self._last_steps = 0
-        if self.on_reset is not None:
+        if run_hook and self.on_reset is not None:
             self.on_reset()
         return outbound
 
@@ -204,8 +227,9 @@ class DuplexSession:
         self._heard_while_closed = False
 
     def _close_turn(self) -> list[dict]:
-        """Stop stepping. One response.done if she had the floor."""
+        """Stop stepping and invalidate in-flight GPU work. One response.done if she had the floor."""
         was_talking = self.gate.speaking or self._turn_pcm > 0
+        self._generation += 1
         self._tail_remaining = 0
         self.gate.speaking = False
         self.gate.silent_streak = 0
@@ -271,7 +295,7 @@ class DuplexSession:
         self._clk_model = 0
         self._clk_out = 0
 
-    def handle_json(self, message: dict) -> list[dict]:
+    def handle_json(self, message: dict, *, defer_reset: bool = False) -> list[dict]:
         kind = str(message.get("type") or "")
         if kind == "session.update":
             prompt = str(message.get("voice_prompt") or "").strip()
@@ -280,7 +304,7 @@ class DuplexSession:
             self.pin_prefix = 0
             return []
         if kind == "session.reset":
-            return self.reset_conversation()
+            return self.reset_conversation(run_hook=not defer_reset)
         if kind == "input_text":
             text = str(message.get("text") or "").strip()
             if text:
@@ -292,8 +316,10 @@ class DuplexSession:
             text = str(message.get("text") or "").strip()
             if filler or text:
                 self._buf.clear()
+                self._resample_prev = None
                 self.pending.clear()
-                if self.on_reset is not None:
+                self._generation += 1
+                if not defer_reset and self.on_reset is not None:
                     self.on_reset()
                 self._arm_turn()
             if filler:
@@ -305,7 +331,7 @@ class DuplexSession:
             self.pending.clear()
             return self._close_turn()
         if kind == "idle_silence":
-            outbound = self.reset_conversation()
+            outbound = self.reset_conversation(run_hook=not defer_reset)
             self.idle = True
             return outbound
         if kind == "input_audio_buffer.append":
@@ -321,12 +347,15 @@ class DuplexSession:
             return self.push_pcm(pcm, rate)
         return []
 
-    def push_pcm(self, pcm: bytes, sample_rate: int) -> list[dict]:
+    def buffer_pcm(self, pcm: bytes, sample_rate: int, *, cap_frames: int = MAX_BUFFERED_FRAMES) -> bool:
+        """Ingest client PCM without stepping the model (used by the paced async bridge)."""
         if sample_rate not in (16000, 24000):
-            return []
+            return False
         samples = s16le_to_f32(pcm)
-        if sample_rate == 16000:
-            samples = resample_16k_to_24k(samples)
+        if sample_rate == 16000 and samples:
+            last_raw = samples[-1]
+            samples = resample_16k_to_24k(samples, prev=self._resample_prev)
+            self._resample_prev = last_raw
         if samples:
             if self._turn_closed:
                 # Same burst we just cut: hear it, but do not start another
@@ -342,6 +371,17 @@ class DuplexSession:
             self._last_pcm_at = time.perf_counter()
         self.idle = False
         self._buf.extend(samples)
+        max_samples = max(1, int(cap_frames)) * FRAME_24K
+        if len(self._buf) > max_samples:
+            # Drop oldest complete frames so bursts cannot accumulate lag.
+            overflow = len(self._buf) - max_samples
+            drop_frames = (overflow + FRAME_24K - 1) // FRAME_24K
+            del self._buf[: drop_frames * FRAME_24K]
+        return True
+
+    def push_pcm(self, pcm: bytes, sample_rate: int) -> list[dict]:
+        if not self.buffer_pcm(pcm, sample_rate, cap_frames=MAX_TURN_PCM_FRAMES):
+            return []
         events = self._drain()
         self._note_clock(
             "audio",
@@ -355,6 +395,7 @@ class DuplexSession:
         """One silent 80 ms step. The gate drops it unless a forced token is queued."""
         self.idle = True
         self._tail_remaining = 0
+        self._resample_prev = None
         self._buf = [0.0] * FRAME_24K
         events = self._drain()
         self._note_clock(
@@ -364,6 +405,53 @@ class DuplexSession:
             sum(1 for event in events if event["kind"] == "pcm"),
         )
         return events
+
+    def prepare_step_due(self) -> tuple[list[float], int | None, str] | None:
+        """Pop one 80 ms frame (or silence) for off-loop GPU execution, or None if not due."""
+        if self._turn_closed and not self.pending.has_tokens():
+            if self._heard_while_closed and not self._quiet_too_short():
+                self._heard_while_closed = False
+                self._arm_turn()
+                self._tail_remaining = self.turn_tail_frames
+            else:
+                return None
+        if not self._buf:
+            if self._quiet_too_short() and not self.pending.has_tokens() and not self.gate.speaking:
+                return None
+            if self._tail_remaining > 0:
+                self._tail_remaining -= 1
+            forced = self.pending.pop_forced()
+            return [0.0] * FRAME_24K, forced, "silence"
+        if len(self._buf) < FRAME_24K:
+            if self._quiet_too_short() and not self.pending.has_tokens() and not self.gate.speaking:
+                return None
+            self._buf.extend([0.0] * (FRAME_24K - len(self._buf)))
+        frame = self._buf[:FRAME_24K]
+        del self._buf[:FRAME_24K]
+        if self._tail_remaining > 0:
+            self._tail_remaining -= 1
+        forced = self.pending.pop_forced()
+        return frame, forced, "audio"
+
+    def apply_step_result(
+        self,
+        token: int,
+        pcm: list[float],
+        *,
+        forced: int | None,
+        kind: str,
+    ) -> list[dict]:
+        """Run the TX gate and clock metrics after an off-loop GPU step finishes."""
+        self._last_steps = 1
+        outbound = self._format_gate_events(token, pcm, forced=forced not in (None, 3))
+        self._hold_open()
+        self._note_clock(
+            kind,
+            FRAME_24K * 2 if kind == "audio" else 0,
+            1,
+            sum(1 for event in outbound if event["kind"] == "pcm"),
+        )
+        return outbound
 
     def step_due(self) -> list[dict]:
         """One 80 ms step. Buffered client audio wins over a zero frame.
@@ -384,7 +472,7 @@ class DuplexSession:
             # Forced text still has to step. A short hole in the 20 ms
             # packet stream does not: that zero frame is what the model
             # hears instead of the next word.
-            if self._quiet_too_short() and not self.pending.has_tokens():
+            if self._quiet_too_short() and not self.pending.has_tokens() and not self.gate.speaking:
                 return []
             return self.tick_silence()
         if len(self._buf) < FRAME_24K:
@@ -519,6 +607,8 @@ class PersonaPlexBridge:
         on_reset: Callable[[], None] | None = None,
         on_session_close: Callable[[], None] | None = None,
         max_turn_pcm_frames: int = MAX_TURN_PCM_FRAMES,
+        executor: ThreadPoolExecutor | None = None,
+        owns_executor: bool | None = None,
     ) -> None:
         self.step = step
         self.host = host
@@ -534,6 +624,13 @@ class PersonaPlexBridge:
         self.max_turn_pcm_frames = max(1, int(max_turn_pcm_frames))
         self.pin_prefix = max(0, int(kv_pin_prefix))
         self._server: asyncio.Server | None = None
+        if executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="personaplex-gpu")
+            self._owns_executor = True
+        else:
+            self._executor = executor
+            self._owns_executor = True if owns_executor is None else bool(owns_executor)
+        self._socket_lock = asyncio.Lock()
 
     def health(self) -> dict:
         return health_payload(
@@ -554,6 +651,12 @@ class PersonaPlexBridge:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        if self._owns_executor:
+            self._executor.shutdown(wait=True, cancel_futures=False)
+
+    async def _run_gpu(self, fn: Callable[..., Any], *args: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, fn, *args)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -618,71 +721,137 @@ class PersonaPlexBridge:
         await writer.drain()
 
     async def _run_socket(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        session = DuplexSession(
-            self.step,
-            encode=self.encode,
-            encode_pieces=self.encode_pieces,
-            voice_prompt=self.voice_prompt,
-            max_turn_pcm_frames=self.max_turn_pcm_frames,
-            on_reset=self.on_reset,
-        )
-        session.note_prompt_frames(self.pin_prefix)
-        read_task: asyncio.Task[tuple[int, bytes] | None] | None = None
-        # Deadline is when the step *starts*, so its GPU time is inside the
-        # 80 ms frame instead of added on after the wait.
-        step_started = time.perf_counter()
-        try:
-            while True:
-                if read_task is None:
-                    read_task = asyncio.create_task(_read_client_frame(reader))
-                if session.has_pending_work():
-                    timeout = session.next_step_wait(step_started, time.perf_counter())
-                    done, _ = await asyncio.wait({read_task}, timeout=timeout)
-                    if read_task not in done:
-                        step_started = time.perf_counter()
-                        events = session.step_due()
-                        await self._emit_events(writer, events)
-                        continue
-                elif session._clock:
-                    done, _ = await asyncio.wait({read_task}, timeout=2.0)
-                    if read_task not in done:
-                        session._note_clock("heartbeat", 0, 0, 0)
-                        continue
-                frame = await read_task
-                read_task = None
-                if frame is None:
+        async with self._socket_lock:
+            session = DuplexSession(
+                self.step,
+                encode=self.encode,
+                encode_pieces=self.encode_pieces,
+                voice_prompt=self.voice_prompt,
+                max_turn_pcm_frames=self.max_turn_pcm_frames,
+                on_reset=self.on_reset,
+            )
+            session.note_prompt_frames(self.pin_prefix)
+            writer_lock = asyncio.Lock()
+            work_event = asyncio.Event()
+            pending_gpu_resets = 0
+            closed = False
+            # Deadline is when the step *starts*, so its GPU time is inside the
+            # 80 ms frame instead of added on after the wait.
+            step_started: float | None = None
+
+            async def _emit_locked(events: list[dict]) -> None:
+                if not events:
                     return
-                opcode, payload = frame
-                if opcode == 0x8:
-                    return
-                if opcode == 0x9:
-                    writer.write(_server_frame(0xA, payload))
-                    await writer.drain()
-                    continue
-                session._last_steps = 0
-                t_before = time.perf_counter()
-                if opcode == 0x2:
-                    events = session.push_pcm(payload, 24000)
-                elif opcode == 0x1:
+                async with writer_lock:
+                    await self._emit_events(writer, events)
+
+            async def _pacer() -> None:
+                nonlocal step_started, pending_gpu_resets
+                while not closed:
+                    if pending_gpu_resets > 0:
+                        pending_gpu_resets = 0
+                        if self.on_reset is not None:
+                            await self._run_gpu(self.on_reset)
+                        step_started = None
+                        continue
+
+                    if not session.has_pending_work():
+                        step_started = None
+                        work_event.clear()
+                        if session._clock:
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(work_event.wait(), timeout=2.0)
+                            if not work_event.is_set() and not closed:
+                                session._note_clock("heartbeat", 0, 0, 0)
+                        else:
+                            await work_event.wait()
+                        continue
+
+                    now = time.perf_counter()
+                    wait_s = 0.0 if step_started is None else session.next_step_wait(step_started, now)
+                    if wait_s > 0.0:
+                        work_event.clear()
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(work_event.wait(), timeout=wait_s)
+                        continue
+
+                    prepared = session.prepare_step_due()
+                    if prepared is None:
+                        rem = session.next_step_wait(step_started or now, time.perf_counter())
+                        work_event.clear()
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(work_event.wait(), timeout=max(0.005, rem))
+                        continue
+
+                    frame, forced, kind = prepared
+                    gen = session._generation
+                    step_started = time.perf_counter()
+                    token, pcm = await self._run_gpu(self.step, frame, forced)
+                    if closed or session._generation != gen:
+                        continue
+                    events = session.apply_step_result(token, pcm, forced=forced, kind=kind)
+                    self.pin_prefix = session.pin_prefix
+                    await _emit_locked(events)
+
+            pacer_task = asyncio.create_task(_pacer())
+            try:
+                while True:
+                    frame = await _read_client_frame(reader)
+                    if frame is None:
+                        return
+                    opcode, payload = frame
+                    if opcode == 0x8:
+                        return
+                    if opcode == 0x9:
+                        async with writer_lock:
+                            writer.write(_server_frame(0xA, payload))
+                            await writer.drain()
+                        continue
+                    if opcode == 0x2:
+                        if session.buffer_pcm(payload, 24000):
+                            work_event.set()
+                        continue
+                    if opcode != 0x1:
+                        continue
                     try:
                         message = json.loads(payload.decode("utf-8"))
                     except json.JSONDecodeError:
                         continue
-                    events = session.handle_json(message)
-                else:
-                    continue
-                self.pin_prefix = session.pin_prefix
-                await self._emit_events(writer, events)
-                if session._last_steps > 0:
-                    step_started = t_before
-        finally:
-            if read_task is not None and not read_task.done():
-                read_task.cancel()
+                    kind = str(message.get("type") or "")
+                    if kind == "input_audio_buffer.append":
+                        raw = message.get("audio") or ""
+                        try:
+                            rate = int(message.get("sample_rate") or 24000)
+                            pcm = base64.b64decode(raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if session.buffer_pcm(pcm, rate):
+                            work_event.set()
+                        continue
+                    needs_reset = kind in ("session.reset", "idle_silence") or (
+                        kind == "inject_tool_answer"
+                        and bool(
+                            str(message.get("filler") or "").strip()
+                            or str(message.get("text") or "").strip()
+                        )
+                    )
+                    events = session.handle_json(message, defer_reset=True)
+                    self.pin_prefix = session.pin_prefix
+                    await _emit_locked(events)
+                    if needs_reset:
+                        pending_gpu_resets += 1
+                        work_event.set()
+                    elif session.has_pending_work():
+                        work_event.set()
+            finally:
+                closed = True
+                work_event.set()
+                pacer_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await read_task
-            if self.on_session_close is not None:
-                with contextlib.suppress(Exception):
-                    self.on_session_close()
+                    await pacer_task
+                if self.on_session_close is not None:
+                    with contextlib.suppress(Exception):
+                        await self._run_gpu(self.on_session_close)
 
     async def _send_http(
         self,
@@ -795,11 +964,13 @@ def load_personaplex_runtime(
     zero_frame = torch.zeros(1, 1, FRAME_24K, device=device, dtype=torch.float32)
 
     def _flush_mimi_inplace() -> None:
-        # Flush causal SEANet conv state in-place; never call mimi.reset_streaming()
-        # because StepGraph.reset() triggers a fatal second capture on gfx1201.
+        # Flush both causal SEANet encode and decode state in-place; never call
+        # mimi.reset_streaming() because StepGraph.reset() triggers a fatal
+        # second hipStreamBeginCapture on gfx1201.
         with torch.no_grad():
             for _ in range(4):
-                _ = mimi.encode(zero_frame)
+                silence_codes = mimi.encode(zero_frame)
+                _ = mimi.decode(silence_codes[:, :8, 0:1])
             torch.cuda.synchronize()
 
     cleaned_prompt = persona_prompt.strip()
@@ -921,10 +1092,19 @@ async def serve_bridge(
     port: int = 8999,
     *,
     runtime: dict[str, Any] | None = None,
+    executor: ThreadPoolExecutor | None = None,
+    owns_executor: bool | None = None,
 ) -> None:
     """Serve /health and /v1/duplex with an optional loaded PersonaPlex runtime."""
     if runtime is None:
-        bridge = PersonaPlexBridge(silence_step, host=host, port=port, ready=False)
+        bridge = PersonaPlexBridge(
+            silence_step,
+            host=host,
+            port=port,
+            ready=False,
+            executor=executor,
+            owns_executor=owns_executor,
+        )
         log.info("personaplex duplex bridge listening on %s:%s (model not loaded)", host, port)
     else:
         bridge = PersonaPlexBridge(
@@ -940,6 +1120,8 @@ async def serve_bridge(
             encode_pieces=runtime.get("encode_pieces"),
             on_reset=runtime.get("on_reset"),
             on_session_close=runtime["on_session_close"],
+            executor=executor,
+            owns_executor=owns_executor,
         )
         log.info(
             "personaplex duplex bridge ready on %s:%s (quant=%s dep_q=%d kv_pin=%d voice=%s)",
@@ -964,14 +1146,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--persona-prompt", default=os.environ.get("PERSONAPLEX_PERSONA_PROMPT", DEFAULT_PERSONA_PROMPT))
     ap.add_argument("--no-model", action="store_true", help="Serve /health only with ready=false")
     args = ap.parse_args(argv)
-    runtime = None
-    if not args.no_model:
-        runtime = load_personaplex_runtime(
-            args.personaplex_dir,
-            voice_prompt=args.voice_prompt,
-            persona_prompt=args.persona_prompt,
+    # Create the single GPU worker before loading weights so HIP graph capture
+    # and all later replays share the exact same OS thread and ROCm TLS stream.
+    gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="personaplex-gpu")
+    try:
+        runtime = None
+        if not args.no_model:
+            runtime = gpu_executor.submit(
+                load_personaplex_runtime,
+                args.personaplex_dir,
+                voice_prompt=args.voice_prompt,
+                persona_prompt=args.persona_prompt,
+            ).result()
+        asyncio.run(
+            serve_bridge(
+                args.host,
+                args.port,
+                runtime=runtime,
+                executor=gpu_executor,
+                owns_executor=True,
+            )
         )
-    asyncio.run(serve_bridge(args.host, args.port, runtime=runtime))
+    finally:
+        gpu_executor.shutdown(wait=True, cancel_futures=False)
     return 0
 
 

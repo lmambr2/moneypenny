@@ -84,6 +84,17 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
         return None
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+
+
+def strip_thinking(text: str) -> str:
+    """Remove completed or truncated `<think>...</think>` spans from assistant text."""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 class LlmClient:
     def __init__(self, settings: LlmSettings, secrets: Secrets) -> None:
         self.settings = settings
@@ -110,6 +121,7 @@ class LlmClient:
         session_key: str,
         context_blocks: list[str] | None,
         analyst: bool,
+        extra_system: str = "",
     ) -> list[dict[str, Any]]:
         system_parts = [self.settings.persona_prompt]
         if analyst:
@@ -117,6 +129,8 @@ class LlmClient:
                 "You are operating in ANALYST mode. Deliver structured intelligence, "
                 "explicit assumptions, source citations, and concrete recommendations."
             )
+        if extra_system.strip():
+            system_parts.append(extra_system.strip())
         if context_blocks:
             joined = "\n\n---\n\n".join(context_blocks)
             system_parts.append(
@@ -208,13 +222,20 @@ class LlmClient:
         fresh: bool = False,
         disposer: BrainDisposer | None = None,
         caller: Identity | None = None,
+        extra_system: str = "",
     ) -> str:
         if not self.settings.enabled:
             return "AI assistant is disabled in settings."
         if fresh:
             self.memory.reset(session_key)
 
-        messages = self._build_messages(prompt, session_key=session_key, context_blocks=context_blocks, analyst=analyst)
+        messages = self._build_messages(
+            prompt,
+            session_key=session_key,
+            context_blocks=context_blocks,
+            analyst=analyst,
+            extra_system=extra_system,
+        )
         use_tools = (
             disposer is not None and caller is not None and self.settings.enable_tool_calling and not analyst
         )
@@ -275,7 +296,7 @@ class LlmClient:
                                 cur_msg = f_choices[0].get("message") or {}
                                 cur_calls = (cur_msg.get("tool_calls") or []) if remaining > 0 else []
                                 if not cur_calls:
-                                    final_text = str(cur_msg.get("content") or "").strip()
+                                    final_text = strip_thinking(str(cur_msg.get("content") or ""))
                                     if final_text:
                                         self.memory.append(session_key, prompt, final_text)
                                         return final_text
@@ -284,7 +305,7 @@ class LlmClient:
                             self.memory.append(session_key, prompt, joined_tools)
                             return joined_tools
 
-                        content = str(msg.get("content") or "").strip()
+                        content = strip_thinking(str(msg.get("content") or ""))
                         if content:
                             self.memory.append(session_key, prompt, content)
                             return content
@@ -389,7 +410,7 @@ class LlmClient:
                         last_err = f"Model at {base} did not invoke a required tool"
                         failed_target = True
                         break
-                    content = str(msg.get("content") or "").strip()
+                    content = strip_thinking(str(msg.get("content") or ""))
                     if content:
                         return content
                     last_err = f"Empty response content from {base}"
@@ -412,7 +433,7 @@ class LlmClient:
                     if f_res.status_code == 200:
                         f_choices = f_res.json().get("choices") or []
                         if f_choices:
-                            final_text = str((f_choices[0].get("message") or {}).get("content") or "").strip()
+                            final_text = strip_thinking(str((f_choices[0].get("message") or {}).get("content") or ""))
                             if final_text:
                                 return final_text
                     last_err = f"Final synthesis returned HTTP {f_res.status_code} from {base}"

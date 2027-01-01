@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import threading
 import time
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,10 +14,13 @@ from moneypenny.ipc_client import MediaIpcClient
 from moneypenny.personaplex_duplex_server import (
     FRAME_24K,
     FRAME_PERIOD_S,
+    MAX_BUFFERED_FRAMES,
     MAX_TURN_PCM_FRAMES,
+    QUIET_BEFORE_SILENCE_S,
     DuplexSession,
     PersonaPlexBridge,
     frame_wait,
+    resample_16k_to_24k,
     silence_step,
 )
 from moneypenny.voice import DuplexVoiceEngine
@@ -332,3 +336,221 @@ async def test_input_text_auto_ticks_without_client_pcm_and_handles_ping():
         assert closed["count"] == 1
     finally:
         await bridge.close()
+
+
+def test_buffer_pcm_caps_excess_backlog():
+    session = DuplexSession(silence_step)
+    frame = b"\x10\x00" * FRAME_24K
+    for _ in range(MAX_BUFFERED_FRAMES + 3):
+        session.buffer_pcm(frame, 24000)
+    assert len(session._buf) == MAX_BUFFERED_FRAMES * FRAME_24K
+
+
+@pytest.mark.asyncio
+async def test_ping_responds_while_gpu_step_is_running_and_steps_share_one_worker_thread():
+    loop_tid = threading.get_ident()
+    entered = threading.Event()
+    release = threading.Event()
+    worker_tids: list[int] = []
+
+    def slow_step(_frame, _forced):
+        worker_tids.append(threading.get_ident())
+        entered.set()
+        release.wait(timeout=2.0)
+        return 3, [0.0] * FRAME_24K
+
+    def on_reset():
+        worker_tids.append(threading.get_ident())
+
+    def on_close():
+        worker_tids.append(threading.get_ident())
+
+    bridge = PersonaPlexBridge(
+        slow_step,
+        host="127.0.0.1",
+        port=0,
+        ready=True,
+        on_reset=on_reset,
+        on_session_close=on_close,
+    )
+    port = await bridge.start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        writer.write(
+            (
+                "GET /v1/duplex HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        await writer.drain()
+        assert b"101 Switching Protocols" in await reader.readuntil(b"\r\n\r\n")
+
+        writer.write(_ws_client_frame(0x2, b"\x10\x00" * FRAME_24K))
+        await writer.drain()
+        assert await asyncio.to_thread(entered.wait, 2.0)
+
+        writer.write(_ws_client_frame(0x9, b"live"))
+        await writer.drain()
+        pong_op, pong_payload = await asyncio.wait_for(_ws_read_server_frame(reader), timeout=0.5)
+        assert pong_op == 0xA
+        assert pong_payload == b"live"
+
+        writer.write(_ws_client_frame(0x1, json.dumps({"type": "session.reset"}).encode("utf-8")))
+        await writer.drain()
+        release.set()
+        await asyncio.sleep(0.05)
+
+        writer.write(_ws_client_frame(0x8, b""))
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.sleep(0.05)
+
+        assert len(worker_tids) >= 3
+        assert set(worker_tids) != {loop_tid}
+        assert len(set(worker_tids)) == 1
+    finally:
+        release.set()
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_burst_pcm_is_paced_at_one_frame_per_80ms_tick():
+    step_times: list[float] = []
+    done_three = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def record_step(_frame, _forced):
+        step_times.append(time.perf_counter())
+        if len(step_times) >= 3:
+            loop.call_soon_threadsafe(done_three.set)
+        return 3, [0.0] * FRAME_24K
+
+    bridge = PersonaPlexBridge(record_step, host="127.0.0.1", port=0, ready=True)
+    port = await bridge.start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        writer.write(
+            (
+                "GET /v1/duplex HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        await writer.drain()
+        assert b"101 Switching Protocols" in await reader.readuntil(b"\r\n\r\n")
+
+        writer.write(_ws_client_frame(0x2, b"\x10\x00" * (FRAME_24K * 3)))
+        await writer.drain()
+        await asyncio.wait_for(done_three.wait(), timeout=1.0)
+
+        assert len(step_times) >= 3
+        assert (step_times[1] - step_times[0]) >= 0.065
+        assert (step_times[2] - step_times[1]) >= 0.065
+
+        writer.write(_ws_client_frame(0x8, b""))
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_bumps_generation_and_discards_inflight_speech_frame():
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def slow_speaking_step(_frame, _forced):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 32, [0.2] * FRAME_24K
+        entered.set()
+        release.wait(timeout=2.0)
+        return 32, [0.3] * FRAME_24K
+
+    bridge = PersonaPlexBridge(slow_speaking_step, host="127.0.0.1", port=0, ready=True)
+    port = await bridge.start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        writer.write(
+            (
+                "GET /v1/duplex HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        await writer.drain()
+        assert b"101 Switching Protocols" in await reader.readuntil(b"\r\n\r\n")
+
+        writer.write(_ws_client_frame(0x2, b"\x10\x00" * (FRAME_24K * 2)))
+        await writer.drain()
+        # First frame emits PCM, second enters slow_speaking_step.
+        op1, _ = await _ws_read_server_frame(reader)
+        assert op1 == 0x2
+        assert await asyncio.to_thread(entered.wait, 2.0)
+
+        writer.write(_ws_client_frame(0x1, json.dumps({"type": "response.cancel"}).encode("utf-8")))
+        await writer.drain()
+        op_done, payload_done = await _ws_read_server_frame(reader)
+        assert op_done == 0x1
+        assert json.loads(payload_done)["type"] == "response.done"
+
+        release.set()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(_ws_read_server_frame(reader), timeout=0.2)
+
+        writer.write(_ws_client_frame(0x8, b""))
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        release.set()
+        await bridge.close()
+
+
+def test_next_step_wait_and_prepare_step_due_do_not_starve_while_speaking():
+    session = DuplexSession(silence_step, turn_tail_frames=10)
+    session.gate.speaking = True
+    now = time.perf_counter()
+    session._last_pcm_at = now
+    session._buf.clear()
+
+    wait_s = session.next_step_wait(now - FRAME_PERIOD_S, now)
+    assert wait_s < QUIET_BEFORE_SILENCE_S
+    assert wait_s == 0.0
+
+    prepared = session.prepare_step_due()
+    assert prepared is not None
+    frame, _forced, kind = prepared
+    assert len(frame) == FRAME_24K
+    assert kind == "silence"
+
+
+def test_stateful_resample_16k_to_24k_is_continuous_across_chunks():
+    chunk1 = [float(i) / 320.0 for i in range(320)]
+    chunk2 = [float(320 + i) / 320.0 for i in range(320)]
+    out1 = resample_16k_to_24k(chunk1, prev=None)
+    out2_stateful = resample_16k_to_24k(chunk2, prev=chunk1[-1])
+    out2_reset = resample_16k_to_24k(chunk2, prev=None)
+    assert len(out1) == 480
+    assert len(out2_stateful) == 480
+    # Stateful chunk starts from prev (chunk1[-1]) rather than jumping straight to chunk2[0].
+    assert out2_stateful[0] == pytest.approx(chunk1[-1])
+    assert out2_reset[0] == pytest.approx(chunk2[0])
+    assert out2_stateful[1] == pytest.approx(chunk1[-1] + (chunk2[0] - chunk1[-1]) * (2.0 / 3.0))
+

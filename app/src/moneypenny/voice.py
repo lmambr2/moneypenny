@@ -434,11 +434,47 @@ class _SpeakerBuffer:
     started_ms: float = 0.0
 
 
+MAX_SPOKEN_CHARS = 220
+
+_SPEECH_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_SPEECH_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+_SPEECH_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_SPEECH_URL_RE = re.compile(r"https?://\S+")
+_SPEECH_BANG_CMD_RE = re.compile(r"(?<!\w)![a-zA-Z0-9_-]+")
+
+
+@dataclass(frozen=True, slots=True)
+class SidecarReply:
+    """Dual-output sidecar result separating full TS chat text from concise spoken TTS text."""
+
+    chat_text: str
+    spoken_text: str | None = None
+
+
+def clean_for_speech(text: str, max_chars: int = MAX_SPOKEN_CHARS) -> str:
+    """Strip thinking tags, URLs, markdown syntax, and !commands; trim at a sentence boundary."""
+    s = _SPEECH_THINK_RE.sub("", text)
+    s = _SPEECH_THINK_UNCLOSED_RE.sub("", s)
+    s = _SPEECH_MD_LINK_RE.sub(r"\1", s)
+    s = _SPEECH_URL_RE.sub("", s)
+    s = _SPEECH_BANG_CMD_RE.sub("", s)
+    s = s.replace("**", "").replace("*", "").replace("`", "")
+    s = " ".join(s.split())
+    if len(s) <= max_chars:
+        return s
+    cut = s[:max_chars]
+    last_end = max(cut.rfind("."), cut.rfind("!"), cut.rfind("?"))
+    if last_end >= 40:
+        return cut[: last_end + 1]
+    trimmed = cut.rsplit(" ", 1)[0].rstrip(",;:")
+    return (trimmed + ".") if trimmed else cut.rstrip(",;:") + "."
+
+
 UtteranceHandler = Callable[[int, str], Awaitable[str | None]]
 TranscriptTap = Callable[[int, str], Awaitable[None]]
 DuplexToolHandler = Callable[[int, str, str], Awaitable[str]]
-# speaker_id, wake payload, deterministic command or None -> text to inject
-SidecarHandler = Callable[[int, str, str | None], Awaitable[str | None]]
+# speaker_id, wake payload, deterministic command or None -> SidecarReply or text to inject
+SidecarHandler = Callable[[int, str, str | None], Awaitable[SidecarReply | str | None]]
 
 
 class CascadedVoiceEngine:
@@ -787,6 +823,9 @@ class DuplexVoiceEngine:
         # open a hole. After that, each frame goes straight through.
         self._tx_hold: list[tuple[bytes, int, int]] = []
         self._tx_primed = False
+        self._current_utterance_seq: int = 0
+        self._tx_idle_event = asyncio.Event()
+        self._tx_idle_event.set()
 
     def _enqueue_rx(self, speaker_id: int, pcm: bytes, sample_rate: int) -> None:
         if self._rx_queue.full():
@@ -914,6 +953,7 @@ class DuplexVoiceEngine:
 
         now = time.time()
         if self._lease_speaker_id is not None and self._lease_expires_at <= now:
+            self._current_utterance_seq += 1
             if self._ws is not None and self._ws_connected:
                 await self._ws.send_json({"type": "idle_silence"})
             self._lease_speaker_id = None
@@ -929,11 +969,13 @@ class DuplexVoiceEngine:
                 self._open_lease_and_flush_preroll(speaker_id, now)
                 opened = True
             if opened and self._bot_speaking and speech:
+                self._current_utterance_seq += 1
                 await self.interrupt()
             return
 
         self._lease_expires_at = now + max(1.0, float(self.settings.duplex_lease_sec))
         if self._barge_in_due(speech, pcm_for_vad):
+            self._current_utterance_seq += 1
             await self.interrupt()
         self._enqueue_rx(speaker_id, pcm_16k, sample_rate)
 
@@ -945,6 +987,7 @@ class DuplexVoiceEngine:
             if not buf.in_speech:
                 buf.in_speech = True
                 buf.started_ms = now_ms
+                self._current_utterance_seq += 1
             buf.last_speech_ms = now_ms
             buf.pcm.extend(pcm_16k)
             if len(buf.pcm) >= int(max(5.0, float(self.settings.max_utterance_sec)) * 16000 * 2):
@@ -987,8 +1030,28 @@ class DuplexVoiceEngine:
         accepted, det_cmd = voice_command_shape_ok(payload, self.settings.user_aliases)
         if not accepted:
             return
-        reply = await self.on_sidecar(speaker_id, payload, det_cmd)
-        if not reply:
+        seq = self._current_utterance_seq
+        raw_reply = await self.on_sidecar(speaker_id, payload, det_cmd)
+        if raw_reply is None:
+            return
+        spoken = raw_reply.spoken_text if isinstance(raw_reply, SidecarReply) else raw_reply
+        if not spoken or not spoken.strip():
+            return
+        if seq != self._current_utterance_seq:
+            log.debug("Dropping stale sidecar injection (seq %d != %d)", seq, self._current_utterance_seq)
+            return
+        if det_cmd is None and self._bot_speaking:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._tx_idle_event.wait(), timeout=0.6)
+            if seq != self._current_utterance_seq:
+                log.debug(
+                    "Dropping stale sidecar injection after pause wait (seq %d != %d)",
+                    seq,
+                    self._current_utterance_seq,
+                )
+                return
+        cleaned = clean_for_speech(spoken)
+        if not cleaned:
             return
         self._preroll.pop(speaker_id, None)
         self._discard_rx_queue()
@@ -998,11 +1061,12 @@ class DuplexVoiceEngine:
         if self._bot_speaking or self._active_utterance:
             self._active_utterance = 0
             self._bot_speaking = False
+            self._tx_idle_event.set()
             await self.ipc.flush_voice()
         if self._ws is not None and self._ws_connected:
-            await self._ws.send_json({"type": "inject_tool_answer", "text": reply, "filler": "Right."})
+            await self._ws.send_json({"type": "inject_tool_answer", "text": cleaned, "filler": "Right."})
         elif self.fallback_tts.loaded:
-            await self.speak(reply)
+            await self.speak(cleaned)
 
     async def _duplex_supervisor(self) -> None:
         backoff = 1.0
@@ -1029,10 +1093,22 @@ class DuplexVoiceEngine:
             except Exception as exc:
                 log.debug("Duplex S2S connect/read pending (%s): %s", url, exc)
             finally:
+                had_active = bool(self._active_utterance or self._bot_speaking)
+                active_uid = self._active_utterance
                 self._ws = None
                 self._ws_connected = False
+                self._tx_hold.clear()
+                self._tx_primed = False
+                self._active_utterance = 0
                 self._bot_speaking = False
                 self._barge_ms = 0.0
+                self._tx_idle_event.set()
+                if had_active:
+                    if active_uid:
+                        with contextlib.suppress(Exception):
+                            await self.ipc.end_voice_utterance(active_uid)
+                    with contextlib.suppress(Exception):
+                        await self.ipc.set_duck(False)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=backoff)
             except TimeoutError:
@@ -1091,6 +1167,7 @@ class DuplexVoiceEngine:
         if not pcm:
             return
         self._bot_speaking = True
+        self._tx_idle_event.clear()
         # The lease used to run from the last thing you said. Her reply ate
         # that time, and an 8 s pause then wiped the conversation before the
         # next sentence.
@@ -1122,6 +1199,7 @@ class DuplexVoiceEngine:
         self._tx_primed = False
         self._bot_speaking = False
         self._barge_ms = 0.0
+        self._tx_idle_event.set()
         if self._active_utterance:
             await self.ipc.end_voice_utterance(self._active_utterance)
             self._active_utterance = 0
@@ -1169,6 +1247,7 @@ class DuplexVoiceEngine:
         self._active_utterance = 0
         self._bot_speaking = False
         self._barge_ms = 0.0
+        self._tx_idle_event.set()
         if self._ws is not None and self._ws_connected:
             with contextlib.suppress(Exception):
                 await self._ws.send_json({"type": "response.cancel"})

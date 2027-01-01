@@ -74,6 +74,9 @@ class _FakeIpc:
     async def set_hud(self, **_kw: Any) -> bool:
         return True
 
+    async def set_rx_voice_config(self, _sample_rate: int) -> bool:
+        return True
+
     async def set_icecast(self, _url: str | None) -> bool:
         return True
 

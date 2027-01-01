@@ -77,6 +77,7 @@ DEFAULT_COMMAND_ROLES: dict[str, Role] = {
     "ask": Role.MEMBER,
     "newchat": Role.MEMBER,
     "doctrine": Role.MEMBER,
+    "doctrine_search": Role.MEMBER,
     "skills": Role.MEMBER,
     "valheim-mods": Role.MEMBER,
     "clients": Role.MEMBER,

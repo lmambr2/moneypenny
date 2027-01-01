@@ -206,7 +206,15 @@ async def test_runtime_hello_sends_set_rx_voice_config_for_duplex():
     fake_rt = SimpleNamespace(
         settings=settings,
         ipc=ipc,
+        music=SimpleNamespace(
+            arm_saved_queue=MagicMock(),
+            play_armed_queue=AsyncMock(),
+            paused=False,
+            paused_reason=None,
+        ),
         _adopt_live_playback=AsyncMock(),
+        _radio_paused_alone=False,
+        _library_ready=False,
     )
     await AppRuntime._on_ipc_event(fake_rt, {"event": "hello"})
     ipc.set_rx_voice_config.assert_awaited_once_with(24000)
