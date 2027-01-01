@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import ssl
 import struct
 import time
@@ -33,7 +34,7 @@ from urllib.parse import urlparse
 import httpx
 import numpy as np
 
-from moneypenny.config import VoiceSettings
+from moneypenny.config import AppSettings, VoiceSettings
 from moneypenny.ipc_client import MediaIpcClient
 
 log = logging.getLogger(__name__)
@@ -267,12 +268,20 @@ class ResidentPiperTts:
 class WhisperServerClient:
     """Persistent HTTP client supporting `whisper.cpp` (`/inference`) & OpenAI `/v1/audio/transcriptions`."""
 
-    def __init__(self, base_url: str, *, model: str = "", api_key: str = "") -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        model: str = "",
+        api_key: str = "",
+        timeout: float = 20.0,
+    ) -> None:
         self.base_url = base_url.strip().rstrip("/")
         self.model = model.strip()
         self.api_key = api_key.strip()
+        self.timeout = float(timeout)
         self._resolved_mode: str | None = None
-        self._client = httpx.AsyncClient(timeout=20.0)
+        self._client = httpx.AsyncClient(timeout=self.timeout)
 
     def _headers(self) -> dict[str, str]:
         if self.api_key:
@@ -333,9 +342,14 @@ class WhisperServerClient:
                 log.warning("STT status=%d from %s", res.status_code, self.base_url)
                 return ""
             data = res.json()
+            if not isinstance(data, dict):
+                return ""
             return str(data.get("text") or "").strip()
-        except Exception as exc:
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
             log.warning("STT request failed: %s", exc)
+            return ""
+        except Exception as exc:
+            log.warning("STT response parse failed: %s", exc)
             return ""
 
     async def health(self) -> dict[str, Any]:
@@ -680,11 +694,20 @@ class DuplexVoiceEngine:
         *,
         on_tool_call: DuplexToolHandler | None = None,
         on_transcript: TranscriptTap | None = None,
+        app_settings: AppSettings | None = None,
+        audit_stt: WhisperServerClient | None = None,
+        stt_api_key: str = "",
     ) -> None:
         self.settings = settings
         self.ipc = ipc
         self.on_tool_call = on_tool_call
         self.on_transcript = on_transcript
+        self.app_settings = app_settings
+        self._stt_api_key = stt_api_key
+        self._audit_stt: WhisperServerClient | None = audit_stt
+        self._owns_audit_stt: bool = False
+        self._audit_buffers: dict[int, _SpeakerBuffer] = {}
+        self._audit_tasks: set[asyncio.Task[None]] = set()
         self.vad = SpeechDetector(settings.silero_vad_path, settings.vad_threshold)
         self.fallback_tts = ResidentPiperTts(settings.piper_model_path)
         self._active_utterance: int = 0
@@ -695,24 +718,148 @@ class DuplexVoiceEngine:
         self._rx_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=256)
         self._supervisor_task: asyncio.Task[None] | None = None
 
+    def _is_audit_tap_enabled(self) -> bool:
+        return bool(self.app_settings is not None and self.app_settings.duplex_audit_tap_enabled)
+
+    def _resolve_audit_stt_url(self) -> str:
+        if self.app_settings is not None and self.app_settings.npu_enabled:
+            hub = self.app_settings.npu_hub_url.strip().rstrip("/")
+            if hub:
+                if hub.endswith("/v1/audio/transcriptions"):
+                    return hub
+                if hub.endswith("/v1"):
+                    return f"{hub}/audio/transcriptions"
+                return f"{hub}/v1/audio/transcriptions"
+        return self.settings.whisper_url.strip()
+
+    def _get_audit_stt(self) -> WhisperServerClient | None:
+        if self._audit_stt is not None:
+            return self._audit_stt
+        url = self._resolve_audit_stt_url()
+        if not url:
+            return None
+        timeout_s = float(self.app_settings.npu_timeout_s) if self.app_settings is not None else 5.0
+        self._audit_stt = WhisperServerClient(
+            url,
+            model=self.settings.whisper_model,
+            api_key=self._stt_api_key,
+            timeout=timeout_s,
+        )
+        self._owns_audit_stt = True
+        return self._audit_stt
+
+    def _max_audit_utterance_bytes(self) -> int:
+        return int(max(5.0, float(self.settings.max_utterance_sec)) * 16000 * 2)
+
+    def _buffer_audit_pcm(self, speaker_id: int, pcm_16k: bytes, *, speaking: bool) -> None:
+        now_ms = time.monotonic() * 1000.0
+        buf = self._audit_buffers.setdefault(speaker_id, _SpeakerBuffer())
+        if speaking:
+            if not buf.in_speech:
+                buf.in_speech = True
+                buf.started_ms = now_ms
+            buf.last_speech_ms = now_ms
+            buf.pcm.extend(pcm_16k)
+            if len(buf.pcm) >= self._max_audit_utterance_bytes():
+                self._schedule_audit_tap(speaker_id, buf)
+        elif buf.in_speech:
+            buf.pcm.extend(pcm_16k)
+            if (now_ms - buf.last_speech_ms) >= self.settings.silence_ms:
+                self._schedule_audit_tap(speaker_id, buf)
+
+    def _schedule_audit_tap(self, speaker_id: int, buf: _SpeakerBuffer) -> None:
+        audio = bytes(buf.pcm)
+        buf.pcm.clear()
+        buf.in_speech = False
+        self.vad.reset_speaker(speaker_id)
+        if len(audio) < 6400:  # < 200 ms
+            return
+        task = asyncio.create_task(self._audit_tap(speaker_id, audio), name=f"duplex-audit-{speaker_id}")
+        self._audit_tasks.add(task)
+        task.add_done_callback(self._audit_tasks.discard)
+
+    async def _audit_tap(self, speaker_id: int, pcm_16k: bytes) -> None:
+        """Non-blocking finalized RX PCM tee to `WhisperServerClient`.
+
+        Feeds `OpsScribe` AARs (`on_transcript`) and async `BrainDisposer` tool calls
+        (`on_tool_call`). Swallows `httpx.HTTPError` and timeouts so `<200 ms` barge-in
+        and duplex audio streaming never stall during Hailo/STT outages.
+        """
+        if not self._is_audit_tap_enabled() or not pcm_16k:
+            return
+        client = self._get_audit_stt()
+        if client is None:
+            return
+        timeout_s = float(self.app_settings.npu_timeout_s) if self.app_settings is not None else 5.0
+        try:
+            transcript = await asyncio.wait_for(client.transcribe(pcm_16k), timeout=timeout_s)
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            log.debug("Duplex audit tap failed open for speaker %d: %s", speaker_id, exc)
+            return
+        except Exception as exc:
+            log.debug("Duplex audit tap skipped for speaker %d: %s", speaker_id, exc)
+            return
+
+        transcript = transcript.strip()
+        if not transcript:
+            return
+
+        if self.on_transcript is not None:
+            try:
+                await self.on_transcript(speaker_id, transcript)
+            except Exception as exc:
+                log.debug("Duplex audit on_transcript error for speaker %d: %s", speaker_id, exc)
+
+        if self.on_tool_call is not None:
+            payload = extract_wake_payload(transcript, self.settings.wake_words)
+            if payload is not None:
+                accepted, det_cmd = voice_command_shape_ok(payload, self.settings.user_aliases)
+                if accepted and det_cmd and det_cmd.startswith("!"):
+                    try:
+                        tokens = shlex.split(det_cmd[1:])
+                    except ValueError:
+                        tokens = det_cmd[1:].split()
+                    if tokens:
+                        tool_name = tokens[0]
+                        raw_args = " ".join(tokens[1:])
+                        try:
+                            await self.on_tool_call(speaker_id, tool_name, raw_args)
+                        except Exception as exc:
+                            log.debug("Duplex audit on_tool_call error for speaker %d: %s", speaker_id, exc)
+
     def start(self) -> None:
         if self._supervisor_task is None or self._supervisor_task.done():
             self._stop.clear()
             self._supervisor_task = asyncio.create_task(self._duplex_supervisor(), name="duplex-s2s")
 
     async def push_rx_pcm(self, speaker_id: int, dtx: bool, pcm_16k: bytes) -> None:
-        if self.settings.mode != "duplex" or dtx or not pcm_16k:
+        if self.settings.mode != "duplex":
+            return
+        if dtx:
+            if self._is_audit_tap_enabled():
+                buf = self._audit_buffers.get(speaker_id)
+                if buf is not None and buf.in_speech and len(buf.pcm) >= 16000:
+                    self._schedule_audit_tap(speaker_id, buf)
+            return
+        if not pcm_16k:
             return
         if self._supervisor_task is None:
             self.start()
+        speaking: bool | None = None
         # Sub-200ms natural barge-in: flush Bus B immediately when a human interrupts!
-        if self._bot_speaking and self.vad.is_speech(speaker_id, pcm_16k):
-            await self.interrupt()
+        if self._bot_speaking:
+            speaking = self.vad.is_speech(speaker_id, pcm_16k)
+            if speaking:
+                await self.interrupt()
         if self._rx_queue.full():
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._rx_queue.get_nowait()
         with contextlib.suppress(asyncio.QueueFull):
             self._rx_queue.put_nowait((speaker_id, pcm_16k))
+        if self._is_audit_tap_enabled():
+            if speaking is None:
+                speaking = self.vad.is_speech(speaker_id, pcm_16k)
+            self._buffer_audit_pcm(speaker_id, pcm_16k, speaking=speaking)
 
     async def _duplex_supervisor(self) -> None:
         backoff = 1.0
@@ -847,10 +994,22 @@ class DuplexVoiceEngine:
             "silero_onnx_loaded": self.vad._session is not None,
             "piper_loaded": self.fallback_tts.loaded,
             "queued_rx_frames": self._rx_queue.qsize(),
+            "audit_tap_enabled": self._is_audit_tap_enabled(),
+            "audit_tap_pending": len(self._audit_tasks),
         }
 
     async def close(self) -> None:
         self._stop.set()
+        for task in list(self._audit_tasks):
+            task.cancel()
+        if self._audit_tasks:
+            await asyncio.gather(*list(self._audit_tasks), return_exceptions=True)
+        self._audit_tasks.clear()
+        self._audit_buffers.clear()
+        if self._owns_audit_stt and self._audit_stt is not None:
+            await self._audit_stt.close()
+            self._audit_stt = None
+            self._owns_audit_stt = False
         if self._supervisor_task:
             self._supervisor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

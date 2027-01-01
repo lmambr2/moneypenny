@@ -292,7 +292,14 @@ class AppRuntime:
             get_secrets=lambda: self.secrets,
         )
         self.llm = LlmClient(self.settings.llm, secrets)
-        self.doctrine = DoctrineStore(paths.doctrine_dir, self.db, self.rights, self.settings.rag, self.llm)
+        self.doctrine = DoctrineStore(
+            paths.doctrine_dir,
+            self.db,
+            self.rights,
+            self.settings.rag,
+            self.llm,
+            app_settings=self.settings,
+        )
         self.economy = EconomyService(self.db, self.settings.economy, secrets)
         self.roast = RoastService(self.db, self.settings.roast, self.llm)
         self.valheim = ValheimModService(self.settings.valheim, self.llm)
@@ -444,6 +451,8 @@ class AppRuntime:
                 self.ipc,
                 on_tool_call=self._on_duplex_tool_call,
                 on_transcript=self._on_voice_transcript_tap,
+                app_settings=self.settings,
+                stt_api_key=self.secrets.stt_api_key,
             )
         return CascadedVoiceEngine(
             self.settings.voice,
@@ -455,12 +464,14 @@ class AppRuntime:
 
     def reload_settings(self, new_settings: AppSettings) -> int:
         old_icecast = self.settings.radio.icecast_url
+        prev_settings = self.settings
         prev_voice = self.settings.voice
         version = self.db.save_settings(new_settings)
         self.settings = new_settings
         self.rights.settings = new_settings.rights
         self.llm.settings = new_settings.llm
         self.doctrine.settings = new_settings.rag
+        self.doctrine.app_settings = new_settings
         self.economy.settings = new_settings.economy
         self.roast.settings = new_settings.roast
         self.valheim.settings = new_settings.valheim
@@ -478,7 +489,13 @@ class AppRuntime:
             "duplex_ws_url",
             "vad_threshold",
         )
-        if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys):
+        npu_voice_rebuild = any(
+            getattr(new_settings, k) != getattr(prev_settings, k)
+            for k in ("npu_enabled", "npu_hub_url", "npu_timeout_s", "duplex_audit_tap_enabled")
+        )
+        if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys) or (
+            isinstance(self.voice, DuplexVoiceEngine) and npu_voice_rebuild
+        ):
             old_voice = self.voice
             self.voice = self._build_voice_engine()
             with contextlib.suppress(RuntimeError):
@@ -487,6 +504,8 @@ class AppRuntime:
                     self.voice.start()
         else:
             self.voice.settings = new_settings.voice  # type: ignore[attr-defined]
+            if isinstance(self.voice, DuplexVoiceEngine):
+                self.voice.app_settings = new_settings
 
         if old_icecast != new_settings.radio.icecast_url and self.ipc.connected:
             with contextlib.suppress(RuntimeError):
@@ -548,6 +567,7 @@ class AppRuntime:
         await self.ipc.stop()
         await self.voice.close()
         await self.tidal.close()
+        await self.doctrine.close()
         await self.llm.close()
         await self.economy.close()
         self.db.close()

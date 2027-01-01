@@ -296,6 +296,10 @@ class AppSettings(BaseModel):
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
     auto_follow: bool = True
     idle_channel: str = ""
+    npu_enabled: bool = False
+    npu_hub_url: str = "http://127.0.0.1:18095"
+    npu_timeout_s: float = Field(default=5.0, gt=0.0, le=60.0)
+    duplex_audit_tap_enabled: bool = False
     music: MusicSettings = Field(default_factory=MusicSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
     rag: RagSettings = Field(default_factory=RagSettings)
