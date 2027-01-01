@@ -1213,6 +1213,8 @@ class OcrIngestWorker:
                 (sha256, owner_key),
             ).fetchone()
             if existing and str(existing["status"]) != IngestStatus.FAILED.value:
+                if str(existing["status"]) != IngestStatus.REJECTED.value and not dest_path.is_file():
+                    _atomic_write_if_missing(dest_path, file_bytes)
                 return (
                     IngestUploadResponse(
                         ingest_job_id=int(existing["id"]),
