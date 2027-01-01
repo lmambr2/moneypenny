@@ -149,3 +149,72 @@ impl NativeOpus {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quiet_tone_pcm() -> Vec<u8> {
+        // 20 ms mono @ 48000 Hz = 960 i16 samples
+        let mut pcm = Vec::with_capacity(960 * 2);
+        for i in 0..960 {
+            // quiet non-zero tone: slow sine-ish pattern, no silence
+            let s = ((i * 7) % 977) as i16;
+            let s = if s == 0 { 1 } else { s };
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        pcm
+    }
+
+    #[test]
+    fn empty_packet_is_empty() {
+        let mut opus = NativeOpus::new(48000, 1).unwrap();
+        let res = opus.decode_voice(&[]).unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.reason, "empty");
+        assert!(res.pcm.is_empty());
+        assert_eq!(res.frames, 0);
+    }
+
+    #[test]
+    fn short_valid_packet_decodes_not_dtx() {
+        let mut opus = NativeOpus::new(48000, 1).unwrap();
+        opus.set_bitrate_bps(500).unwrap();
+        let pcm = quiet_tone_pcm();
+        let packet = opus.encode(&pcm).unwrap();
+        assert!(!packet.is_empty());
+        // Use the quiet tone packet if it happens to be short enough; otherwise
+        // fall back to the known 3-byte Opus silence packet.
+        let packet = if packet.len() <= OPUS_DTX_MAX_BYTES as usize {
+            packet
+        } else {
+            vec![0xF8u8, 0xFF, 0xFE]
+        };
+        let res = opus.decode_voice(&packet).unwrap();
+        assert!(res.ok, "packet len {} should decode", packet.len());
+        assert_eq!(res.reason, "");
+        assert!(!res.pcm.is_empty());
+        assert_eq!(res.frames, 1);
+    }
+
+    #[test]
+    fn eight_invalid_bytes_are_dtx() {
+        // 0xFF bytes fail decode under this decoder; len <= 12 -> dtx
+        let mut opus = NativeOpus::new(48000, 1).unwrap();
+        let packet = vec![0xFFu8; 8];
+        let res = opus.decode_voice(&packet).unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.reason, "dtx");
+    }
+
+    #[test]
+    fn twenty_invalid_bytes_are_corrupt() {
+        let mut opus = NativeOpus::new(48000, 1).unwrap();
+        let packet = vec![0xFFu8; 20];
+        let res = opus.decode_voice(&packet).unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.reason, "corrupt");
+    }
+}
+
+
