@@ -1298,3 +1298,40 @@ def test_vision_ocr_runner_mock_http_and_400_fallback(tmp_path: Path) -> None:
 
     _run(_go())
 
+
+def test_reupload_rewrites_missing_blob_for_live_job(tmp_path):
+    db_file = _make_db(tmp_path)
+    uploads = tmp_path / "uploads"
+    runner = _make_runner(
+        ScreenshotClassification(),
+        CommodityTerminalExtraction(terminal_name="T"),
+    )
+
+    async def _go():
+        worker = OcrIngestWorker(
+            db_path=db_file,
+            runner=runner,
+            dictionaries_provider=CanonicalDictionaries,
+        )
+        await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=uploads,
+        )
+        stored = next(uploads.iterdir())
+        stored.unlink()
+        again = await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=uploads,
+        )
+        return again, stored
+
+    again, stored = _run(_go())
+    assert again.deduplicated is True
+    assert stored.is_file()
+    assert stored.read_bytes() == _PNG_1X1

@@ -9,9 +9,14 @@ import pytest
 
 from moneypenny.config import RagSettings, RightsSettings, Secrets
 from moneypenny.db.store import Database
-from moneypenny.rag import DoctrineStore, FileDropWatcher, safe_doctrine_name
+from moneypenny.rag import DoctrineStore, FileDropWatcher, parse_frontmatter, safe_doctrine_name
 from moneypenny.rights import Identity, RightsEvaluator, Role
 from moneypenny.voice import WhisperServerClient, extract_wake_payload, voice_command_shape_ok
+
+
+def test_secret_classification_is_stored_as_classified() -> None:
+    parsed = parse_frontmatter("---\nclassification: secret\n---\n# Fleet\n\nBody.\n")
+    assert parsed.classification == "classified"
 
 
 @pytest.mark.asyncio
