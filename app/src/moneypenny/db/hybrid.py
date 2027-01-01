@@ -133,9 +133,11 @@ def sanitize_fts_query(query: str) -> str:
     tokens = _FTS_WORD_RE.findall(query)
     if not tokens:
         return ""
-    # Quote each token to prevent FTS5 operator injection (AND/OR/NOT/NEAR/:/*).
+    # Skip uppercase FTS operators before folding ordinary search terms.
     seen: list[str] = []
     for tok in tokens:
+        if tok in {"AND", "OR", "NOT", "NEAR"}:
+            continue
         low = tok.lower()
         if low not in seen:
             seen.append(low)
