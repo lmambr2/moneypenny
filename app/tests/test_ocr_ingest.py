@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -1335,3 +1336,40 @@ def test_reupload_rewrites_missing_blob_for_live_job(tmp_path):
     assert again.deduplicated is True
     assert stored.is_file()
     assert stored.read_bytes() == _PNG_1X1
+
+
+def test_stage2_model_is_sent_and_triage_off_skips_classify(tmp_path: Path) -> None:
+    img_path = tmp_path / "shot.png"
+    img_path.write_bytes(_PNG_1X1)
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ships": []}'}}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    runner = VisionOcrRunner(
+        VisionOcrConfig(
+            llm_base_url="http://127.0.0.1:11434/v1",
+            vision_model="stage1-model",
+            stage2_model="stage2-model",
+            triage_enabled=False,
+        ),
+        client=client,
+    )
+
+    async def _go() -> ScreenshotClassification:
+        try:
+            skipped = await runner.classify(img_path)
+            await runner.extract(img_path, ScreenshotKind.ASOP_HANGAR)
+            return skipped
+        finally:
+            await client.aclose()
+
+    skipped = asyncio.run(_go())
+    assert skipped.kind == ScreenshotKind.UNKNOWN
+    assert seen and seen[0]["model"] == "stage2-model"

@@ -420,6 +420,8 @@ class AppRuntime:
             enabled=llm.enabled,
             llm_base_url=vision_url,
             vision_model=vision_model,
+            stage2_model=(self.settings.vision_vlm_model or "").strip(),
+            triage_enabled=self.settings.vision_triage_enabled,
             llm_api_key=self.secrets.llm_api_key or None,
             uploads_dir=uploads_dir,
         )
@@ -445,9 +447,12 @@ class AppRuntime:
         return await self.voice.speak(text)
 
     def _build_voice_engine(self) -> VoiceEngine:
-        if self.settings.voice.mode == "duplex":
+        voice_settings = self.settings.voice
+        if self.settings.runtime_tier == "org_full" and voice_settings.mode != "off":
+            voice_settings = voice_settings.model_copy(update={"mode": "duplex"})
+        if voice_settings.mode == "duplex":
             return DuplexVoiceEngine(
-                self.settings.voice,
+                voice_settings,
                 self.ipc,
                 on_tool_call=self._on_duplex_tool_call,
                 on_transcript=self._on_voice_transcript_tap,
@@ -455,7 +460,7 @@ class AppRuntime:
                 stt_api_key=self.secrets.stt_api_key,
             )
         return CascadedVoiceEngine(
-            self.settings.voice,
+            voice_settings,
             self.ipc,
             self._on_voice_utterance,
             on_transcript=self._on_voice_transcript_tap,
@@ -493,9 +498,10 @@ class AppRuntime:
             getattr(new_settings, k) != getattr(prev_settings, k)
             for k in ("npu_enabled", "npu_hub_url", "npu_timeout_s", "duplex_audit_tap_enabled")
         )
+        tier_changed = new_settings.runtime_tier != prev_settings.runtime_tier
         if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys) or (
             isinstance(self.voice, DuplexVoiceEngine) and npu_voice_rebuild
-        ):
+        ) or tier_changed:
             old_voice = self.voice
             self.voice = self._build_voice_engine()
             with contextlib.suppress(RuntimeError):

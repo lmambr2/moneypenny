@@ -265,3 +265,74 @@ def test_systemd_units_and_deploy_script_flags() -> None:
     ).stdout
     assert "--with-hailo-hub" in help_out
     assert "--with-neuralsplice" in help_out
+
+
+def test_profile_catalog_is_the_domain_packs() -> None:
+    from moneypenny.config import profile_vision_routes
+
+    assert profile_vision_routes() == {
+        "star_citizen": ("commodity_terminal", "asop_terminal", "cargo_manifest"),
+        "valheim": (),
+        "dev_solo": ("terminal_error", "whiteboard", "receipt"),
+    }
+    assert validate_active_profiles(["star_citizen", "dev_solo"]) == [
+        "star_citizen",
+        "dev_solo",
+    ]
+    assert validate_active_profiles(["star_citizen", "valheim"]) == [
+        "star_citizen",
+        "valheim",
+    ]
+
+
+def test_org_full_save_selects_the_duplex_engine(tmp_path: Path) -> None:
+    from moneypenny.voice import DuplexVoiceEngine
+
+    runtime, client, csrf = _make_runtime_and_client(tmp_path)
+    try:
+        resp = client.post(
+            "/actions/settings/save",
+            headers={"X-CSRF-Token": csrf},
+            data={
+                "runtime_tier": "org_full",
+                "voice_mode": "cascaded",
+            },
+        )
+        assert resp.status_code == 200
+        assert "Settings saved" in resp.text
+        assert runtime.settings.runtime_tier == "org_full"
+        assert runtime.settings.voice.mode == "duplex"
+        assert isinstance(runtime.voice, DuplexVoiceEngine)
+        assert runtime.voice.settings.mode == "duplex"
+    finally:
+        stop = getattr(runtime.voice, "_stop", None)
+        if stop is not None:
+            stop.set()
+        task = getattr(runtime.voice, "_supervisor_task", None)
+        if task is not None:
+            task.cancel()
+        runtime.db.close()
+
+
+def test_vision_settings_reach_the_running_ocr_worker(tmp_path: Path) -> None:
+    runtime, client, csrf = _make_runtime_and_client(tmp_path)
+    try:
+        resp = client.post(
+            "/actions/settings/save",
+            headers={"X-CSRF-Token": csrf},
+            data={
+                "runtime_tier": "hybrid_npu",
+                "llm_vision_model": "llava",
+                "vision_vlm_model": "qwen3-vl-8b",
+                "vision_triage_enabled": "1",
+            },
+        )
+        assert resp.status_code == 200
+        assert "Settings saved" in resp.text
+        assert runtime.ocr_worker is not None
+        cfg = runtime.ocr_worker._runner._cfg
+        assert cfg.vision_model == "llava"
+        assert cfg.stage2_model == "qwen3-vl-8b"
+        assert cfg.triage_enabled is True
+    finally:
+        runtime.db.close()

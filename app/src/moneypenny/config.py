@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from moneypenny.profiles import PROFILE_REGISTRY
 
 
 def _read_secret(env_name: str, cred_name: str | None = None) -> str:
@@ -291,13 +293,12 @@ class ValheimSettings(BaseModel):
     strata_model: str = ""
 
 
-BUILTIN_PROFILES: tuple[str, ...] = ("star_citizen", "valheim", "dev_solo")
+def profile_vision_routes() -> dict[str, tuple[str, ...]]:
+    """Vision route labels owned by each built-in domain pack."""
+    return {name: tuple(profile.vision_routes) for name, profile in PROFILE_REGISTRY.items()}
 
-BUILTIN_PROFILE_VISION_ROUTES: dict[str, tuple[str, ...]] = {
-    "star_citizen": ("terminal_price", "commodity_kiosk", "refinery_terminal", "hangar_roster"),
-    "valheim": ("valheim_mod_list", "valheim_bepinex_log", "valheim_server_panel"),
-    "dev_solo": ("code_screenshot", "terminal_traceback"),
-}
+
+BUILTIN_PROFILES: tuple[str, ...] = tuple(PROFILE_REGISTRY)
 
 
 def validate_active_profiles(
@@ -306,11 +307,7 @@ def validate_active_profiles(
     vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
 ) -> list[str]:
     """Validate selected domain profiles and reject unknown names or duplicate OCR vision routes."""
-    routes_map = (
-        vision_routes_by_profile
-        if vision_routes_by_profile is not None
-        else BUILTIN_PROFILE_VISION_ROUTES
-    )
+    routes_map = vision_routes_by_profile if vision_routes_by_profile is not None else profile_vision_routes()
     cleaned = [str(p).strip() for p in active_profiles if str(p).strip()]
     unknown = [p for p in cleaned if p not in routes_map]
     if unknown:
@@ -360,6 +357,12 @@ class AppSettings(BaseModel):
     @classmethod
     def _validate_profiles(cls, value: list[str]) -> list[str]:
         return validate_active_profiles(value)
+
+    @model_validator(mode="after")
+    def _org_full_selects_duplex(self) -> AppSettings:
+        if self.runtime_tier == "org_full" and self.voice.mode != "off":
+            self.voice = self.voice.model_copy(update={"mode": "duplex"})
+        return self
 
 
 @dataclass(frozen=True, slots=True)
