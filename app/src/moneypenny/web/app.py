@@ -463,7 +463,7 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
 
     @app.post("/login", response_class=HTMLResponse)
     async def login_submit(request: Request, username: str = Form(...), password: str = Form(...)) -> Response:
-        user = runtime.db.authenticate_user(username, password)
+        user = await asyncio.to_thread(runtime.db.authenticate_user, username, password)
         if not user:
             return _TEMPLATES.TemplateResponse(
                 request,
