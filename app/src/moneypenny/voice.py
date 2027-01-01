@@ -20,7 +20,6 @@ import logging
 import math
 import os
 import re
-import shlex
 import ssl
 import struct
 import time
@@ -771,7 +770,8 @@ class DuplexVoiceEngine:
         audio = bytes(buf.pcm)
         buf.pcm.clear()
         buf.in_speech = False
-        self.vad.reset_speaker(speaker_id)
+        # Do not reset self.vad. Barge-in and this buffer share that detector, and
+        # a max-length flush mid-utterance would clear Silero state on the next frame.
         if len(audio) < 6400:  # < 200 ms
             return
         task = asyncio.create_task(self._audit_tap(speaker_id, audio), name=f"duplex-audit-{speaker_id}")
@@ -781,9 +781,10 @@ class DuplexVoiceEngine:
     async def _audit_tap(self, speaker_id: int, pcm_16k: bytes) -> None:
         """Non-blocking finalized RX PCM tee to `WhisperServerClient`.
 
-        Feeds `OpsScribe` AARs (`on_transcript`) and async `BrainDisposer` tool calls
-        (`on_tool_call`). Swallows `httpx.HTTPError` and timeouts so `<200 ms` barge-in
-        and duplex audio streaming never stall during Hailo/STT outages.
+        Feeds `OpsScribe` AARs (`on_transcript`) only. Tool calls stay on the duplex
+        socket `tool_call` path, which returns `tool_result` to the model. Dispatching
+        from both paths runs `BrainDisposer` twice. Swallows `httpx.HTTPError` and
+        timeouts so `<200 ms` barge-in and duplex audio streaming never stall.
         """
         if not self._is_audit_tap_enabled() or not pcm_16k:
             return
@@ -809,23 +810,6 @@ class DuplexVoiceEngine:
                 await self.on_transcript(speaker_id, transcript)
             except Exception as exc:
                 log.debug("Duplex audit on_transcript error for speaker %d: %s", speaker_id, exc)
-
-        if self.on_tool_call is not None:
-            payload = extract_wake_payload(transcript, self.settings.wake_words)
-            if payload is not None:
-                accepted, det_cmd = voice_command_shape_ok(payload, self.settings.user_aliases)
-                if accepted and det_cmd and det_cmd.startswith("!"):
-                    try:
-                        tokens = shlex.split(det_cmd[1:])
-                    except ValueError:
-                        tokens = det_cmd[1:].split()
-                    if tokens:
-                        tool_name = tokens[0]
-                        raw_args = " ".join(tokens[1:])
-                        try:
-                            await self.on_tool_call(speaker_id, tool_name, raw_args)
-                        except Exception as exc:
-                            log.debug("Duplex audit on_tool_call error for speaker %d: %s", speaker_id, exc)
 
     def start(self) -> None:
         if self._supervisor_task is None or self._supervisor_task.done():
@@ -931,7 +915,7 @@ class DuplexVoiceEngine:
                     self._active_utterance = 0
                 self._bot_speaking = False
                 await self.ipc.set_duck(False)
-            elif etype == "transcript" and self.on_transcript is not None:
+            elif etype == "transcript" and self.on_transcript is not None and not self._is_audit_tap_enabled():
                 spk = int(ev.get("speaker_id", 0))
                 txt = str(ev.get("text") or "").strip()
                 if txt:

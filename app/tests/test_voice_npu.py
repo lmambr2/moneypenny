@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 
@@ -10,7 +11,7 @@ import httpx
 import pytest
 
 from moneypenny.config import AppSettings, VoiceSettings
-from moneypenny.voice import CascadedVoiceEngine, DuplexVoiceEngine, WhisperServerClient
+from moneypenny.voice import CascadedVoiceEngine, DuplexVoiceEngine, WhisperServerClient, _SpeakerBuffer
 
 
 class _FakeIpc:
@@ -47,6 +48,31 @@ def _loud_pcm(duration_s: float = 0.6, sample_rate: int = 16000) -> bytes:
     """Return loud int16 PCM (~8192 amplitude, well above RMS VAD threshold 500)."""
     sample_count = int(duration_s * sample_rate)
     return b"\x00\x20" * sample_count
+
+
+class _ScriptedWs:
+    """One duplex socket that yields scripted frames, then ends the pump."""
+
+    def __init__(self, messages: list[tuple[int, bytes]]) -> None:
+        self._messages = list(messages)
+        self.sent: list[dict[str, Any]] = []
+
+    async def recv_message(self) -> tuple[int, bytes] | None:
+        if not self._messages:
+            return None
+        return self._messages.pop(0)
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        self.sent.append(payload)
+
+
+async def _drain_audit(engine: DuplexVoiceEngine, *, timeout: float = 1.0) -> None:
+    pending = list(engine._audit_tasks)
+    if not pending:
+        return
+    _done, still = await asyncio.wait(pending, timeout=timeout)
+    assert not still, "audit tap task did not finish"
+    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -118,7 +144,7 @@ async def test_duplex_audit_tap_disabled_by_default() -> None:
     try:
         await duplex.push_rx_pcm(7, False, _loud_pcm(0.6))
         await duplex.push_rx_pcm(7, True, b"")
-        await asyncio.sleep(0.05)
+        await _drain_audit(duplex)
         assert calls == 0
         assert duplex.diagnostics()["audit_tap_enabled"] is False
     finally:
@@ -127,14 +153,14 @@ async def test_duplex_audit_tap_disabled_by_default() -> None:
 
 
 @pytest.mark.asyncio
-async def test_duplex_audit_tap_fires_async_for_ops_scribe_and_tool_calls() -> None:
+async def test_duplex_audit_tap_scribes_transcripts_without_dispatching_tools() -> None:
     ipc = _FakeIpc()
     transcripts: list[tuple[int, str]] = []
     tool_calls: list[tuple[int, str, str]] = []
     responses = iter(
         [
             "Moneypenny, play synthwave classics",
-            "Moneypenny, play",  # bare play MUST be rejected from tool dispatch
+            "Moneypenny, play",
         ]
     )
 
@@ -168,21 +194,20 @@ async def test_duplex_audit_tap_fires_async_for_ops_scribe_and_tool_calls() -> N
         audit_stt=stt,
     )
     try:
-        # First finalized utterance via DTX triggers OpsScribe tap + BrainDisposer tool call
+        # Finalized RX PCM is scribed. Tool dispatch stays on the duplex socket.
         await duplex.push_rx_pcm(12, False, _loud_pcm(0.6))
         await duplex.push_rx_pcm(12, True, b"")
-        await asyncio.sleep(0.05)
+        await _drain_audit(duplex)
 
-        # Second utterance ("Moneypenny, play") still logs transcript for AAR, never dispatches bare play
         await duplex.push_rx_pcm(12, False, _loud_pcm(0.6))
         await duplex.push_rx_pcm(12, True, b"")
-        await asyncio.sleep(0.05)
+        await _drain_audit(duplex)
 
         assert transcripts == [
             (12, "Moneypenny, play synthwave classics"),
             (12, "Moneypenny, play"),
         ]
-        assert tool_calls == [(12, "play", "synthwave classics")]
+        assert tool_calls == []
         assert duplex.diagnostics()["audit_tap_enabled"] is True
     finally:
         await duplex.close()
@@ -239,8 +264,8 @@ async def test_duplex_audit_tap_survives_hailo_outage_without_blocking_barge_in(
         assert ipc.flushed == 1
         assert duplex._bot_speaking is False
 
-        # Wait for the hanging audit tap to hit npu_timeout_s and fail open
-        await asyncio.sleep(0.12)
+        # The hung tap must fail open. Wait on the task, not a fixed sleep.
+        await _drain_audit(duplex)
         assert not duplex._audit_tasks
         assert transcripts == []
         assert tool_calls == []
@@ -260,6 +285,93 @@ async def test_duplex_audit_tap_survives_hailo_outage_without_blocking_barge_in(
     finally:
         await duplex.close()
         await stt.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_tap_does_not_double_scribe_or_dispatch_with_the_socket() -> None:
+    """The socket already runs tool_call and emits the user transcript.
+
+    With the tap on, Whisper still scribes the RX PCM, but that same utterance
+    must not dispatch BrainDisposer a second time or append a second AAR line.
+    """
+    ipc = _FakeIpc()
+    transcripts: list[tuple[int, str]] = []
+    tool_calls: list[tuple[int, str, str]] = []
+
+    async def on_transcript(spk: int, text: str) -> None:
+        transcripts.append((spk, text))
+
+    async def on_tool(spk: int, name: str, args: str) -> str:
+        tool_calls.append((spk, name, args))
+        return "ok"
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": "Moneypenny, skip this"})
+
+    stt = WhisperServerClient("http://127.0.0.1:18095/v1/audio/transcriptions", timeout=1.0)
+    await stt._client.aclose()
+    stt._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    app_cfg = AppSettings(duplex_audit_tap_enabled=True, npu_enabled=True, npu_hub_url="http://127.0.0.1:18095")
+    duplex = DuplexVoiceEngine(
+        VoiceSettings(mode="duplex", duplex_ws_url=""),
+        ipc,  # type: ignore[arg-type]
+        on_tool_call=on_tool,
+        on_transcript=on_transcript,
+        app_settings=app_cfg,
+        audit_stt=stt,
+    )
+    try:
+        await duplex.push_rx_pcm(12, False, _loud_pcm(0.6))
+        await duplex.push_rx_pcm(12, True, b"")
+        await _drain_audit(duplex)
+
+        ws = _ScriptedWs(
+            [
+                (
+                    0x1,
+                    json.dumps({"type": "transcript", "speaker_id": 12, "text": "skip this please"}).encode(),
+                ),
+                (
+                    0x1,
+                    json.dumps(
+                        {
+                            "type": "tool_call",
+                            "speaker_id": 12,
+                            "call_id": "c1",
+                            "name": "skip",
+                            "args": "this",
+                        }
+                    ).encode(),
+                ),
+            ]
+        )
+        await duplex._ws_rx_pump(ws)
+
+        assert transcripts == [(12, "Moneypenny, skip this")]
+        assert tool_calls == [(12, "skip", "this")]
+        assert ws.sent == [{"type": "tool_result", "call_id": "c1", "output": "ok"}]
+    finally:
+        await duplex.close()
+        await stt.close()
+
+
+def test_audit_flush_does_not_reset_barge_in_detector() -> None:
+    ipc = _FakeIpc()
+    duplex = DuplexVoiceEngine(
+        VoiceSettings(mode="duplex", duplex_ws_url=""),
+        ipc,  # type: ignore[arg-type]
+        app_settings=AppSettings(duplex_audit_tap_enabled=True),
+    )
+    kept = (object(), object())
+    duplex.vad._last_decision[5] = True
+    duplex.vad._states[5] = kept  # type: ignore[assignment]
+    buf = _SpeakerBuffer()
+    buf.in_speech = True
+    buf.pcm.extend(_loud_pcm(0.1))
+    duplex._schedule_audit_tap(5, buf)
+    assert duplex.vad._last_decision.get(5) is True
+    assert duplex.vad._states.get(5) is kept
 
 
 def test_duplex_audit_tap_resolves_hailo_hub_url_when_npu_enabled() -> None:
