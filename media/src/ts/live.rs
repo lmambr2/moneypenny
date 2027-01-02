@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 use tsclient_rs::{self, Client, ClientOptions, EventMap};
 
+use crate::sync_lock::PoisonTolerant;
+
 use crate::ts::query::QueryClient;
 use crate::ts::{
     CODEC_OPUS_MUSIC, OpusPacket, PresenceClient, Result, Target, TsError, TsEvent, TsSession,
@@ -237,7 +239,7 @@ impl LiveSession {
             let self_cid = Arc::clone(&self.channel_id);
             let whisper_target = Arc::clone(&self.whisper_target);
             client.on_disconnected(Arc::new(move |ev| {
-                *whisper_target.lock().expect("whisper") = None;
+                *whisper_target.lock_or_recover() = None;
                 clear_connection_atomics(&session_connected, &self_clid, &self_cid);
                 let reason = format!("{ev:?}");
                 let _ = tx.send(TsEvent::Disconnected { reason });
@@ -276,7 +278,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
-        *self.whisper_target.lock().expect("whisper") = None;
+        *self.whisper_target.lock_or_recover() = None;
         clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
         self.connect().await
     }
@@ -286,7 +288,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
-        *self.whisper_target.lock().expect("whisper") = None;
+        *self.whisper_target.lock_or_recover() = None;
         clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
     }
 
@@ -904,7 +906,7 @@ impl TsSession for LiveSession {
 
     async fn send_opus(&self, pkt: OpusPacket) -> Result<()> {
         let client = self.client_arc().await.ok_or(TsError::NotConnected)?;
-        let whisper = self.whisper_target.lock().expect("whisper").clone();
+        let whisper = self.whisper_target.lock_or_recover().clone();
         if let Some(target) = whisper {
             client.send_voice_whisper(pkt.data, voice_codec(pkt.codec), &target);
         } else {
@@ -918,7 +920,7 @@ impl TsSession for LiveSession {
         let Some(client) = client else {
             return Err(TsError::NotConnected);
         };
-        let whisper = self.whisper_target.lock().expect("whisper").clone();
+        let whisper = self.whisper_target.lock_or_recover().clone();
         if let Some(target) = whisper {
             client.send_voice_whisper(pkt.data, voice_codec(pkt.codec), &target);
         } else {
@@ -983,11 +985,11 @@ impl LiveSession {
             }
         });
         let prev = {
-            let mut slot = self.whisper_target.lock().expect("whisper");
+            let mut slot = self.whisper_target.lock_or_recover();
             std::mem::replace(&mut *slot, converted)
         };
         if let Some(prev_target) = prev
-            && self.whisper_target.lock().expect("whisper").is_none()
+            && self.whisper_target.lock_or_recover().is_none()
             && let Some(c) = self.client_arc().await
         {
             c.send_voice_whisper(

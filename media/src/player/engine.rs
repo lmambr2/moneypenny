@@ -23,6 +23,7 @@ use crate::player::ffmpeg::{
     stall_action_for_url,
 };
 use crate::player::url_guard::{is_configured_librespot_url, resolve_safe_playback_url_async};
+use crate::sync_lock::PoisonTolerant;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlaybackSnapshot {
@@ -205,7 +206,7 @@ impl MediaEngine {
             };
 
             {
-                let mut active = engine.active.lock().expect("active lock");
+                let mut active = engine.active.lock_or_recover();
                 if engine.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
@@ -244,13 +245,13 @@ impl MediaEngine {
 
     fn stop_music_only(&self, _reason: &str, crossfade_frames: usize) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let prev = self.active.lock().expect("active lock").take();
+        let prev = self.active.lock_or_recover().take();
         if let Some(job) = prev {
             let _ = job.stop_tx.send(true);
         }
         self.paused.store(false, Ordering::SeqCst);
         self.elapsed_ms.store(0, Ordering::SeqCst);
-        let mut mixer = self.mixer.lock().expect("mixer lock");
+        let mut mixer = self.mixer.lock_or_recover();
         if crossfade_frames > 0 {
             mixer.begin_crossfade(crossfade_frames);
         } else {
@@ -259,29 +260,26 @@ impl MediaEngine {
     }
 
     pub fn pause(&self) -> bool {
-        let has_active = self.active.lock().expect("active lock").is_some();
+        let has_active = self.active.lock_or_recover().is_some();
         if has_active {
             self.paused.store(true, Ordering::SeqCst);
-            self.mixer.lock().expect("mixer lock").set_music_paused(true);
+            self.mixer.lock_or_recover().set_music_paused(true);
         }
         has_active
     }
 
     pub fn resume(&self) -> bool {
-        let has_active = self.active.lock().expect("active lock").is_some();
+        let has_active = self.active.lock_or_recover().is_some();
         if has_active {
             self.paused.store(false, Ordering::SeqCst);
-            self.mixer
-                .lock()
-                .expect("mixer lock")
-                .set_music_paused(false);
+            self.mixer.lock_or_recover().set_music_paused(false);
         }
         has_active
     }
 
     pub fn seek(self: &Arc<Self>, seconds: f64) -> Result<(), String> {
         let current = {
-            let active = self.active.lock().expect("active lock");
+            let active = self.active.lock_or_recover();
             active
                 .as_ref()
                 .map(|j| (j.track_id.clone(), j.source.clone(), j.audio_filter.clone()))
@@ -294,7 +292,7 @@ impl MediaEngine {
 
     /// Start or stop an Icecast Ogg/Opus output stream fed from the master 48 kHz PCM tee.
     pub fn set_icecast(self: &Arc<Self>, url: Option<String>) -> Result<(), String> {
-        if let Some(prev) = self.icecast_stop.lock().expect("icecast lock").take() {
+        if let Some(prev) = self.icecast_stop.lock_or_recover().take() {
             let _ = prev.send(true);
         }
         let Some(raw_url) = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
@@ -305,7 +303,7 @@ impl MediaEngine {
             return Err("Icecast URL must use icecast://, http://, or https://".into());
         }
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        *self.icecast_stop.lock().expect("icecast lock") = Some(stop_tx);
+        *self.icecast_stop.lock_or_recover() = Some(stop_tx);
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             let mut rx = engine.subscribe_pcm_tee();
@@ -377,11 +375,11 @@ impl MediaEngine {
     }
 
     pub fn set_volume(&self, pct: f64) {
-        self.mixer.lock().expect("mixer lock").set_music_volume(pct);
+        self.mixer.lock_or_recover().set_music_volume(pct);
     }
 
     pub fn set_duck(&self, active: bool, duck_pct: Option<f64>) {
-        let mut m = self.mixer.lock().expect("mixer lock");
+        let mut m = self.mixer.lock_or_recover();
         if let Some(pct) = duck_pct {
             m.set_duck_volume(pct);
         }
@@ -396,33 +394,31 @@ impl MediaEngine {
         pcm: &[u8],
     ) -> Result<usize, String> {
         self.mixer
-            .lock()
-            .expect("mixer lock")
+            .lock_or_recover()
             .push_voice_pcm(utterance_id, sample_rate, channels, pcm)
             .map_err(|e| e.to_string())
     }
 
     pub fn finish_voice_utterance(&self, utterance_id: u32) {
         self.mixer
-            .lock()
-            .expect("mixer lock")
+            .lock_or_recover()
             .finish_voice_utterance(utterance_id);
     }
 
     pub fn flush_voice(&self) {
-        self.mixer.lock().expect("mixer lock").flush_voice();
+        self.mixer.lock_or_recover().flush_voice();
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let (playing, track_id, source) = {
-            let active = self.active.lock().expect("active lock");
+            let active = self.active.lock_or_recover();
             match active.as_ref() {
                 Some(j) => (true, Some(j.track_id.clone()), Some(j.source.clone())),
                 None => (false, None, None),
             }
         };
         let (volume, duck_volume, stats): (f64, f64, MixerStats) = {
-            let m = self.mixer.lock().expect("mixer lock");
+            let m = self.mixer.lock_or_recover();
             (m.music_volume(), m.duck_volume(), m.stats())
         };
         PlaybackSnapshot {
@@ -573,7 +569,7 @@ impl MediaEngine {
                 }
             }
 
-            let has_cap = self.mixer.lock().expect("mixer lock").bus_a_has_capacity();
+            let has_cap = self.mixer.lock_or_recover().bus_a_has_capacity();
             if !has_cap {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(10)) => continue,
@@ -590,7 +586,7 @@ impl MediaEngine {
                 Ok(Ok(0)) => {
                     if filled > 0 {
                         buf[filled..PCM_FRAME_BYTES].fill(0);
-                        self.mixer.lock().expect("mixer lock").push_music_frame(&buf);
+                        self.mixer.lock_or_recover().push_music_frame(&buf);
                         break Ok("eof");
                     }
                     if !has_decoded && !*stop_rx.borrow() {
@@ -619,7 +615,7 @@ impl MediaEngine {
                     empty_attempts = 0;
                     if filled == PCM_FRAME_BYTES {
                         has_decoded = true;
-                        self.mixer.lock().expect("mixer lock").push_music_frame(&buf);
+                        self.mixer.lock_or_recover().push_music_frame(&buf);
                         self.elapsed_ms.fetch_add(20, Ordering::Relaxed);
                         filled = 0;
                     }
@@ -655,7 +651,7 @@ impl MediaEngine {
     }
 
     fn finish_job(&self, generation: u64, track_id: &str, outcome: Result<&'static str, String>) {
-        let mut active = self.active.lock().expect("active lock");
+        let mut active = self.active.lock_or_recover();
         let is_current = active.as_ref().is_some_and(|j| j.generation == generation);
         if is_current {
             *active = None;
