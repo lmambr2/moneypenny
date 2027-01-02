@@ -21,15 +21,15 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
 from moneypenny.config import MusicSettings
 
-if TYPE_CHECKING:
-    from moneypenny.music import Track
+# music.Track is constructed inside _music(). A module-level import here cycles with music.py.
+Track = Any
 
 log = logging.getLogger(__name__)
 

@@ -197,7 +197,7 @@ async def test_tidal_session_file_formats_0600_and_secret_masking(
         ),
         encoding="utf-8",
     )
-    bridge = TidalSessionManager(sfile, get_music_settings=lambda: MusicSettings())
+    bridge = TidalSessionManager(sfile, get_music_settings=MusicSettings)
     diag = await bridge.check_status_live()
     assert diag["logged_in"] is True
     assert diag["native_logged_in"] is True
@@ -223,7 +223,7 @@ async def test_tidal_session_file_formats_0600_and_secret_masking(
         ),
         encoding="utf-8",
     )
-    bridge2 = TidalSessionManager(sfile2, get_music_settings=lambda: MusicSettings())
+    bridge2 = TidalSessionManager(sfile2, get_music_settings=MusicSettings)
     diag2 = await bridge2.check_status_live()
     assert diag2["logged_in"] is True
     assert "SECRET_ACCESS_TOKEN_NESTED" not in json.dumps(diag2)
