@@ -10,8 +10,6 @@
 #   ./deploy/deploy-server.sh --install-units    # overwrite ~/.config/systemd/user/moneypenny-*.service templates
 #   ./deploy/deploy-server.sh --with-native-stt    # also build/install native moneypenny-whisper.service
 #   ./deploy/deploy-server.sh --with-quadlet-stt   # also build/install Podman whisper-server Quadlet (alias: --build-stt)
-#   ./deploy/deploy-server.sh --with-native-duplex # also install native moneypenny-duplex.service
-#   ./deploy/deploy-server.sh --with-quadlet-duplex # also build/install Podman duplex-s2s Quadlet
 #   ./deploy/deploy-server.sh --with-hailo-hub     # also install optional hailo-usb-hub.service
 #   ./deploy/deploy-server.sh --with-neuralsplice  # also install optional neuralsplice.service
 #   ./deploy/deploy-server.sh --verify             # post-deploy assertions only
@@ -29,8 +27,6 @@ APP_ONLY=0
 INSTALL_UNITS=0
 WITH_NATIVE_STT=0
 WITH_QUADLET_STT=0
-WITH_NATIVE_DUPLEX=0
-WITH_QUADLET_DUPLEX=0
 WITH_HAILO_HUB=0
 WITH_NEURALSPLICE=0
 
@@ -42,8 +38,6 @@ while [[ $# -gt 0 ]]; do
     --install-units) INSTALL_UNITS=1 ;;
     --with-native-stt) WITH_NATIVE_STT=1 ;;
     --with-quadlet-stt|--build-stt) WITH_QUADLET_STT=1 ;;
-    --with-native-duplex) WITH_NATIVE_DUPLEX=1 ;;
-    --with-quadlet-duplex) WITH_QUADLET_DUPLEX=1 ;;
     --with-hailo-hub) WITH_HAILO_HUB=1 ;;
     --with-neuralsplice) WITH_NEURALSPLICE=1 ;;
     -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -54,10 +48,6 @@ done
 
 if [[ $WITH_NATIVE_STT -eq 1 && $WITH_QUADLET_STT -eq 1 ]]; then
   echo "deploy: choose either --with-native-stt or --with-quadlet-stt, not both" >&2
-  exit 1
-fi
-if [[ $WITH_NATIVE_DUPLEX -eq 1 && $WITH_QUADLET_DUPLEX -eq 1 ]]; then
-  echo "deploy: choose either --with-native-duplex or --with-quadlet-duplex, not both" >&2
   exit 1
 fi
 
@@ -142,7 +132,7 @@ verify() {
     fail=1
   fi
 
-  # 3. External/resident STT or Duplex S2S check
+  # 3. Resident STT check
   if [[ "$health" == *'"voice_mode":"cascaded"'* ]]; then
     local stt_url="${STT_HEALTH_URL:-http://127.0.0.1:9000/health}"
     local stt
@@ -151,16 +141,6 @@ verify() {
       ok "STT endpoint healthy ($stt_url)"
     else
       warn "STT endpoint did not answer on $stt_url (check Docker/systemd STT or voice.whisper_url)"
-      fail=1
-    fi
-  elif [[ "$health" == *'"voice_mode":"duplex"'* ]]; then
-    local duplex_url="${DUPLEX_HEALTH_URL:-http://127.0.0.1:8999/health}"
-    local dup
-    dup="$(run_target "curl -fsS --max-time 5 $(printf '%q' "$duplex_url")")" || true
-    if [[ -n "$dup" ]]; then
-      ok "Duplex S2S endpoint healthy ($duplex_url)"
-    else
-      warn "Duplex S2S endpoint did not answer on $duplex_url (check duplex-s2s container or moneypenny-duplex.service)"
       fail=1
     fi
   else
@@ -209,18 +189,6 @@ elif [[ $WITH_QUADLET_STT -eq 1 ]]; then
     systemctl --user restart whisper-server.service"
 fi
 
-if [[ $WITH_NATIVE_DUPLEX -eq 1 ]]; then
-  echo "==> Installing native moneypenny-duplex.service"
-  install_unit "moneypenny-duplex.service"
-  run_target "systemctl --user daemon-reload && systemctl --user enable moneypenny-duplex.service && systemctl --user restart moneypenny-duplex.service"
-elif [[ $WITH_QUADLET_DUPLEX -eq 1 ]]; then
-  echo "==> Building & installing Podman duplex-s2s Quadlet"
-  run_target "podman build -t localhost/moneypenny-duplex-s2s:latest -f deploy/quadlets/duplex-s2s.Containerfile . && \
-    mkdir -p ~/.config/containers/systemd && \
-    cp deploy/quadlets/duplex-s2s.container ~/.config/containers/systemd/ && \
-    systemctl --user daemon-reload && \
-    systemctl --user restart duplex-s2s.service"
-fi
 
 if [[ $WITH_HAILO_HUB -eq 1 ]]; then
   echo "==> Installing optional hailo-usb-hub.service"

@@ -80,7 +80,6 @@
           <label>Vision Minimum Confidence (0-1)</label>
           <input name="vision_min_confidence" type="number" min="0" max="1" step="0.01" value="{{ cfg.vision_min_confidence }}">
         </div>
-        <label class="row"><input type="checkbox" name="duplex_audit_tap_enabled" {{ 'checked' if cfg.duplex_audit_tap_enabled else '' }} style="width:auto"> Duplex Audit Tap</label>
       </div>
 
       <h3>LLM, Vision &amp; Embeddings</h3>
@@ -149,7 +148,7 @@
         <div>
           <label>Voice Pipeline Mode</label>
           <select name="voice_mode">
-            {% for opt in ['off', 'cascaded', 'duplex'] %}
+            {% for opt in ['off', 'cascaded'] %}
             <option value="{{ opt }}" {{ 'selected' if cfg.voice.mode == opt else '' }}>{{ opt }}</option>
             {% endfor %}
           </select>
@@ -161,10 +160,6 @@
         <div>
           <label>STT Model (optional, OpenAI /v1)</label>
           <input name="voice_whisper_model" value="{{ cfg.voice.whisper_model }}" placeholder="whisper-1">
-        </div>
-        <div>
-          <label>Duplex WebSocket URL</label>
-          <input name="voice_duplex_ws_url" value="{{ cfg.voice.duplex_ws_url }}">
         </div>
         <div>
           <label>Voice Duck Volume (%)</label>

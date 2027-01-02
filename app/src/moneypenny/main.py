@@ -93,26 +93,6 @@ def _cmd_reindex(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_serve_duplex(args: argparse.Namespace) -> int:
-    from moneypenny.duplex_server import DuplexServer, DuplexServerConfig
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
-    cfg = DuplexServerConfig.from_env(host=args.host, port=args.port)
-    server = DuplexServer(cfg)
-
-    async def _run() -> None:
-        try:
-            await server.serve_forever()
-        finally:
-            await server.close()
-
-    asyncio.run(_run())
-    return 0
-
-
 def _cmd_tidal_login(args: argparse.Namespace) -> int:
     from moneypenny.music import TidalSessionManager
 
@@ -157,11 +137,6 @@ def cli(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=3000, help="Bind port (default 3000)")
     p_serve.add_argument("--log-level", default="info")
     p_serve.set_defaults(func=_cmd_serve)
-
-    p_dup = sub.add_parser("serve-duplex", help="Run the local full-duplex S2S WebSocket server")
-    p_dup.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
-    p_dup.add_argument("--port", type=int, default=8999, help="Bind port (default 8999)")
-    p_dup.set_defaults(func=_cmd_serve_duplex)
 
     p_mig = sub.add_parser("migrate-v1", help="Non-destructively migrate v1 moneypenny.db + config.json")
     p_mig.add_argument("--from-db", required=True, help="Path to v1 moneypenny.db")

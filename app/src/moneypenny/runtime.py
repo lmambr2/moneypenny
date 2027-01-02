@@ -71,7 +71,6 @@ from moneypenny.tidal import is_tidal_url_or_ref
 from moneypenny.valheim import ValheimModService
 from moneypenny.voice import (
     CascadedVoiceEngine,
-    DuplexVoiceEngine,
     VoiceEngine,
     voice_command_shape_ok,
 )
@@ -453,21 +452,8 @@ class AppRuntime:
         return await self.voice.speak(text)
 
     def _build_voice_engine(self) -> VoiceEngine:
-        voice_settings = self.settings.voice
-        if self.settings.runtime_tier == "org_full" and voice_settings.mode != "off":
-            voice_settings = voice_settings.model_copy(update={"mode": "duplex"})
-        if voice_settings.mode == "duplex":
-            return DuplexVoiceEngine(
-                voice_settings,
-                self.ipc,
-                on_tool_call=self._on_duplex_tool_call,
-                on_transcript=self._on_voice_transcript_tap,
-                on_sidecar=self._on_duplex_sidecar,
-                app_settings=self.settings,
-                stt_api_key=self.secrets.stt_api_key,
-            )
         return CascadedVoiceEngine(
-            voice_settings,
+            self.settings.voice,
             self.ipc,
             self._on_voice_utterance,
             on_transcript=self._on_voice_transcript_tap,
@@ -502,7 +488,6 @@ class AppRuntime:
 
     def reload_settings(self, new_settings: AppSettings) -> int:
         old_icecast = self.settings.radio.icecast_url
-        prev_settings = self.settings
         prev_voice = self.settings.voice
         version = self.db.save_settings(new_settings)
         self.settings = new_settings
@@ -526,29 +511,15 @@ class AppRuntime:
             "whisper_model",
             "piper_model_path",
             "silero_vad_path",
-            "duplex_ws_url",
-            "duplex_parallel_stt",
-            "kws_model_dir",
             "vad_threshold",
         )
-        npu_voice_rebuild = any(
-            getattr(new_settings, k) != getattr(prev_settings, k)
-            for k in ("npu_enabled", "npu_hub_url", "npu_timeout_s", "duplex_audit_tap_enabled")
-        )
-        tier_changed = new_settings.runtime_tier != prev_settings.runtime_tier
-        if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys) or (
-            isinstance(self.voice, DuplexVoiceEngine) and npu_voice_rebuild
-        ) or tier_changed:
+        if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys):
             old_voice = self.voice
             self.voice = self._build_voice_engine()
             with contextlib.suppress(RuntimeError):
                 asyncio.get_running_loop().create_task(old_voice.close())
-                if isinstance(self.voice, DuplexVoiceEngine):
-                    self.voice.start()
         else:
             self.voice.settings = new_settings.voice  # type: ignore[attr-defined]
-            if isinstance(self.voice, DuplexVoiceEngine):
-                self.voice.app_settings = new_settings
 
         if old_icecast != new_settings.radio.icecast_url and self.ipc.connected:
             with contextlib.suppress(RuntimeError):
@@ -574,8 +545,6 @@ class AppRuntime:
         # Attach to media before the library scan so a restart keeps the song
         # that is already decoding and can claim it before the scan finishes.
         self.ipc.start()
-        if isinstance(self.voice, DuplexVoiceEngine):
-            self.voice.start()
         await asyncio.to_thread(self.library.scan)
         await asyncio.to_thread(self.library.sync_tags_to_db, self.db)
         self._library_ready = True
@@ -1185,15 +1154,6 @@ class AppRuntime:
         self.ops_scribe.record_voice(callsign or f"Speaker#{speaker_id}", transcript)
         self._schedule_hud_sync()
 
-    async def _on_duplex_tool_call(self, speaker_id: int, tool_name: str, raw_args: str) -> str:
-        ident = await self._resolve_speaker_identity(speaker_id)
-        res = await self.disposer.dispose_tool_call(tool_name, raw_args, ident)
-        self.events.publish(
-            "activity",
-            {"kind": "duplex_tool", "msg": f"{ident.name} (duplex): {tool_name} {raw_args} -> {res.reply[:120]}"},
-        )
-        return res.reply
-
     async def _on_voice_utterance(self, speaker_id: int, payload: str) -> str | None:
         accepted, det_cmd = voice_command_shape_ok(payload, self.settings.voice.user_aliases)
         if not accepted:
@@ -1225,30 +1185,6 @@ class AppRuntime:
         )
         await self.ipc.send_chat(res.reply, target="channel")
         return res.reply
-
-    async def _on_duplex_sidecar(self, speaker_id: int, payload: str, det_cmd: str | None) -> str | None:
-        """Whisper sidecar: DJ commands and doctrine answers, spoken by the duplex model."""
-        ident = await self._resolve_speaker_identity(speaker_id)
-        if det_cmd is None:
-            det_cmd = self.skills.match_voice_utterance(payload)
-        if det_cmd is None:
-            allowed, reason = self.rights.check_command("ask", ident)
-            if not allowed:
-                return reason
-            parts: list[str] = []
-            async for delta in self._stream_ai_turn(payload, ident, analyst=False):
-                parts.append(delta)
-            reply = "".join(parts).strip()
-        else:
-            res = await self.router.dispatch_text(det_cmd, ident)
-            reply = "" if res is None else res.reply
-        if not reply:
-            return None
-        self.events.publish(
-            "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {reply[:120]}"}
-        )
-        await self.ipc.send_chat(reply, target="channel")
-        return reply
 
     # ── Deterministic Command Handlers ───────────────────────────────────────
 
@@ -2984,11 +2920,13 @@ class AppRuntime:
 
     async def _cmd_voice(self, cmd: ParsedCommand, _ident: Identity) -> CommandResult:
         if cmd.args and cmd.args[0].lower() in ("off", "cascaded", "duplex"):
-            mode = cmd.args[0].lower()
+            requested = cmd.args[0].lower()
+            mode = "cascaded" if requested == "duplex" else requested
             updated = self.settings.model_copy(deep=True)
             updated.voice.mode = mode  # type: ignore[assignment]
             self.reload_settings(updated)
-            return CommandResult(True, f"Voice mode set to `{mode}`.")
+            note = " Duplex is retired; using cascaded." if requested == "duplex" else ""
+            return CommandResult(True, f"Voice mode set to `{mode}`.{note}")
         diag = self.voice.diagnostics()
         return CommandResult(
             True,

@@ -82,7 +82,6 @@ def test_settings_page_npu_controls_save_and_validation_errors(tmp_path: Path) -
             'name="npu_hub_url"',
             'name="vision_triage_enabled"',
             'name="vision_vlm_model"',
-            'name="duplex_audit_tap_enabled"',
             "NPU Disabled",
         ):
             assert needle in body, f"Missing expected control or badge: {needle}"
@@ -105,7 +104,6 @@ def test_settings_page_npu_controls_save_and_validation_errors(tmp_path: Path) -
                 "npu_timeout_s": "1.5",
                 "vision_triage_enabled": "on",
                 "vision_vlm_model": "qwen3-vl-8b",
-                "duplex_audit_tap_enabled": "on",
             },
         )
         assert r_save.status_code == 200
@@ -117,7 +115,6 @@ def test_settings_page_npu_controls_save_and_validation_errors(tmp_path: Path) -
         assert saved.npu_timeout_s == 1.5
         assert saved.vision_triage_enabled is True
         assert saved.vision_vlm_model == "qwen3-vl-8b"
-        assert saved.duplex_audit_tap_enabled is True
 
         # Page now renders polling HTMX badge when npu_enabled=True
         page_npu = client.get("/settings")
@@ -285,8 +282,8 @@ def test_profile_catalog_is_the_domain_packs() -> None:
     ]
 
 
-def test_org_full_save_selects_the_duplex_engine(tmp_path: Path) -> None:
-    from moneypenny.voice import DuplexVoiceEngine
+def test_org_full_save_keeps_the_cascaded_engine(tmp_path: Path) -> None:
+    from moneypenny.voice import CascadedVoiceEngine
 
     runtime, client, csrf = _make_runtime_and_client(tmp_path)
     try:
@@ -301,16 +298,10 @@ def test_org_full_save_selects_the_duplex_engine(tmp_path: Path) -> None:
         assert resp.status_code == 200
         assert "Settings saved" in resp.text
         assert runtime.settings.runtime_tier == "org_full"
-        assert runtime.settings.voice.mode == "duplex"
-        assert isinstance(runtime.voice, DuplexVoiceEngine)
-        assert runtime.voice.settings.mode == "duplex"
+        assert runtime.settings.voice.mode == "cascaded"
+        assert isinstance(runtime.voice, CascadedVoiceEngine)
+        assert runtime.voice.settings.mode == "cascaded"
     finally:
-        stop = getattr(runtime.voice, "_stop", None)
-        if stop is not None:
-            stop.set()
-        task = getattr(runtime.voice, "_supervisor_task", None)
-        if task is not None:
-            task.cancel()
         runtime.db.close()
 
 

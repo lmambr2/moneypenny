@@ -6,8 +6,6 @@ import asyncio
 import concurrent.futures
 import json
 import os
-import struct
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,10 +20,8 @@ from moneypenny.config import (
     RadioSettings,
     RuntimePaths,
     Secrets,
-    VoiceSettings,
 )
 from moneypenny.db.store import Database
-from moneypenny.duplex_server import DuplexServer, DuplexServerConfig
 from moneypenny.economy import EconomyService
 from moneypenny.music import (
     LocalLibrary,
@@ -39,7 +35,6 @@ from moneypenny.radio import RadioDirector
 from moneypenny.rights import Identity, Role
 from moneypenny.roast import RoastService, score_quote
 from moneypenny.runtime import AppRuntime
-from moneypenny.voice import DuplexVoiceEngine
 from moneypenny.web.app import create_app
 
 
@@ -76,14 +71,6 @@ def _admin() -> Identity:
 
 def _member(uid: str = "mem-1", name: str = "Pilot") -> Identity:
     return Identity(source="ts_chat", uid=uid, name=name, client_id=11, web_role=Role.MEMBER)
-
-
-def _voiced_pcm(samples: int = 1600, amp: int = 12000) -> bytes:
-    return struct.pack(f"<{samples}h", *([amp if i % 2 == 0 else -amp for i in range(samples)]))
-
-
-def _silent_pcm(samples: int = 1600) -> bytes:
-    return b"\x00\x00" * samples
 
 
 class _FakeIpc:
@@ -199,102 +186,6 @@ class _FakeIpc:
 
     async def stop(self) -> None:
         return None
-
-
-@pytest.mark.asyncio
-async def test_duplex_server_live_loopback_turn_tool_text_and_barge_in() -> None:
-    tool_outputs: list[str] = []
-    cancel_started = asyncio.Event()
-
-    async def fake_stt(_audio: bytes) -> str:
-        return "check status"
-
-    async def fake_llm(_spk: int, text: str, _wav: bytes | None, call_tool: Any) -> str:
-        assert "check status" in text
-        out = await call_tool("status", "")
-        tool_outputs.append(out)
-        return "All green. Standing by."
-
-    async def fake_tts(text: str) -> tuple[bytes, int]:
-        if "slow" in text.lower():
-            cancel_started.set()
-            await asyncio.sleep(5.0)
-        return b"\x01\x00" * 400, 16000
-
-    cfg = DuplexServerConfig(
-        host="127.0.0.1",
-        port=0,
-        silero_vad_path="/nonexistent/silero.onnx",
-        piper_model_path="/nonexistent/piper.onnx",
-        silence_ms=20,
-        chunk_bytes=512,
-    )
-    server = DuplexServer(cfg, stt_fn=fake_stt, llm_fn=fake_llm, tts_fn=fake_tts)
-    await server.start()
-    try:
-        async with httpx.AsyncClient() as client:
-            health = await client.get(f"http://127.0.0.1:{server.bound_port}/health")
-            assert health.status_code == 200
-            assert health.json()["protocol"] == "moneypenny-duplex-v1"
-
-        ipc = _FakeIpc()
-        transcripts: list[str] = []
-
-        async def on_tool(_spk: int, name: str, _args: str) -> str:
-            return f"tool-ok:{name}"
-
-        async def on_tr(_spk: int, text: str) -> None:
-            transcripts.append(text)
-
-        engine = DuplexVoiceEngine(
-            VoiceSettings(mode="duplex", duplex_ws_url=f"ws://127.0.0.1:{server.bound_port}/v1/duplex"),
-            ipc,  # type: ignore[arg-type]
-            on_tool_call=on_tool,
-            on_transcript=on_tr,
-        )
-        engine.start()
-        try:
-            for _ in range(50):
-                if engine._ws is not None:
-                    break
-                await asyncio.sleep(0.02)
-            assert engine._ws is not None
-
-            # The floor stays shut until the name. This test is the server
-            # protocol, so open the floor before the audio turn.
-            engine.note_transcript(10, "moneypenny")
-            await engine.push_rx_pcm(10, False, _voiced_pcm(4800, 12000))
-            await asyncio.sleep(0.05)
-            await engine.push_rx_pcm(10, False, _silent_pcm(1600))
-            for _ in range(100):
-                if ipc.tx_ended >= 1:
-                    break
-                await asyncio.sleep(0.02)
-            assert "check status" in transcripts
-            assert tool_outputs == ["tool-ok:status"]
-            assert ipc.tx_pcm and ipc.tx_ended >= 1
-
-            # 2) input_text path
-            prev_ended = ipc.tx_ended
-            assert await engine.speak("Ready.") is True
-            for _ in range(100):
-                if ipc.tx_ended > prev_ended:
-                    break
-                await asyncio.sleep(0.02)
-            assert ipc.tx_ended > prev_ended
-
-            # 3) Instant barge-in cancellation (<200ms)
-            assert await engine.speak("This is a slow response.") is True
-            await asyncio.wait_for(cancel_started.wait(), timeout=2.0)
-            t0 = time.monotonic()
-            await engine.interrupt()
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            assert elapsed_ms < 200.0
-            assert ipc.flushed >= 1
-        finally:
-            await engine.close()
-    finally:
-        await server.close()
 
 
 @pytest.mark.asyncio
