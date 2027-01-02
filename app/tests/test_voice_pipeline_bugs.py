@@ -1,4 +1,4 @@
-"""Live-tree voice bugs: onset, cancel, duplex tail, barge-in, STT cap."""
+"""Live-tree voice bugs: onset, cancel, and the STT task cap."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 
 from moneypenny.config import VoiceSettings
 from moneypenny.ipc_client import MediaIpcClient
-from moneypenny.voice import CascadedVoiceEngine, DuplexVoiceEngine, _SpeakerBuffer
+from moneypenny.voice import CascadedVoiceEngine, _SpeakerBuffer
 
 
 class _FakeInput:
@@ -116,102 +116,6 @@ async def test_interrupt_drops_the_sentence_not_yet_pushed(tmp_path: Path) -> No
     await engine.close()
 
 
-def _loud_frame() -> bytes:
-    return struct.pack("<320h", *([2000] * 320))
-
-
-def _stub_ipc(ipc: MediaIpcClient) -> dict[str, list[Any]]:
-    seen: dict[str, list[Any]] = {"push": [], "duck": [], "flush": []}
-
-    async def push(uid: int, pcm: bytes, sample_rate: int = 24000, channels: int = 1) -> bool:
-        del sample_rate, channels
-        seen["push"].append((uid, pcm))
-        return True
-
-    async def duck(active: bool, volume: float = 15.0) -> bool:
-        del volume
-        seen["duck"].append(active)
-        return True
-
-    async def flush() -> bool:
-        seen["flush"].append(1)
-        return True
-
-    async def ok(*_args: object, **_kwargs: object) -> bool:
-        return True
-
-    ipc.push_voice_pcm = push  # type: ignore[method-assign]
-    ipc.set_duck = duck  # type: ignore[method-assign]
-    ipc.flush_voice = flush  # type: ignore[method-assign]
-    ipc.end_voice_utterance = ok  # type: ignore[method-assign]
-    return seen
-
-
-@pytest.mark.asyncio
-async def test_duplex_cancel_drops_audio_until_the_next_user_frame(tmp_path: Path) -> None:
-    ipc = MediaIpcClient(tmp_path / "media.sock")
-    seen = _stub_ipc(ipc)
-    engine = DuplexVoiceEngine(VoiceSettings(mode="duplex", duplex_parallel_stt=False), ipc)
-    engine._supervisor_task = asyncio.create_task(asyncio.sleep(3600))
-    pcm = b"\x01\x00" * 20
-    try:
-        await engine.push_duplex_tx_pcm(pcm)
-        await engine.interrupt()
-        await engine.push_duplex_tx_pcm(pcm)
-        assert len(seen["push"]) == 1
-        assert True not in seen["duck"][1:]
-
-        engine.note_transcript(4, "moneypenny status")
-        await engine.push_rx_pcm(4, False, _loud_frame())
-        await engine.push_duplex_tx_pcm(pcm)
-        assert len(seen["push"]) == 2
-    finally:
-        engine._supervisor_task.cancel()
-        await engine.close()
-
-
-@pytest.mark.asyncio
-async def test_barge_in_needs_sustained_speech(tmp_path: Path) -> None:
-    ipc = MediaIpcClient(tmp_path / "media.sock")
-    seen = _stub_ipc(ipc)
-    engine = DuplexVoiceEngine(VoiceSettings(mode="duplex", duplex_parallel_stt=False), ipc)
-    engine._supervisor_task = asyncio.create_task(asyncio.sleep(3600))
-    engine.note_transcript(4, "moneypenny go")
-    engine._bot_speaking = True
-    frame = _loud_frame()
-    try:
-        for _ in range(7):
-            await engine.push_rx_pcm(4, False, frame)
-        assert seen["flush"] == []
-        await engine.push_rx_pcm(4, False, frame)
-        assert seen["flush"] == [1]
-    finally:
-        engine._supervisor_task.cancel()
-        await engine.close()
-
-
-@pytest.mark.asyncio
-async def test_lease_open_frame_does_not_barge_in(tmp_path: Path) -> None:
-    ipc = MediaIpcClient(tmp_path / "media.sock")
-    seen = _stub_ipc(ipc)
-    engine = DuplexVoiceEngine(VoiceSettings(mode="duplex", duplex_parallel_stt=False), ipc)
-    engine._supervisor_task = asyncio.create_task(asyncio.sleep(3600))
-    engine._bot_speaking = True
-
-    class _Spotter:
-        def feed(self, speaker_id: int, _pcm: bytes) -> str:
-            engine.note_transcript(speaker_id, "moneypenny")
-            return "moneypenny"
-
-    engine._spotter = _Spotter()
-    try:
-        await engine.push_rx_pcm(4, False, _loud_frame())
-        assert seen["flush"] == []
-    finally:
-        engine._supervisor_task.cancel()
-        await engine.close()
-
-
 class _HangStt:
     def __init__(self) -> None:
         self.started = 0
@@ -242,26 +146,5 @@ async def test_stt_tasks_stay_capped(tmp_path: Path) -> None:
         assert engine.stt.started <= 2
     finally:
         for task in list(engine._tasks):
-            task.cancel()
-        await engine.close()
-
-
-@pytest.mark.asyncio
-async def test_sidecar_stt_tasks_stay_capped(tmp_path: Path) -> None:
-    ipc = MediaIpcClient(tmp_path / "media.sock")
-    _stub_ipc(ipc)
-    engine = DuplexVoiceEngine(VoiceSettings(mode="duplex"), ipc)
-    engine._stt = _HangStt()  # type: ignore[assignment]
-    audio = bytearray(b"\x01\x00" * 4000)
-    try:
-        for speaker in range(9):
-            buf = _SpeakerBuffer()
-            buf.pcm = bytearray(audio)
-            engine._schedule_sidecar(speaker, buf)
-        await asyncio.sleep(0)
-        assert len(engine._sidecar_tasks) <= 8
-        assert engine._stt.started <= 2
-    finally:
-        for task in list(engine._sidecar_tasks):
             task.cancel()
         await engine.close()

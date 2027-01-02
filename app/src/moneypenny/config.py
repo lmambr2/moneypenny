@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 from moneypenny.profiles import PROFILE_REGISTRY
 
@@ -142,15 +142,21 @@ class RagSettings(BaseModel):
 
 
 class VoiceSettings(BaseModel):
-    mode: Literal["off", "cascaded", "duplex"] = "cascaded"
+    mode: Literal["off", "cascaded"] = "cascaded"
     wake_words: list[str] = Field(default_factory=lambda: ["moneypenny", "penny", "colonel"])
     whisper_url: str = "http://127.0.0.1:9000"
     whisper_model: str = ""
     piper_model_path: str = "/opt/moneypenny/models/piper/en_GB-cori-medium.onnx"
     silero_vad_path: str = "/opt/moneypenny/models/silero/silero_vad.onnx"
-    duplex_ws_url: str = "ws://127.0.0.1:8999/v1/duplex"
-    duplex_parallel_stt: bool = True
-    duplex_lease_sec: float = Field(default=8.0, ge=1.0, le=120.0)
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _retired_duplex_mode(cls, value: object) -> object:
+        # Saved rows from the retired S2S path stay loadable and run cascaded.
+        if value == "duplex":
+            return "cascaded"
+        return value
+
     # Empty disables the CPU keyword spotter. A directory holding the sherpa-onnx
     # zipformer gigaspeech KWS model (tokens, bpe, int8 encoder and joiner).
     kws_model_dir: str = ""
@@ -407,7 +413,6 @@ class AppSettings(BaseModel):
     music_radio_enabled: bool = True
     vision_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
     vision_vlm_model: str = ""
-    duplex_audit_tap_enabled: bool = False
     music: MusicSettings = Field(default_factory=MusicSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
     rag: RagSettings = Field(default_factory=RagSettings)
@@ -432,11 +437,6 @@ class AppSettings(BaseModel):
             raise ValueError("npu_hub_url is not a loopback or private address")
         return value
 
-    @model_validator(mode="after")
-    def _org_full_selects_duplex(self) -> AppSettings:
-        if self.runtime_tier == "org_full" and self.voice.mode != "off":
-            self.voice = self.voice.model_copy(update={"mode": "duplex"})
-        return self
 
 
 @dataclass(frozen=True, slots=True)

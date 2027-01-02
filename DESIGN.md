@@ -35,12 +35,11 @@ Doctrine chunks, personal memories (`user_memory`), and temporal knowledge graph
 
 ---
 
-## 4. Pluggable VoiceEngine (Streaming Cascaded + Full-Duplex WebSocket)
+## 4. Cascaded VoiceEngine
 
 All RX/TX voice traffic runs through `VoiceEngine` (`app/src/moneypenny/voice.py`):
 
 - **`CascadedVoiceEngine`:** Per-speaker 512-sample rolling buffer into ONNX Silero VAD -> persistent HTTP call to resident GPU `whisper-server` (`ggml-large-v3-turbo.bin` on Vulkan `renderD129`) -> wake-word & command-shape guard + passive `OpsScribe` tap -> deterministic command OR SSE-streamed LLM tokens split on sentence boundaries directly into resident `PiperVoice` (~450 ms first audio) -> Rust Mixer Bus B.
-- **`DuplexVoiceEngine` & `DuplexServer`:** Zero-dependency RFC 6455 WebSocket S2S client and companion local server (`moneypenny serve-duplex`, `duplex_server.py`) streaming 16 kHz RX PCM frames, piping returned PCM into Bus B, triggering `<200 ms` speech-onset barge-in (`flush_voice` / `response.cancel`), and bridging model tool calls through `BrainDisposer`.
 
 ---
 

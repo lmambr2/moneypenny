@@ -8,6 +8,9 @@ assistant** authored each batch of work, since not every commit carries a
 
 ## Unreleased (Moneypenny v2 — `feat/v2-complete-backlog`)
 
+### Voice
+- Retired the full-duplex S2S path (`DuplexVoiceEngine`, `serve-duplex`, the duplex systemd unit, and the duplex Quadlet). Every utterance is `Whisper -> BrainDisposer -> TTS`. A saved `voice.mode` of `duplex` loads as `cascaded`.
+
 ### Backlog Completion Pass (PR #125 base, legacy v1 integrations excluded)
 - **Media Appliance & TeamSpeak Dispatch (`media/`, `ipc_client.py`):**
   - TS6 `VoiceWhisper` C2S framing (`WhisperTarget`, direct & group whisper modes), `Target::Server` broadcast, live `set_nickname` sync, `SetNickname` / `SetWhisperTarget` IPC commands.

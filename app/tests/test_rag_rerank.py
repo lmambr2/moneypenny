@@ -295,14 +295,12 @@ def test_app_settings_npu_fields_roundtrip_sqlite(tmp_path: Path) -> None:
         assert defaults.npu_enabled is False
         assert defaults.npu_hub_url == "http://127.0.0.1:18095"
         assert defaults.npu_timeout_s == 5.0
-        assert defaults.duplex_audit_tap_enabled is False
 
         updated = defaults.model_copy(
             update={
                 "npu_enabled": True,
                 "npu_hub_url": "http://127.0.0.1:18096",
                 "npu_timeout_s": 1.5,
-                "duplex_audit_tap_enabled": True,
             }
         )
         db.save_settings(updated)
@@ -310,6 +308,5 @@ def test_app_settings_npu_fields_roundtrip_sqlite(tmp_path: Path) -> None:
         assert loaded.npu_enabled is True
         assert loaded.npu_hub_url == "http://127.0.0.1:18096"
         assert loaded.npu_timeout_s == 1.5
-        assert loaded.duplex_audit_tap_enabled is True
     finally:
         db.close()

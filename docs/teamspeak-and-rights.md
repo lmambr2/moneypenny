@@ -18,7 +18,7 @@ Grant the bot's TeamSpeak identity / server group (and WebQuery API key `TS6_API
 
 ## 2. Default-Deny Rank Hierarchy & Rank-Gated Admin Commands
 
-Every surface (TeamSpeak chat, TeamSpeak poke, Voice STT/Duplex, Operator Console, LLM `BrainDisposer`, and `/mcp`) evaluates caller identity through `RightsEvaluator`:
+Every surface (TeamSpeak chat, TeamSpeak poke, Voice STT, Operator Console, LLM `BrainDisposer`, and `/mcp`) evaluates caller identity through `RightsEvaluator`:
 
 `guest < member < dj < analyst < admin`
 

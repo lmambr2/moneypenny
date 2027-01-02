@@ -1640,7 +1640,6 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 )
         if "vision_vlm_model" in form:
             updated.vision_vlm_model = str(form.get("vision_vlm_model") or "").strip()
-        updated.duplex_audit_tap_enabled = _chk("duplex_audit_tap_enabled", updated.duplex_audit_tap_enabled)
 
         # HUD
         updated.hud.enabled = _chk("hud_enabled", updated.hud.enabled)
@@ -1715,7 +1714,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
 
         # Voice
         if "voice_mode" in form and str(form.get("voice_mode")) in ("off", "cascaded", "duplex"):
-            updated.voice.mode = str(form.get("voice_mode"))  # type: ignore[assignment]
+            requested = str(form.get("voice_mode"))
+            updated.voice.mode = "cascaded" if requested == "duplex" else requested  # type: ignore[assignment]
         if "voice_wake_words" in form:
             updated.voice.wake_words = _split_csv(str(form.get("voice_wake_words") or ""))
         if "voice_whisper_url" in form and str(form.get("voice_whisper_url")).strip():
@@ -1726,8 +1726,6 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             updated.voice.piper_model_path = str(form.get("voice_piper_model_path")).strip()
         if "voice_silero_vad_path" in form and str(form.get("voice_silero_vad_path")).strip():
             updated.voice.silero_vad_path = str(form.get("voice_silero_vad_path")).strip()
-        if "voice_duplex_ws_url" in form and str(form.get("voice_duplex_ws_url")).strip():
-            updated.voice.duplex_ws_url = str(form.get("voice_duplex_ws_url")).strip()
         if "voice_vad_threshold" in form and str(form.get("voice_vad_threshold")).strip():
             updated.voice.vad_threshold = max(0.05, min(0.95, float(str(form.get("voice_vad_threshold")))))
         if "voice_silence_ms" in form and str(form.get("voice_silence_ms")).strip():

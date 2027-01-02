@@ -260,8 +260,8 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
     assert r_rights_voice.status_code == 200
     assert runtime.settings.rights.admin_server_groups == ["6", "106"]
     assert runtime.settings.rights.dj_server_groups == ["7", "103"]
-    assert runtime.voice.diagnostics()["mode"] == "duplex"
-    assert runtime.voice.diagnostics()["engine"] == "duplex"
+    assert runtime.voice.diagnostics()["mode"] == "cascaded"
+    assert runtime.voice.diagnostics()["engine"] == "cascaded"
 
     # Saving & clearing per-command rank/group overrides hot-reloads SQLite and RightsEvaluator
     r_ovr = client.post(

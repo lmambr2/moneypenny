@@ -17,7 +17,6 @@ from moneypenny.config import VoiceSettings
 from moneypenny.ipc_client import MediaIpcClient
 from moneypenny.voice import (
     CascadedVoiceEngine,
-    DuplexVoiceEngine,
     extract_wake_payload,
     pop_complete_sentences,
     voice_command_shape_ok,
@@ -90,13 +89,12 @@ class _Tape:
         self.transcripts.append(text)
 
 
-def _settings(mode: Literal["cascaded", "duplex"]) -> VoiceSettings:
+def _settings(mode: Literal["off", "cascaded"] = "cascaded") -> VoiceSettings:
     fields: dict[str, object] = {
         "mode": mode,
         "wake_words": ["moneypenny"],
         "whisper_url": WHISPER,
         "silence_ms": 650,
-        "duplex_parallel_stt": False,
         "reply_in_voice": False,
     }
     if PIPER is not None:
@@ -152,18 +150,6 @@ async def _cascaded(tmp_path: Path, tape: _Tape) -> CascadedVoiceEngine:
     ipc = MediaIpcClient(tmp_path / "media.sock")
     await _bind_ipc(ipc, tape)
     return CascadedVoiceEngine(_settings("cascaded"), ipc, tape.on_utterance, on_transcript=tape.on_transcript)
-
-
-async def _duplex(tmp_path: Path, tape: _Tape) -> DuplexVoiceEngine:
-    ipc = MediaIpcClient(tmp_path / "media.sock")
-    await _bind_ipc(ipc, tape)
-    engine = DuplexVoiceEngine(_settings("duplex"), ipc, on_transcript=tape.on_transcript)
-
-    async def parked() -> None:
-        await asyncio.Event().wait()
-
-    engine._supervisor_task = asyncio.create_task(parked())
-    return engine
 
 
 async def _reply_continues(engine: CascadedVoiceEngine) -> list[str]:
@@ -276,16 +262,6 @@ async def test_clip_06_cough_does_not_barge(tmp_path: Path, clock: _Clock) -> No
     assert tape.flushes == 0
     await cascaded.close()
 
-    duplex_tape = _Tape()
-    duplex = await _duplex(tmp_path, duplex_tape)
-    duplex.note_transcript(7, "moneypenny")
-    duplex._bot_speaking = True
-    await _push(duplex, 7, _pcm("06_cough.wav"), clock)
-    assert 0 < duplex._barge_ms < 160
-    assert duplex._bot_speaking is True
-    assert duplex_tape.flushes == 0
-    await duplex.close()
-
 
 @needs_piper
 @pytest.mark.asyncio
@@ -309,18 +285,10 @@ async def test_clip_07_backchannel_does_not_stop_the_reply(tmp_path: Path, clock
     assert interrupts == 0
     await cascaded.close()
 
-    duplex = await _duplex(tmp_path, _Tape())
-    duplex.note_transcript(7, "moneypenny")
-    duplex._bot_speaking = True
-    await _push(duplex, 4, _pcm("07_backchannel.wav"), clock)
-    assert duplex._bot_speaking is True
-    assert duplex._barge_ms == 0
-    await duplex.close()
-
 
 @needs_piper
 @pytest.mark.asyncio
-async def test_clip_08_hold_on_cancels_duplex_only(tmp_path: Path, clock: _Clock) -> None:
+async def test_clip_08_hold_on_does_not_interrupt(tmp_path: Path, clock: _Clock) -> None:
     tape = _Tape()
     cascaded = await _cascaded(tmp_path, tape)
     interrupts = 0
@@ -340,27 +308,6 @@ async def test_clip_08_hold_on_cancels_duplex_only(tmp_path: Path, clock: _Clock
     assert interrupts == 0
     assert tape.flushes == 0
     await cascaded.close()
-
-    duplex_tape = _Tape()
-    duplex = await _duplex(tmp_path, duplex_tape)
-    duplex.note_transcript(7, "moneypenny")
-    duplex._bot_speaking = True
-    pcm = _pcm("08_hold_on.wav")
-    cancelled = False
-    for offset in range(0, len(pcm), FRAME):
-        clock.advance()
-        await duplex.push_rx_pcm(7, False, pcm[offset : offset + FRAME])
-        if duplex_tape.flushes and not cancelled:
-            assert duplex._bot_speaking is False
-            assert duplex._discard_tx is True
-            cancelled = True
-            continue
-        if cancelled:
-            assert duplex._discard_tx is False
-            break
-    assert cancelled
-    assert duplex_tape.flushes == 1
-    await duplex.close()
 
 
 @needs_piper
@@ -393,13 +340,3 @@ async def test_clip_10_hum_writes_nothing(tmp_path: Path, clock: _Clock) -> None
     assert tape.ducks == []
     assert tape.flushes == 0
     await cascaded.close()
-
-    duplex_tape = _Tape()
-    duplex = await _duplex(tmp_path, duplex_tape)
-    duplex.note_transcript(7, "moneypenny")
-    duplex._bot_speaking = True
-    await _push(duplex, 7, _pcm("10_hum.wav"), clock, trail_ms=800)
-    assert duplex_tape.transcripts == []
-    assert duplex_tape.flushes == 0
-    assert duplex._bot_speaking is True
-    await duplex.close()

@@ -1,4 +1,4 @@
-"""CPU keyword spotter for the duplex floor.
+"""CPU keyword spotter. The cascaded path does not call it.
 
 The spotter listens on the live 20 ms frames and opens the floor as the name
 is said. Short aliases stay on the transcription path: a common word such as

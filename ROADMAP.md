@@ -13,7 +13,7 @@ Moneypenny v2 replaces both the legacy TypeScript bot (`archive/node-bot-final`)
   - Priority-separated UDS IPC (`ctrl_tx` vs. lossy `voice_tx`) + fail-open emergency transport commands (`!stop`, `!pause`, `!resume`, `!vol`) when Python restarts.
 - **Voice Orchestration (`app/src/moneypenny/voice.py`):**
   - `CascadedVoiceEngine`: 512-sample buffered ONNX Silero VAD -> resident Vulkan `whisper-server` (`ggml-large-v3-turbo.bin`) -> SSE sentence-streamed resident `PiperVoice` (~450 ms time-to-first-audio).
-  - `DuplexVoiceEngine`: Zero-dependency RFC 6455 WebSocket full-duplex S2S engine with `<200 ms` barge-in (`flush_voice`) and `BrainDisposer` tool bridging.
+  - Utterances run `Whisper -> BrainDisposer -> TTS`. There is no second speech model.
 - **Rank-Gated Doctrine, Memory & Ops Scribe (`rag.py`, `db/`, `ops.py`):**
   - Single-SQLite `FTS5` BM25 + `Float16VectorCache` dense cosine Reciprocal Rank Fusion (`BAAI/bge-large-en-v1.5` + optional `/rerank`), SQL-filtered by clearance before scoring, with temporal validity (`valid_from` / `valid_until`) and `!forget`.
   - Linux `inotify` watcher on `TS6_FILES_DIR` ingesting Markdown doctrine, `Ship_List.md`, audio drops, and Star Citizen terminal screenshots.
@@ -27,8 +27,7 @@ Moneypenny v2 replaces both the legacy TypeScript bot (`archive/node-bot-final`)
   - Multi-channel / whisper-target ops dispatch (`!whisper channel|client|group|all|clear`, `!broadcast`, `!op broadcast`) preserving the single-bot architecture.
   - Zero-Node FastAPI + Jinja2 + vendored HTMX/SSE/Alpine Console (`127.0.0.1:3000`) with `/api/audio/stream` live browser audio monitor, `/history` + LRCLIB lyrics, `/harness` dry-run AI/RAG tester, YouTube search/save, track tag editor, radio profile presets, blacklist unblock, work order completion/clearing, admin password reset, and full hot-reload settings/rights editors.
   - 37-tool `/mcp` JSON-RPC 2.0 endpoint with constant-time Bearer auth (`initialize`, `ping`, `notifications/*`, `tools/list`, `tools/call`).
-- **Local Full-Duplex S2S Server & Scheduled Patch Diffing (`duplex_server.py`, `economy.py`, `deploy/`):**
-  - Built-in RFC 6455 `DuplexServer` (`moneypenny serve-duplex`, `moneypenny-duplex.service`, and `duplex-s2s.container` Quadlet on `renderD129`) speaking `DuplexVoiceEngine`'s protocol with `<200 ms` barge-in.
+- **Scheduled Patch Diffing (`economy.py`):**
   - Scheduled `EconomyService.run_patch_diff` (`!patchdiff`) tracking commodity & fleet ship baselines in `economy_patch_baselines` and recording temporal `PatchDiff:*` KG facts, plus `lookup_trade_routes` (`!trade routes`) with offline snapshot fallback.
 - **Music & Radio Depth (`music.py`, `radio.py`, `roast.py`):**
   - Embedded BPM/key seeding, `yt_saved/` offline YouTube cache (`!saveyt`), Spotify OAuth2 track/album/playlist resolution, full in-process Tidal HiFi parity (`TidalSessionManager`, `0600` `.tidal-session.json` rotating refresh tokens, `!tidal`, `moneypenny tidal-login`, JIT FLAC stream resolution, album/playlist/mix expansion), full queue modes (`seq`/`loop`/`random`/`rloop`, `!playnext`, `!jump`, `!prev`, `!remove`, `!clear`, `!vote`, `!karaoke`, `!album`, `!artist`), radio profiles (`ops`, `mining`, `combat`, `chill`), audio jingle bumpers (`bumper=1`), YouTube seed ratio, and scored roast quotes with `roast_meta` counters.
