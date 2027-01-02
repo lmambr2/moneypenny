@@ -90,6 +90,7 @@ class LlmClient:
         self.secrets = secrets
         self.memory = ConversationMemory(ttl_hours=settings.history_ttl_hours)
         self._client = httpx.AsyncClient(timeout=90.0)
+        self.profile_persona: str = ""
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -112,6 +113,9 @@ class LlmClient:
         analyst: bool,
     ) -> list[dict[str, Any]]:
         system_parts = [self.settings.persona_prompt]
+        profile_persona = self.profile_persona.strip()
+        if profile_persona:
+            system_parts.append(profile_persona)
         if analyst:
             system_parts.append(
                 "You are operating in ANALYST mode. Deliver structured intelligence, "

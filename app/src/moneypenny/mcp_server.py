@@ -14,8 +14,18 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from mcp.types import Tool
 
 from moneypenny.config import McpSettings, Secrets
-from moneypenny.control import CommandRouter
+from moneypenny.control import CommandRouter, profile_block_reason
+from moneypenny.profiles import resolve_active_profiles
 from moneypenny.rights import Identity, Role
+
+
+def _profile_block(settings, name: str) -> str | None:
+    ctx = resolve_active_profiles(list(settings.active_profiles))
+    return profile_block_reason(
+        name,
+        ctx.command_groups,
+        music_radio_enabled=settings.music_radio_enabled,
+    )
 
 HIGH_IMPACT_TOOLS: set[str] = {"kick", "moveall", "blacklist"}
 
@@ -280,10 +290,16 @@ def build_mcp_router(
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
+            settings = get_settings()
+            tools = [
+                t
+                for t in MCP_TOOLS
+                if t.name == "stop" or _profile_block(settings, t.name) is None
+            ]
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": [t.model_dump(mode="json", by_alias=True) for t in MCP_TOOLS]},
+                "result": {"tools": [t.model_dump(mode="json", by_alias=True) for t in tools]},
             }
 
         if method == "tools/call":
@@ -306,6 +322,17 @@ def build_mcp_router(
                                 "text": f"NEEDS_CONFIRMATION: high-impact tool `{name}` requires confirmed=true.",
                             }
                         ],
+                    },
+                }
+
+            prof_reason = _profile_block(get_settings(), name)
+            if prof_reason:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": prof_reason}],
                     },
                 }
 
