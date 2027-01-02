@@ -9,13 +9,17 @@ Strict security split:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from moneypenny.profiles import PROFILE_REGISTRY
 
 
 def _read_secret(env_name: str, cred_name: str | None = None) -> str:
@@ -121,9 +125,10 @@ class LlmSettings(BaseModel):
     num_ctx: int = Field(default=65536, ge=2048, le=262144)
     history_ttl_hours: float = Field(default=4.0, ge=0.25, le=72.0)
     persona_prompt: str = (
-        "You are Colonel Moneypenny, a sharp, composed, disciplined British military "
-        "operations officer and radio DJ serving an org on TeamSpeak. Be concise, direct, "
-        "and accurate. Cite doctrine sources when answering from the knowledge base."
+        "You are Colonel Moneypenny, a sharp, composed British operations officer and radio DJ. "
+        "Write the way you speak: short sentences, quite, right, whilst. No American filler. "
+        "Be concise and accurate. Cite doctrine sources when answering from the knowledge base. "
+        "Music you put on plays for the channel. You do not hear it."
     )
 
 
@@ -144,6 +149,11 @@ class VoiceSettings(BaseModel):
     piper_model_path: str = "/opt/moneypenny/models/piper/en_GB-cori-medium.onnx"
     silero_vad_path: str = "/opt/moneypenny/models/silero/silero_vad.onnx"
     duplex_ws_url: str = "ws://127.0.0.1:8999/v1/duplex"
+    duplex_parallel_stt: bool = True
+    duplex_lease_sec: float = Field(default=8.0, ge=1.0, le=120.0)
+    # Empty disables the CPU keyword spotter. A directory holding the sherpa-onnx
+    # zipformer gigaspeech KWS model (tokens, bpe, int8 encoder and joiner).
+    kws_model_dir: str = ""
     vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
     silence_ms: int = Field(default=650, ge=200, le=3000)
     max_utterance_sec: float = Field(default=45.0, ge=5.0, le=180.0)
@@ -291,11 +301,113 @@ class ValheimSettings(BaseModel):
     strata_model: str = ""
 
 
+def profile_vision_routes() -> dict[str, tuple[str, ...]]:
+    """Vision route labels owned by each built-in domain pack."""
+    return {name: tuple(profile.vision_routes) for name, profile in PROFILE_REGISTRY.items()}
+
+
+BUILTIN_PROFILES: tuple[str, ...] = tuple(PROFILE_REGISTRY)
+
+
+def classify_active_profiles(
+    active_profiles: list[str],
+    *,
+    vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
+) -> tuple[list[str], str | None]:
+    """Return the cleaned profile list and a rejection reason, or None when it is valid.
+
+    The reason is built from the submitted names so a caller can show it without
+    forwarding an exception object.
+    """
+    routes_map = vision_routes_by_profile if vision_routes_by_profile is not None else profile_vision_routes()
+    cleaned = [str(p).strip() for p in active_profiles if str(p).strip()]
+    unknown = [p for p in cleaned if p not in routes_map]
+    if unknown:
+        return cleaned, f"Unknown profile(s): {', '.join(unknown)}"
+
+    seen_profiles: set[str] = set()
+    route_owners: dict[str, str] = {}
+    for prof in cleaned:
+        if prof in seen_profiles:
+            return cleaned, f"Duplicate active profile: {prof}"
+        seen_profiles.add(prof)
+        for route in routes_map[prof]:
+            if route in route_owners:
+                return (
+                    cleaned,
+                    f"Duplicate OCR vision route '{route}' across profiles '{route_owners[route]}' and '{prof}'",
+                )
+            route_owners[route] = prof
+    return cleaned, None
+
+
+def validate_active_profiles(
+    active_profiles: list[str],
+    *,
+    vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
+) -> list[str]:
+    """Validate selected domain profiles and reject unknown names or duplicate OCR vision routes."""
+    cleaned, reason = classify_active_profiles(
+        active_profiles, vision_routes_by_profile=vision_routes_by_profile
+    )
+    if reason is not None:
+        raise ValueError(reason)
+    return cleaned
+
+
+def npu_hub_url_allowed(url: str) -> bool:
+    """True only for loopback/private addresses the NPU hub may run on (no DNS resolution).
+
+    Allowed: http/https URLs whose host is `localhost`, a literal IPv4 in
+    127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10,
+    or the literal IPv6 `::1`. Link-local (169.254.0.0/16) and fe80::/10 are
+    rejected even though Python marks them private.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    if host.casefold() == "localhost":
+        return True
+    try:
+        ipv4 = ipaddress.IPv4Address(host)
+    except ValueError:
+        try:
+            ipv6 = ipaddress.IPv6Address(host)
+        except ValueError:
+            return False  # non-IP hostnames are rejected
+        else:
+            return ipv6 == ipaddress.IPv6Address("::1")
+    allowed_v4 = (
+        ipaddress.IPv4Network("127.0.0.0/8"),
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv4Network("100.64.0.0/10"),
+    )
+    return any(ipv4 in net for net in allowed_v4)
+
+
 class AppSettings(BaseModel):
     bot_nickname: str = "Moneypenny"
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
     auto_follow: bool = True
     idle_channel: str = ""
+    runtime_tier: Literal["solo_legacy", "hybrid_npu", "org_full"] = "solo_legacy"
+    active_profiles: list[str] = Field(default_factory=lambda: ["star_citizen"])
+    npu_enabled: bool = False
+    npu_hub_url: str = "http://127.0.0.1:18095"
+    npu_timeout_s: float = Field(default=5.0, gt=0.0, le=60.0)
+    vision_triage_enabled: bool = False
+    music_radio_enabled: bool = True
+    vision_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
+    vision_vlm_model: str = ""
+    duplex_audit_tap_enabled: bool = False
     music: MusicSettings = Field(default_factory=MusicSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
     rag: RagSettings = Field(default_factory=RagSettings)
@@ -307,6 +419,24 @@ class AppSettings(BaseModel):
     roast: RoastSettings = Field(default_factory=RoastSettings)
     mcp: McpSettings = Field(default_factory=McpSettings)
     valheim: ValheimSettings = Field(default_factory=ValheimSettings)
+
+    @field_validator("active_profiles")
+    @classmethod
+    def _validate_profiles(cls, value: list[str]) -> list[str]:
+        return validate_active_profiles(value)
+
+    @field_validator("npu_hub_url")
+    @classmethod
+    def _validate_npu_hub_url(cls, value: str) -> str:
+        if not npu_hub_url_allowed(value):
+            raise ValueError("npu_hub_url is not a loopback or private address")
+        return value
+
+    @model_validator(mode="after")
+    def _org_full_selects_duplex(self) -> AppSettings:
+        if self.runtime_tier == "org_full" and self.voice.mode != "off":
+            self.voice = self.voice.model_copy(update={"mode": "duplex"})
+        return self
 
 
 @dataclass(frozen=True, slots=True)

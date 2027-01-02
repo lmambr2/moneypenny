@@ -190,6 +190,8 @@ class VisionOcrConfig:
 
     llm_base_url: str  # e.g. "http://127.0.0.1:11434/v1" or llama-server URL
     vision_model: str  # llm.vision_model (fallback: llm.primary_model)
+    stage2_model: str = ""  # operator vision_vlm_model; empty falls back to vision_model
+    triage_enabled: bool = True
     llm_api_key: str | None = None
     uploads_dir: Path = Path("data/ingest_uploads")
     request_timeout_s: float = 90.0
@@ -368,12 +370,14 @@ class VisionOcrRunner:
         response_model: type[BaseModel],
         max_edge_px: int,
         enhance_terminal: bool = False,
+        model: str | None = None,
     ) -> Any:
         cfg = self._cfg
         base = _normalize_base_v1(cfg.llm_base_url)
         if not cfg.enabled:
             raise RuntimeError("Vision LLM is disabled in settings.")
-        if not base or not cfg.vision_model.strip():
+        chosen = (model if model is not None else cfg.vision_model).strip()
+        if not base or not chosen:
             raise RuntimeError("Vision LLM endpoint or model is not configured.")
 
         mime, b64 = await asyncio.to_thread(
@@ -384,7 +388,7 @@ class VisionOcrRunner:
         )
         schema = _make_strict_schema(response_model.model_json_schema())
         payload: dict[str, Any] = {
-            "model": cfg.vision_model,
+            "model": chosen,
             "temperature": 0.0,
             "response_format": {
                 "type": "json_schema",
@@ -430,8 +434,12 @@ class VisionOcrRunner:
             raise ValueError("Malformed or empty VLM completion response.")
         return response_model.model_validate_json(_extract_json_text(content))
 
-    async def classify(self, image_path: Path) -> ScreenshotClassification:
+    async def classify(
+        self, image_path: Path, forced_label: ScreenshotKind | None = None
+    ) -> ScreenshotClassification:
         """Stage 1: fast classification on a downscaled ~768px image."""
+        if forced_label is not None:
+            return ScreenshotClassification(kind=forced_label, confidence=1.0)
         return await self._call_structured_vlm(
             image_path=image_path,
             system_prompt=CLASSIFY_SYSTEM_PROMPT,
@@ -453,6 +461,7 @@ class VisionOcrRunner:
             response_model=model_cls,
             max_edge_px=1920,
             enhance_terminal=True,
+            model=self._cfg.stage2_model.strip() or self._cfg.vision_model,
         )
 
 

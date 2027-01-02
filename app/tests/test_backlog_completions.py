@@ -260,7 +260,9 @@ async def test_duplex_server_live_loopback_turn_tool_text_and_barge_in() -> None
                 await asyncio.sleep(0.02)
             assert engine._ws is not None
 
-            # 1) Full audio turn -> STT -> tool_call -> tool_result -> TTS deltas -> response.done
+            # The floor stays shut until the name. This test is the server
+            # protocol, so open the floor before the audio turn.
+            engine.note_transcript(10, "moneypenny")
             await engine.push_rx_pcm(10, False, _voiced_pcm(4800, 12000))
             await asyncio.sleep(0.05)
             await engine.push_rx_pcm(10, False, _silent_pcm(1600))

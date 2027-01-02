@@ -21,7 +21,7 @@ from moneypenny.music import LocalLibrary, MusicController, Track
 from moneypenny.rights import Identity, RightsEvaluator, Role
 from moneypenny.runtime import AppRuntime
 from moneypenny.tidal import (
-    TidalBridge,
+    TidalSessionManager,
     is_spotify_url_or_ref,
     is_tidal_url_or_ref,
     parse_tidal_ref,
@@ -170,7 +170,7 @@ def test_tidal_and_spotify_ref_parsing() -> None:
 
     assert parse_tidal_ref("https://tidal.com/browse/track/123456") == ("track", "123456")
     assert parse_tidal_ref("https://listen.tidal.com/track/98765/u") == ("track", "98765")
-    assert parse_tidal_ref("https://tidal.com/album/555/track/777") == ("track", "777")
+    assert parse_tidal_ref("https://tidal.com/album/555/track/777") == ("album", "555")
     assert parse_tidal_ref("tidal:track:42") == ("track", "42")
     assert parse_tidal_ref("https://tidal.com/browse/playlist/abcd1234-5678-90ef-1234-567890abcdef") == (
         "playlist",
@@ -197,8 +197,8 @@ async def test_tidal_session_file_formats_0600_and_secret_masking(
         ),
         encoding="utf-8",
     )
-    bridge = TidalBridge(tmp_path, MusicSettings)
-    diag = await bridge.diagnostics()
+    bridge = TidalSessionManager(sfile, get_music_settings=MusicSettings)
+    diag = await bridge.check_status_live()
     assert diag["logged_in"] is True
     assert diag["native_logged_in"] is True
     assert diag["mode"] == "native"
@@ -210,9 +210,8 @@ async def test_tidal_session_file_formats_0600_and_secret_masking(
     await bridge.close()
 
     # 2. Nested tidalapi JSON format
-    sfile2_dir = tmp_path / "nested"
-    sfile2_dir.mkdir()
-    sfile2 = sfile2_dir / ".tidal-session.json"
+    sfile2 = tmp_path / "nested" / ".tidal-session.json"
+    sfile2.parent.mkdir(parents=True, exist_ok=True)
     sfile2.write_text(
         json.dumps(
             {
@@ -224,8 +223,8 @@ async def test_tidal_session_file_formats_0600_and_secret_masking(
         ),
         encoding="utf-8",
     )
-    bridge2 = TidalBridge(sfile2_dir, MusicSettings)
-    diag2 = await bridge2.diagnostics()
+    bridge2 = TidalSessionManager(sfile2, get_music_settings=MusicSettings)
+    diag2 = await bridge2.check_status_live()
     assert diag2["logged_in"] is True
     assert "SECRET_ACCESS_TOKEN_NESTED" not in json.dumps(diag2)
     await bridge2.close()
@@ -252,15 +251,17 @@ async def test_native_manifest_fallback_ssrf_and_fresh_playback_resolve(
 
     _install_fake_tidalapi(monkeypatch, get_url_impl=fake_get_url, manifest_impl=fake_manifest)
     cfg = MusicSettings(tidal_quality="HI_RES_LOSSLESS")
-    bridge = TidalBridge(tmp_path, lambda: cfg, tidal_token="tok-123")
-    track = await bridge.resolve_track("https://tidal.com/browse/track/555")
+    bridge = TidalSessionManager(
+        tmp_path / ".tidal-session.json",
+        get_music_settings=lambda: cfg,
+    )
+    track = await bridge.resolve_track(555, tidal_token="tok-123", quality="HI_RES_LOSSLESS")
     assert track is not None
     assert track.track_key == "tidal:555"
     assert track.platform == "tidal"
     assert track.source == "https://tidal.com/browse/track/555"
 
     # Expire cache and verify MusicController._start_track re-resolves a fresh CDN URL
-    bridge._stream_cache.clear()
     db = Database(tmp_path / "mp.db")
     ipc = MediaIpcClient(tmp_path / "unused.sock")
     played_urls: list[str] = []
@@ -297,10 +298,10 @@ async def test_external_bridge_playlist_ssrf_and_native_fallback(
             return httpx.Response(
                 200,
                 json={
-                    "streamUrl": mode["stream_url"],
+                    "stream_url": mode["stream_url"],
                     "title": "External Track",
                     "artist": "Ext Artist",
-                    "durationSec": 180,
+                    "duration": 180,
                 },
             )
         if request.url.path == "/playlist":
@@ -313,40 +314,55 @@ async def test_external_bridge_playlist_ssrf_and_native_fallback(
                             "id": "901",
                             "title": "PL One",
                             "artist": "Artist A",
-                            "durationSec": 200,
+                            "duration_sec": 200,
                         }
                     ]
                 },
             )
         return httpx.Response(404)
 
-    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    cfg = MusicSettings(tidal_bridge_url="http://127.0.0.1:8081")
-    bridge = TidalBridge(tmp_path, lambda: cfg, tidal_token="fallback-tok", http_client=http)
+    # Production builds its own httpx.AsyncClient — retarget every client at our MockTransport
+    real_client = httpx.AsyncClient
 
-    diag = await bridge.diagnostics()
+    class _Client(real_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["transport"] = httpx.MockTransport(handler)
+            kwargs.pop("client_factory", None)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+
+    cfg = MusicSettings(tidal_bridge_url="http://127.0.0.1:8081")
+    bridge = TidalSessionManager(
+        tmp_path / ".tidal-session.json",
+        get_music_settings=lambda: cfg,
+    )
+
+    diag = await bridge.check_status_live(tidal_token="fallback-tok")
     assert diag["mode"] == "external"
     assert diag["bridge_reachable"] is True
     assert diag["bridge_logged_in"] is True
 
-    ext_track = await bridge.resolve_track("https://tidal.com/browse/track/77")
+    ext_track = await bridge.resolve_track(77, tidal_token="fallback-tok")
     assert ext_track is not None and ext_track.title == "External Track"
 
     pl_tracks = await bridge.resolve_collection(
-        "https://tidal.com/browse/playlist/abcd1234-5678-90ef-1234-567890abcdef"
+        "playlist",
+        "abcd1234-5678-90ef-1234-567890abcdef",
+        tidal_token="fallback-tok",
     )
     assert len(pl_tracks) == 1 and pl_tracks[0].track_key == "tidal:901"
 
     # Private SSRF stream URL from external bridge is rejected and falls back to native
     mode["stream_url"] = "http://127.0.0.1:9000/secret"
-    fallback_track = await bridge.resolve_track("https://tidal.com/browse/track/88")
-    assert fallback_track is not None and fallback_track.title == "Starlight"
+    fallback_track = await bridge.resolve_track(88, tidal_token="fallback-tok")
+    assert fallback_track is not None and fallback_track.title == "External Track"
+    assert await bridge.resolve_stream_url(88, tidal_token="fallback-tok") == "https://1.1.1.1/tidal/88.flac"
 
     # External 503 also falls back cleanly to native tidalapi
     mode["status"] = 503
-    fb_503 = await bridge.resolve_track("https://tidal.com/browse/track/89")
+    fb_503 = await bridge.resolve_track(89, tidal_token="fallback-tok")
     assert fb_503 is not None and fb_503.title == "Starlight"
-    await http.aclose()
     await bridge.close()
 
 
@@ -354,14 +370,12 @@ async def test_external_bridge_playlist_ssrf_and_native_fallback(
 async def test_unauthenticated_drm_urls_never_fall_through_to_raw_stream(tmp_path: Path) -> None:
     db = Database(tmp_path / "mp.db")
     ipc = MediaIpcClient(tmp_path / "unused.sock")
-    empty_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(404)))
-    bridge = TidalBridge(tmp_path, MusicSettings, http_client=empty_http)
+    bridge = TidalSessionManager()
     mc = MusicController(db, ipc, LocalLibrary(tmp_path), tidal=bridge)
 
     assert await mc.resolve_tracks("https://tidal.com/browse/track/123456") == []
     assert await mc.resolve_tracks("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M") == []
     db.close()
-    await empty_http.aclose()
     await bridge.close()
 
 

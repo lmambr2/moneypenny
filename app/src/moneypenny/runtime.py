@@ -292,7 +292,14 @@ class AppRuntime:
             get_secrets=lambda: self.secrets,
         )
         self.llm = LlmClient(self.settings.llm, secrets)
-        self.doctrine = DoctrineStore(paths.doctrine_dir, self.db, self.rights, self.settings.rag, self.llm)
+        self.doctrine = DoctrineStore(
+            paths.doctrine_dir,
+            self.db,
+            self.rights,
+            self.settings.rag,
+            self.llm,
+            app_settings=self.settings,
+        )
         self.economy = EconomyService(self.db, self.settings.economy, secrets)
         self.roast = RoastService(self.db, self.settings.roast, self.llm)
         self.valheim = ValheimModService(self.settings.valheim, self.llm)
@@ -413,6 +420,8 @@ class AppRuntime:
             enabled=llm.enabled,
             llm_base_url=vision_url,
             vision_model=vision_model,
+            stage2_model=(self.settings.vision_vlm_model or "").strip(),
+            triage_enabled=self.settings.vision_triage_enabled,
             llm_api_key=self.secrets.llm_api_key or None,
             uploads_dir=uploads_dir,
         )
@@ -438,15 +447,21 @@ class AppRuntime:
         return await self.voice.speak(text)
 
     def _build_voice_engine(self) -> VoiceEngine:
-        if self.settings.voice.mode == "duplex":
+        voice_settings = self.settings.voice
+        if self.settings.runtime_tier == "org_full" and voice_settings.mode != "off":
+            voice_settings = voice_settings.model_copy(update={"mode": "duplex"})
+        if voice_settings.mode == "duplex":
             return DuplexVoiceEngine(
-                self.settings.voice,
+                voice_settings,
                 self.ipc,
                 on_tool_call=self._on_duplex_tool_call,
                 on_transcript=self._on_voice_transcript_tap,
+                on_sidecar=self._on_duplex_sidecar,
+                app_settings=self.settings,
+                stt_api_key=self.secrets.stt_api_key,
             )
         return CascadedVoiceEngine(
-            self.settings.voice,
+            voice_settings,
             self.ipc,
             self._on_voice_utterance,
             on_transcript=self._on_voice_transcript_tap,
@@ -455,12 +470,14 @@ class AppRuntime:
 
     def reload_settings(self, new_settings: AppSettings) -> int:
         old_icecast = self.settings.radio.icecast_url
+        prev_settings = self.settings
         prev_voice = self.settings.voice
         version = self.db.save_settings(new_settings)
         self.settings = new_settings
         self.rights.settings = new_settings.rights
         self.llm.settings = new_settings.llm
         self.doctrine.settings = new_settings.rag
+        self.doctrine.app_settings = new_settings
         self.economy.settings = new_settings.economy
         self.roast.settings = new_settings.roast
         self.valheim.settings = new_settings.valheim
@@ -476,9 +493,18 @@ class AppRuntime:
             "piper_model_path",
             "silero_vad_path",
             "duplex_ws_url",
+            "duplex_parallel_stt",
+            "kws_model_dir",
             "vad_threshold",
         )
-        if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys):
+        npu_voice_rebuild = any(
+            getattr(new_settings, k) != getattr(prev_settings, k)
+            for k in ("npu_enabled", "npu_hub_url", "npu_timeout_s", "duplex_audit_tap_enabled")
+        )
+        tier_changed = new_settings.runtime_tier != prev_settings.runtime_tier
+        if any(getattr(new_settings.voice, k) != getattr(prev_voice, k) for k in voice_rebuild_keys) or (
+            isinstance(self.voice, DuplexVoiceEngine) and npu_voice_rebuild
+        ) or tier_changed:
             old_voice = self.voice
             self.voice = self._build_voice_engine()
             with contextlib.suppress(RuntimeError):
@@ -487,6 +513,8 @@ class AppRuntime:
                     self.voice.start()
         else:
             self.voice.settings = new_settings.voice  # type: ignore[attr-defined]
+            if isinstance(self.voice, DuplexVoiceEngine):
+                self.voice.app_settings = new_settings
 
         if old_icecast != new_settings.radio.icecast_url and self.ipc.connected:
             with contextlib.suppress(RuntimeError):
@@ -548,6 +576,7 @@ class AppRuntime:
         await self.ipc.stop()
         await self.voice.close()
         await self.tidal.close()
+        await self.doctrine.close()
         await self.llm.close()
         await self.economy.close()
         self.db.close()
@@ -1162,6 +1191,30 @@ class AppRuntime:
         )
         await self.ipc.send_chat(res.reply, target="channel")
         return res.reply
+
+    async def _on_duplex_sidecar(self, speaker_id: int, payload: str, det_cmd: str | None) -> str | None:
+        """Whisper sidecar: DJ commands and doctrine answers, spoken by the duplex model."""
+        ident = await self._resolve_speaker_identity(speaker_id)
+        if det_cmd is None:
+            det_cmd = self.skills.match_voice_utterance(payload)
+        if det_cmd is None:
+            allowed, reason = self.rights.check_command("ask", ident)
+            if not allowed:
+                return reason
+            parts: list[str] = []
+            async for delta in self._stream_ai_turn(payload, ident, analyst=False):
+                parts.append(delta)
+            reply = "".join(parts).strip()
+        else:
+            res = await self.router.dispatch_text(det_cmd, ident)
+            reply = "" if res is None else res.reply
+        if not reply:
+            return None
+        self.events.publish(
+            "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {reply[:120]}"}
+        )
+        await self.ipc.send_chat(reply, target="channel")
+        return reply
 
     # ── Deterministic Command Handlers ───────────────────────────────────────
 

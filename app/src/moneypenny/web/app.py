@@ -25,14 +25,23 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import ValidationError
 
 from moneypenny import __version__
-from moneypenny.config import RightsRule
+from moneypenny.config import (
+    BUILTIN_PROFILES,
+    AppSettings,
+    RightsRule,
+    classify_active_profiles,
+    npu_hub_url_allowed,
+)
 from moneypenny.control import ALIASES, LLM_PROPOSABLE_COMMANDS, BrainDisposer, CommandResult
 from moneypenny.economy import ORE_CATALOG, REFINERY_METHODS, calculate_refinery, sync_ship_list_to_db
 from moneypenny.ingest_schemas import IngestReviewDecision
@@ -1453,6 +1462,89 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
 
     # ── Settings, Rights, Users & Diagnostics (`Track B7`) ───────────────────
 
+    def _initial_npu_status() -> dict[str, Any]:
+        if not runtime.settings.npu_enabled:
+            return {
+                "enabled": False,
+                "online": False,
+                "badge_class": "",
+                "label": "NPU Disabled",
+                "detail": "Enable Hailo-10H NPU offload to monitor /metrics.",
+                "trigger": "",
+            }
+        return {
+            "enabled": True,
+            "online": False,
+            "badge_class": "warn",
+            "label": "Checking NPU...",
+            "detail": runtime.settings.npu_hub_url,
+            "trigger": "load, every 15s",
+        }
+
+    async def _probe_npu_hub_status() -> dict[str, Any]:
+        cfg = runtime.settings
+        if not cfg.npu_enabled:
+            return _initial_npu_status()
+        base = cfg.npu_hub_url.strip().rstrip("/")
+        parsed = urlparse(base)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return {
+                "enabled": True,
+                "online": False,
+                "badge_class": "warn",
+                "label": "NPU Offline (Fail-Open)",
+                "detail": "Invalid NPU hub URL.",
+                "trigger": "every 15s",
+            }
+        if not npu_hub_url_allowed(base):
+            return {
+                "enabled": True,
+                "online": False,
+                "badge_class": "warn",
+                "label": "NPU Offline (Fail-Open)",
+                "detail": "Invalid NPU hub URL.",
+                "trigger": "every 15s",
+            }
+        timeout_s = max(0.05, min(2.0, float(cfg.npu_timeout_s)))
+        try:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                res = await asyncio.wait_for(client.get(f"{base}/metrics"), timeout=timeout_s)
+                probe_path = "/metrics"
+                if res.status_code in (404, 405):
+                    res = await asyncio.wait_for(client.get(f"{base}/health"), timeout=timeout_s)
+                    probe_path = "/health"
+            if res.status_code == 200:
+                return {
+                    "enabled": True,
+                    "online": True,
+                    "badge_class": "ok",
+                    "label": "NPU Online",
+                    "detail": f"{base}{probe_path} (HTTP 200)",
+                    "trigger": "every 15s",
+                }
+            return {
+                "enabled": True,
+                "online": False,
+                "badge_class": "warn",
+                "label": "NPU Offline (Fail-Open)",
+                "detail": f"{base}{probe_path} returned HTTP {res.status_code}",
+                "trigger": "every 15s",
+            }
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError) as exc:
+            return {
+                "enabled": True,
+                "online": False,
+                "badge_class": "warn",
+                "label": "NPU Offline (Fail-Open)",
+                "detail": f"{base} unreachable ({type(exc).__name__})",
+                "trigger": "every 15s",
+            }
+
+    @app.get("/partials/npu-status", response_class=HTMLResponse)
+    async def partial_npu_status(request: Request, _sess: dict[str, Any] = Depends(_require_user)) -> Response:
+        status = await _probe_npu_hub_status()
+        return _TEMPLATES.TemplateResponse(request, "partials/npu_status.html", {"npu_status": status})
+
     @app.get("/settings", response_class=HTMLResponse)
     async def settings_page(request: Request, sess: dict[str, Any] = Depends(_require_user)) -> Response:
         is_admin = Role.parse(str(sess.get("role", ""))) >= Role.ADMIN
@@ -1469,6 +1561,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 sess,
                 "settings",
                 cfg=runtime.settings,
+                available_profiles=BUILTIN_PROFILES,
+                npu_status=_initial_npu_status(),
                 aliases_text=aliases_text,
                 command_overrides_text=command_overrides_text,
                 ts_server_groups=ts_groups,
@@ -1506,6 +1600,47 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         if "idle_channel" in form:
             updated.idle_channel = str(form.get("idle_channel") or "").strip()
         updated.auto_follow = _chk("auto_follow", updated.auto_follow)
+
+        # Runtime Tier, Domain Profiles & Hailo-10H NPU
+        if "runtime_tier" in form and str(form.get("runtime_tier")) in ("solo_legacy", "hybrid_npu", "org_full"):
+            updated.runtime_tier = str(form.get("runtime_tier"))  # type: ignore[assignment]
+        if "_profiles_present" in form or "active_profiles" in form:
+            raw_profiles = [str(v).strip() for v in form.getlist("active_profiles") if str(v).strip()]
+            expanded: list[str] = []
+            for item in raw_profiles:
+                expanded.extend(part.strip() for part in item.split(",") if part.strip())
+            cleaned, reason = classify_active_profiles(expanded)
+            if reason is not None:
+                log.warning("Rejected active profiles")
+                return HTMLResponse(
+                    f'<div class="flash error">{html.escape(reason)}</div>',
+                    status_code=400,
+                )
+            updated.active_profiles = cleaned
+        updated.npu_enabled = _chk("npu_enabled", updated.npu_enabled)
+        if "npu_hub_url" in form:
+            updated.npu_hub_url = str(form.get("npu_hub_url") or "").strip()
+        if "npu_timeout_s" in form and str(form.get("npu_timeout_s")).strip():
+            try:
+                updated.npu_timeout_s = max(0.05, min(60.0, float(str(form.get("npu_timeout_s")))))
+            except ValueError:
+                return HTMLResponse(
+                    '<div class="flash error">NPU Timeout must be a valid number (0.05–60 seconds).</div>',
+                    status_code=400,
+                )
+        updated.vision_triage_enabled = _chk("vision_triage_enabled", updated.vision_triage_enabled)
+        updated.music_radio_enabled = _chk("music_radio_enabled", updated.music_radio_enabled)
+        if "vision_min_confidence" in form and str(form.get("vision_min_confidence")).strip():
+            try:
+                updated.vision_min_confidence = float(str(form.get("vision_min_confidence")))
+            except ValueError:
+                return HTMLResponse(
+                    '<div class="flash error">Vision minimum confidence must be a number from 0 to 1.</div>',
+                    status_code=400,
+                )
+        if "vision_vlm_model" in form:
+            updated.vision_vlm_model = str(form.get("vision_vlm_model") or "").strip()
+        updated.duplex_audit_tap_enabled = _chk("duplex_audit_tap_enabled", updated.duplex_audit_tap_enabled)
 
         # HUD
         updated.hud.enabled = _chk("hud_enabled", updated.hud.enabled)
@@ -1735,7 +1870,12 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             if src_key in form:
                 updated.rights.classification_groups[cls_key] = _split_csv(str(form.get(src_key) or ""))
 
-        ver = runtime.reload_settings(updated)
+        try:
+            validated = AppSettings.model_validate(updated.model_dump())
+        except (ValidationError, ValueError) as exc:
+            log.warning("Settings validation failed (%s)", type(exc).__name__)
+            return HTMLResponse('<div class="flash error">Settings validation failed.</div>', status_code=400)
+        ver = runtime.reload_settings(validated)
         return HTMLResponse(f'<div class="flash">Settings saved &amp; hot-reloaded (version {ver}).</div>')
 
     @app.post("/actions/users/create", response_class=HTMLResponse)

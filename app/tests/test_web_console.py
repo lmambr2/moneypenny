@@ -10,8 +10,9 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from moneypenny.config import RuntimePaths, Secrets
+from moneypenny.config import AppSettings, RuntimePaths, Secrets, npu_hub_url_allowed
 from moneypenny.runtime import AppRuntime
 from moneypenny.web.app import create_app
 
@@ -41,6 +42,26 @@ def _make_runtime(tmp_path: Path) -> AppRuntime:
         stt_api_key="SUPER_SECRET_STT_KEY",
     )
     return AppRuntime(paths, secrets)
+
+
+def test_npu_hub_url_allowed_rejects_public_and_link_local():
+    assert npu_hub_url_allowed("http://169.254.169.254/") is False
+    assert npu_hub_url_allowed("http://1.1.1.1/") is False
+    assert npu_hub_url_allowed("https://example.com/") is False
+    assert npu_hub_url_allowed("http://[fe80::1]/") is False
+
+
+def test_npu_hub_url_allowed_accepts_loopback_and_private():
+    assert npu_hub_url_allowed("http://127.0.0.1:18095") is True
+    assert npu_hub_url_allowed("http://192.168.1.250:18095") is True
+    assert npu_hub_url_allowed("http://10.1.2.3:18095") is True
+    assert npu_hub_url_allowed("http://100.64.0.1:18095") is True
+    assert npu_hub_url_allowed("http://localhost:18095") is True
+
+
+def test_app_settings_rejects_public_npu_hub_url():
+    with pytest.raises(ValidationError):
+        AppSettings(npu_hub_url="http://169.254.169.254/")
 
 
 def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) -> None:
@@ -151,6 +172,33 @@ def test_operator_console_auth_csrf_secret_masking_and_zero_cdn(tmp_path: Path) 
     assert runtime.settings.radio.mood_filter == []
     assert runtime.settings.radio.bpm_max is None
     assert runtime.settings.radio.bumper_topics == []
+
+    # Music radio director toggle + vision minimum confidence round-trip
+    r_music = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "music_radio_enabled": "on",
+            "vision_min_confidence": "0.4",
+        },
+    )
+    assert r_music.status_code == 200
+    assert runtime.settings.music_radio_enabled is True
+    assert runtime.settings.vision_min_confidence == 0.4
+
+    # Non-loopback/non-private NPU hub URL is rejected without leaking exception details
+    r_bad_npu = client.post(
+        "/actions/settings/save",
+        headers={"X-CSRF-Token": csrf},
+        data={
+            "npu_hub_url": "http://169.254.169.254/",
+        },
+    )
+    assert r_bad_npu.status_code == 400
+    assert "Settings validation failed." in r_bad_npu.text
+    assert "169.254.169.254" not in r_bad_npu.text
+    assert "ValidationError" not in r_bad_npu.text
+    assert "Traceback" not in r_bad_npu.text
 
     # Create a low-privilege member user and confirm rank gating on web actions
     runtime.db.create_user("pilot", "PilotPassword123!", role="member")
