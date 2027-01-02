@@ -12,9 +12,7 @@ Security & reliability guarantees:
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import datetime as dt
-import html
+import datetime
 import json
 import logging
 import os
@@ -22,56 +20,26 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import httpx
 
 from moneypenny.config import MusicSettings
-from moneypenny.music import Track, is_safe_public_url_async, resolve_youtube
+
+if TYPE_CHECKING:
+    from moneypenny.music import Track
 
 log = logging.getLogger(__name__)
 
 TIDAL_HOSTS = {"tidal.com", "www.tidal.com", "listen.tidal.com", "embed.tidal.com"}
 SPOTIFY_HOSTS = {"open.spotify.com", "spotify.com", "www.spotify.com"}
 _TIDAL_CDN_SUFFIXES = (".audio.tidal.com", ".resources.tidal.com")
-_STREAM_CACHE_TTL_SEC = 240.0
-
-_QUALITY_ATTR_MAP: dict[str, str] = {
-    "LOSSLESS": "high_lossless",
-    "HIGH": "low_320k",
-    "LOW": "low_96k",
-    "HI_RES_LOSSLESS": "hi_res_lossless",
-    "HI_RES": "hi_res_lossless",
-}
 
 _TS_BBCODE_URL_RE = re.compile(r"^\[url=(https?://[^\]\s]+)\](.*?)\[/url\]$", re.IGNORECASE | re.DOTALL)
 _TS_BBCODE_SIMPLE_URL_RE = re.compile(r"^\[url\](https?://[^\[\]\s]+)\[/url\]$", re.IGNORECASE)
 _ANGLE_URL_RE = re.compile(r"^<(https?://[^>\s]+)>$")
-
-_TIDAL_TRACK_RE = re.compile(
-    r"(?:^tidal:track:(\d+)$)|(?:/(?:album/\d+/)?tracks?/(\d+)(?:/|$))",
-    re.IGNORECASE,
-)
-_TIDAL_PLAYLIST_RE = re.compile(
-    r"(?:^tidal:playlist:([0-9a-fA-F-]{8,})$)|(?:/playlists?/([0-9a-fA-F-]{8,})(?:/|$))",
-    re.IGNORECASE,
-)
-_TIDAL_ALBUM_RE = re.compile(
-    r"(?:^tidal:album:(\d+)$)|(?:/albums?/(\d+)(?:/|$))",
-    re.IGNORECASE,
-)
-_OG_TITLE_RE = re.compile(
-    r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
-    re.IGNORECASE,
-)
-_OG_TITLE_ALT_RE = re.compile(
-    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']',
-    re.IGNORECASE,
-)
-_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 
 def _unwrap_ref(raw: str) -> str:
@@ -123,770 +91,892 @@ def is_spotify_url_or_ref(raw: str) -> bool:
     return host in SPOTIFY_HOSTS or host.endswith(".spotify.com")
 
 
-def parse_tidal_ref(raw: str) -> tuple[Literal["track", "album", "playlist"], str] | None:
-    """Extract `("track"|"album"|"playlist", id)` from a Tidal URL or `tidal:` URI."""
-    s = _unwrap_ref(raw)
-    if not s:
-        return None
-    if s.lower().startswith("tidal:"):
-        target = s
-    elif is_tidal_url_or_ref(s):
-        _, target = _safe_host(s)
-    else:
-        return None
+def _music():
+    """Import music lazily so music.py can re-export this module without a cycle."""
+    import moneypenny.music as music
 
-    if m := _TIDAL_TRACK_RE.search(target):
-        tid = m.group(1) or m.group(2)
-        if tid:
-            return "track", tid
-    if m := _TIDAL_PLAYLIST_RE.search(target):
-        pid = m.group(1) or m.group(2)
-        if pid:
-            return "playlist", pid
-    if m := _TIDAL_ALBUM_RE.search(target):
-        aid = m.group(1) or m.group(2)
-        if aid:
-            return "album", aid
+    return music
+
+
+_TIDAL_HOSTS = {"tidal.com", "www.tidal.com", "listen.tidal.com", "embed.tidal.com"}
+_TIDAL_PATH_RE = re.compile(r"^/(?:browse/)?(track|album|playlist|mix)/([A-Za-z0-9-]+)")
+_TIDAL_URI_RE = re.compile(r"^tidal:(track|album|playlist|mix):([A-Za-z0-9-]+)$", re.IGNORECASE)
+_TIDAL_KEY_RE = re.compile(r"^(?:stream:)?tidal:(\d+)$", re.IGNORECASE)
+_TIDAL_QUALITIES = ("LOW", "HIGH", "LOSSLESS", "HI_RES_LOSSLESS")
+
+def parse_tidal_ref(raw: str) -> tuple[str, str] | None:
+    """Parse a Tidal URL or `tidal:<kind>:<id>` URI into `(kind, id)`."""
+    cleaned = raw.strip()
+    m_uri = _TIDAL_URI_RE.match(cleaned)
+    if m_uri:
+        return m_uri.group(1).lower(), m_uri.group(2)
+    host, path = _music()._url_host_and_path(cleaned)
+    if host in _TIDAL_HOSTS:
+        m_path = _TIDAL_PATH_RE.match(path)
+        if m_path:
+            return m_path.group(1).lower(), m_path.group(2)
     return None
 
 
-def _clean_tidal_page_title(raw_title: str) -> str:
-    title = html.unescape(raw_title).strip()
-    title = re.sub(r"\s*\|\s*TIDAL\s*$", "", title, flags=re.IGNORECASE)
-    title = re.sub(r"\s+on\s+TIDAL\s*$", "", title, flags=re.IGNORECASE)
-    title = re.sub(r"\s*-\s*song and lyrics by\s+", " - ", title, flags=re.IGNORECASE)
-    return " ".join(title.split()).strip()
+def _extract_tidal_track_id(raw_or_key: str) -> int | None:
+    cleaned = raw_or_key.strip()
+    m_key = _TIDAL_KEY_RE.match(cleaned)
+    if m_key:
+        return int(m_key.group(1))
+    ref = parse_tidal_ref(cleaned)
+    if ref and ref[0] == "track" and ref[1].isdigit():
+        return int(ref[1])
+    return None
 
 
-def _extract_field(raw_val: Any) -> Any:
-    if isinstance(raw_val, dict) and "data" in raw_val:
-        return raw_val["data"]
-    return raw_val
+def _resolve_quality_enum(tidalapi_mod: Any, quality: str) -> Any:
+    q_norm = quality.strip().upper()
+    q_cls = tidalapi_mod.Quality
+    mapping = {
+        "LOW": q_cls.low_96k,
+        "HIGH": q_cls.low_320k,
+        "LOSSLESS": q_cls.high_lossless,
+        "HI_RES_LOSSLESS": q_cls.hi_res_lossless,
+    }
+    return mapping.get(q_norm, q_cls.high_lossless)
 
 
-def _validate_bridge_url(raw: str) -> str:
-    cleaned = raw.strip().rstrip("/")
+def _parse_tidal_token_payload(raw_text: str) -> dict[str, Any] | None:
+    """Parse flat JSON, tidalapi nested JSON, or a plain bearer token string."""
+    cleaned = raw_text.strip()
     if not cleaned:
-        return ""
+        return None
+    if cleaned.startswith("{"):
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        def _val(key: str) -> Any:
+            v = data.get(key)
+            if isinstance(v, dict) and "data" in v:
+                return v.get("data")
+            return v
+
+        access_token = str(_val("access_token") or "").strip()
+        refresh_token = str(_val("refresh_token") or "").strip()
+        token_type = str(_val("token_type") or "Bearer").strip() or "Bearer"
+        expiry_raw = _val("expiry_time")
+        expiry_time: datetime.datetime | str | None = None
+        if isinstance(expiry_raw, str) and expiry_raw.strip():
+            expiry_time = expiry_raw.strip()
+        elif isinstance(expiry_raw, datetime.datetime):
+            expiry_time = expiry_raw
+        is_pkce = bool(_val("is_pkce")) if _val("is_pkce") is not None else False
+        if not access_token and not refresh_token:
+            return None
+        return {
+            "token_type": token_type,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expiry_time": expiry_time,
+            "is_pkce": is_pkce,
+        }
+    return {
+        "token_type": "Bearer",
+        "access_token": cleaned,
+        "refresh_token": "",
+        "expiry_time": None,
+        "is_pkce": False,
+    }
+
+
+def _media_track_to_track(item: Any, *, requested_by: str = "") -> Track | None:
+    raw_id = getattr(item, "id", None)
+    if raw_id is None:
+        return None
     try:
-        parsed = urlparse(cleaned)
-    except ValueError:
-        return ""
-    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or not parsed.hostname:
-        return ""
-    return cleaned
+        tid = int(raw_id)
+    except (TypeError, ValueError):
+        return None
+    name = str(getattr(item, "name", "") or "").strip()
+    if not name:
+        return None
+    artists_list = getattr(item, "artists", None)
+    artist = ""
+    if isinstance(artists_list, (list, tuple)) and artists_list:
+        names = [str(getattr(a, "name", "") or "").strip() for a in artists_list]
+        artist = ", ".join(n for n in names if n)
+    if not artist:
+        single_artist = getattr(item, "artist", None)
+        artist = str(getattr(single_artist, "name", "") or "").strip()
+    album_obj = getattr(item, "album", None)
+    album = str(getattr(album_obj, "name", "") or "").strip()
+    duration = float(getattr(item, "duration", 0.0) or 0.0)
+    return _music().Track(
+        track_key=f"tidal:{tid}",
+        platform="tidal",
+        source=f"https://tidal.com/browse/track/{tid}",
+        title=name,
+        artist=artist,
+        album=album,
+        duration_sec=duration,
+        requested_by=requested_by,
+    )
 
 
-def _track_artist_name(t: Any) -> str:
-    artist = getattr(t, "artist", None)
-    if artist is not None and getattr(artist, "name", None):
-        return str(artist.name)
-    artists = getattr(t, "artists", None) or []
-    if artists and getattr(artists[0], "name", None):
-        return str(artists[0].name)
-    return "Tidal"
-
-
-def _track_album_name(t: Any) -> str:
-    album = getattr(t, "album", None)
-    if album is not None and getattr(album, "name", None):
-        return str(album.name)
-    return "Tidal"
-
-
-def _apply_quality_sync(session: Any, tidalapi_mod: Any, quality_str: str) -> None:
-    attr = _QUALITY_ATTR_MAP.get(quality_str.upper(), "high_lossless")
-    quality_val = getattr(tidalapi_mod.Quality, attr, None)
-    if quality_val is not None:
-        session.audio_quality = quality_val
-
-
-def _extract_stream_url_sync(session: Any, tidalapi_mod: Any, track: Any, quality_str: str) -> str | None:
+def _extract_playable_tidal_url(track_obj: Any) -> str | None:
+    """Return a single-file playable CDN URL via `get_url()` or unencrypted BTS manifest fallback."""
     try:
-        u = track.get_url()
-        if isinstance(u, str) and u.startswith(("https://", "http://")):
-            return u
-    except Exception as exc:
-        log.debug("tidal track.get_url() unavailable: %s", exc)
-
-    def _try_manifest() -> str | None:
-        stream = track.get_stream()
+        direct_url = track_obj.get_url()
+        if direct_url:
+            return str(direct_url)
+    except Exception as exc:  # noqa: BLE001 - fall back to stream manifest inspection
+        log.debug("Tidal get_url unavailable (%s); trying stream manifest", type(exc).__name__)
+    try:
+        stream = track_obj.get_stream()
         manifest = stream.get_stream_manifest()
         if getattr(manifest, "is_encrypted", False):
             return None
-        urls = manifest.get_urls() if hasattr(manifest, "get_urls") else getattr(manifest, "urls", None)
-        if (
-            isinstance(urls, list)
-            and len(urls) == 1
-            and isinstance(urls[0], str)
-            and urls[0].startswith(("https://", "http://"))
-        ):
-            return urls[0]
-        return None
-
-    try:
-        found = _try_manifest()
-        if found:
-            return found
-    except Exception as exc:
-        log.debug("tidal manifest extraction failed: %s", exc)
-
-    if quality_str.upper() in ("HI_RES_LOSSLESS", "HI_RES"):
-        prev_quality = getattr(session, "audio_quality", None)
-        fallback_q = getattr(tidalapi_mod.Quality, "high_lossless", None)
-        if fallback_q is not None and prev_quality != fallback_q:
-            try:
-                session.audio_quality = fallback_q
-                return _try_manifest()
-            except Exception as exc:
-                log.debug("tidal LOSSLESS fallback extraction failed: %s", exc)
-            finally:
-                if prev_quality is not None:
-                    session.audio_quality = prev_quality
+        urls = list(manifest.get_urls() or [])
+        if len(urls) == 1 and urls[0]:
+            return str(urls[0])
+    except Exception as exc:  # noqa: BLE001 - caller may retry LOSSLESS or fallback
+        log.debug("Tidal get_stream manifest unavailable (%s)", type(exc).__name__)
     return None
 
 
-@dataclass
-class _PendingLogin:
-    verification_uri_complete: str
-    user_code: str
-    expires_at: float
-    task: asyncio.Task[None] | None = None
+def _import_tidalapi() -> Any | None:
+    try:
+        import tidalapi  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return tidalapi
 
 
-class TidalBridge:
-    """Dual-mode Tidal HiFi resolver supporting native `tidalapi` and external `:8081` sidecar."""
+def _new_tidal_session(tidalapi_mod: Any, q_enum: Any) -> Any:
+    cfg_cls = getattr(tidalapi_mod, "Config", None)
+    sess = tidalapi_mod.Session(cfg_cls(quality=q_enum)) if cfg_cls is not None else tidalapi_mod.Session()
+    _set_session_quality(sess, q_enum)
+    return sess
+
+
+def _get_session_quality(sess: Any) -> Any:
+    cfg = getattr(sess, "config", None)
+    if cfg is not None and hasattr(cfg, "quality"):
+        return cfg.quality
+    return getattr(sess, "audio_quality", None)
+
+
+def _set_session_quality(sess: Any, q_enum: Any) -> None:
+    cfg = getattr(sess, "config", None)
+    if cfg is not None and hasattr(cfg, "quality"):
+        cfg.quality = q_enum
+    elif hasattr(sess, "audio_quality"):
+        sess.audio_quality = q_enum
+
+
+class TidalSessionManager:
+    """Thread-safe dual-mode Tidal HiFi manager (native `tidalapi` + optional external `:8081` bridge)."""
 
     def __init__(
         self,
-        data_dir: Path,
-        get_music_settings: Callable[[], MusicSettings],
+        session_file: Path | None = None,
         *,
-        tidal_token: str = "",
-        on_activity: Callable[[str], None] | None = None,
-        http_client: httpx.AsyncClient | None = None,
+        get_music_settings: Callable[[], MusicSettings] | None = None,
     ) -> None:
-        self._data_dir = Path(data_dir).resolve()
+        self.session_file = session_file
         self._get_music_settings = get_music_settings
-        self._tidal_token = tidal_token.strip()
-        self._on_activity = on_activity
-        self._owns_http = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=8.0, follow_redirects=False)
-        env_session_file = os.environ.get("TIDAL_SESSION_FILE", "").strip()
-        self.session_file = (
-            Path(env_session_file).expanduser().resolve()
-            if env_session_file
-            else (self._data_dir / ".tidal-session.json")
-        )
-        self._lock = threading.Lock()
-        self._session: Any = None
-        self._pending_login: _PendingLogin | None = None
-        self._stream_cache: dict[str, tuple[str, float]] = {}
+        self._lock = threading.RLock()
+        self._session: Any | None = None
+        self._pending_login: dict[str, Any] | None = None
+        self._ext_stream_cache: dict[int, tuple[str, float]] = {}
 
     def effective_bridge_url(self) -> str:
-        cfg_url = _validate_bridge_url(self._get_music_settings().tidal_bridge_url)
-        if cfg_url:
-            return cfg_url
+        """Return configured external `:8081` bridge URL (settings -> TIDAL_BRIDGE_URL -> STREAM_BRIDGE_URL)."""
+        if self._get_music_settings is not None:
+            try:
+                cfg_url = str(self._get_music_settings().tidal_bridge_url or "").strip()
+                if cfg_url:
+                    return cfg_url.rstrip("/")
+            except Exception:  # noqa: BLE001
+                log.debug("Failed reading music.tidal_bridge_url")
         for env_key in ("TIDAL_BRIDGE_URL", "STREAM_BRIDGE_URL"):
-            val = _validate_bridge_url(os.environ.get(env_key, ""))
-            if val:
-                return val
+            env_val = str(os.environ.get(env_key) or "").strip()
+            if env_val:
+                return env_val.rstrip("/")
         return ""
 
-    def _quality(self) -> str:
-        q = str(self._get_music_settings().tidal_quality or "LOSSLESS").upper()
-        return q if q in _QUALITY_ATTR_MAP else "LOSSLESS"
-
-    def _load_tidalapi(self) -> Any | None:
-        try:
-            import tidalapi  # type: ignore[import-untyped]
-
-            return tidalapi
-        except ImportError:
-            log.warning("tidalapi package is not installed (install optional extra 'streams')")
-            return None
-
-    def _save_session_sync(self, session: Any) -> None:
-        try:
-            self.session_file.parent.mkdir(parents=True, exist_ok=True)
-            exp = getattr(session, "expiry_time", None)
-            payload = {
-                "token_type": getattr(session, "token_type", None) or "Bearer",
-                "access_token": getattr(session, "access_token", None),
-                "refresh_token": getattr(session, "refresh_token", None),
-                "expiry_time": exp.isoformat() if isinstance(exp, dt.datetime) else (str(exp) if exp else None),
-                "is_pkce": bool(getattr(session, "is_pkce", False)),
-            }
-            tmp = self.session_file.with_name(f"{self.session_file.name}.tmp.{os.getpid()}")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh)
-                if os.name == "posix":
-                    os.chmod(tmp, 0o600)
-                os.replace(tmp, self.session_file)
-            except Exception:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-                raise
-        except Exception as exc:
-            log.warning("Failed to save Tidal session file: %s", exc)
-
-    def _load_session_file_sync(self, session: Any) -> bool:
-        if not self.session_file.is_file():
-            return False
-        try:
-            data = json.loads(self.session_file.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return False
-            token_type = _extract_field(data.get("token_type")) or "Bearer"
-            access_token = _extract_field(data.get("access_token"))
-            refresh_token = _extract_field(data.get("refresh_token"))
-            raw_exp = _extract_field(data.get("expiry_time"))
-            is_pkce = bool(_extract_field(data.get("is_pkce")) or False)
-            if not access_token:
-                return False
-            expiry_time: dt.datetime | None = None
-            if isinstance(raw_exp, str) and raw_exp.strip():
-                try:
-                    expiry_time = dt.datetime.fromisoformat(raw_exp.strip())
-                except ValueError:
-                    expiry_time = None
-            ok = bool(
-                session.load_oauth_session(
-                    str(token_type),
-                    str(access_token),
-                    str(refresh_token) if refresh_token else None,
-                    expiry_time,
-                    is_pkce=is_pkce,
-                )
-            )
-            if ok:
-                self._save_session_sync(session)
-            return ok
-        except Exception as exc:
-            log.warning("Failed to load Tidal session file: %s", exc)
-            return False
-
-    def _check_session_logged_in_sync(self, session: Any) -> bool:
-        if session is None:
-            return False
-        try:
-            return bool(session.check_login())
-        except Exception:
-            return False
-
-    def _ensure_session_sync(self) -> tuple[Any, Any] | tuple[None, None]:
-        tidalapi_mod = self._load_tidalapi()
-        if tidalapi_mod is None:
-            return None, None
-        with self._lock:
-            if self._session is not None and self._check_session_logged_in_sync(self._session):
-                _apply_quality_sync(self._session, tidalapi_mod, self._quality())
-                return self._session, tidalapi_mod
-            session = tidalapi_mod.Session()
-            _apply_quality_sync(session, tidalapi_mod, self._quality())
-            if self._load_session_file_sync(session):
-                self._session = session
-                return session, tidalapi_mod
-            if self._tidal_token:
-                try:
-                    if session.load_oauth_session("Bearer", self._tidal_token, None, None):
-                        self._session = session
-                        return session, tidalapi_mod
-                except Exception as exc:
-                    log.warning("TIDAL_TOKEN load_oauth_session failed: %s", exc)
-            self._session = None
-            return None, None
-
-    def _native_is_logged_in_sync(self) -> bool:
-        session, _ = self._ensure_session_sync()
-        return session is not None
-
-    def _cache_stream_url(self, tid: str, stream_url: str) -> None:
-        self._stream_cache[str(tid)] = (stream_url, time.monotonic() + _STREAM_CACHE_TTL_SEC)
-
-    def _get_cached_stream_url(self, tid: str) -> str | None:
-        entry = self._stream_cache.get(str(tid))
-        if not entry:
-            return None
-        url, expires = entry
-        if time.monotonic() < expires:
-            return url
-        self._stream_cache.pop(str(tid), None)
-        return None
-
-    async def _validate_stream_url(self, stream_url: str) -> bool:
-
-        cfg = self._get_music_settings()
-        return await is_safe_public_url_async(
-            stream_url,
-            allow_lan=cfg.allow_lan_streams,
-            allowed_hosts=cfg.allowed_stream_hosts,
-        )
-
-    async def external_health(self) -> dict[str, Any]:
+    async def _ext_health(self) -> dict[str, Any]:
         base = self.effective_bridge_url()
         if not base:
-            return {"configured": False, "reachable": False, "logged_in": False, "url": ""}
+            return {"configured": False, "url": "", "reachable": False, "logged_in": False}
         try:
-            res = await self._http.get(f"{base}/health", timeout=3.0)
-            if res.status_code == 200:
-                data = res.json()
-                return {
-                    "configured": True,
-                    "reachable": True,
-                    "logged_in": bool(data.get("loggedIn")),
-                    "url": base,
-                }
-        except Exception as exc:
-            log.debug("External tidal-bridge health probe failed (%s): %s", base, exc)
-        return {"configured": True, "reachable": False, "logged_in": False, "url": base}
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                res = await client.get(f"{base}/health")
+                if res.status_code == 200:
+                    data = res.json() if res.content else {}
+                    logged = bool(
+                        data.get("logged_in")
+                        or data.get("tidal_logged_in")
+                        or data.get("authenticated")
+                        or data.get("ok")
+                    )
+                    return {"configured": True, "url": base, "reachable": True, "logged_in": logged}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("External Tidal bridge /health failed (%s)", type(exc).__name__)
+        return {"configured": True, "url": base, "reachable": False, "logged_in": False}
 
-    async def _resolve_track_external(self, uri: str, *, requested_by: str = "") -> tuple[Track, str] | None:
-
+    async def _ext_resolve(self, uri: str) -> dict[str, Any] | None:
         base = self.effective_bridge_url()
         if not base:
             return None
         try:
-            res = await self._http.get(f"{base}/resolve", params={"uri": uri}, timeout=8.0)
-            if res.status_code != 200:
-                log.debug("External tidal-bridge /resolve returned %s", res.status_code)
-                return None
-            data = res.json()
-        except Exception as exc:
-            log.warning("External tidal-bridge /resolve failed: %s", exc)
-            return None
-        stream_url = str(data.get("streamUrl") or "").strip()
-        if not stream_url or not await self._validate_stream_url(stream_url):
-            return None
-        parsed = parse_tidal_ref(uri)
-        tid = parsed[1] if parsed and parsed[0] == "track" else str(data.get("id") or uri).strip()
-        canonical_source = f"https://tidal.com/browse/track/{tid}" if tid.isdigit() else uri
-        track = Track(
-            track_key=f"tidal:{tid}",
-            platform="tidal",
-            source=canonical_source,
-            title=str(data.get("title") or f"Tidal {tid}"),
-            artist=str(data.get("artist") or "Tidal"),
-            album=str(data.get("album") or "Tidal"),
-            duration_sec=float(data.get("durationSec") or 0.0),
-            requested_by=requested_by,
-        )
-        return track, stream_url
-
-    async def _resolve_playlist_external(
-        self,
-        uri: str,
-        *,
-        requested_by: str = "",
-        limit: int = 50,
-    ) -> list[Track]:
-
-        base = self.effective_bridge_url()
-        if not base:
-            return []
-        try:
-            res = await self._http.get(f"{base}/playlist", params={"uri": uri}, timeout=10.0)
-            if res.status_code != 200:
-                return []
-            data = res.json()
-        except Exception as exc:
-            log.warning("External tidal-bridge /playlist failed: %s", exc)
-            return []
-        rows = data.get("tracks") or []
-        out: list[Track] = []
-        for row in rows[:limit]:
-            if not isinstance(row, dict):
-                continue
-            row_uri = str(row.get("uri") or "").strip()
-            parsed = parse_tidal_ref(row_uri)
-            tid = str(row.get("id") or (parsed[1] if parsed else "")).strip()
-            if not tid:
-                continue
-            canonical_source = row_uri or f"https://tidal.com/browse/track/{tid}"
-            out.append(
-                Track(
-                    track_key=f"tidal:{tid}",
-                    platform="tidal",
-                    source=canonical_source,
-                    title=str(row.get("title") or f"Tidal {tid}"),
-                    artist=str(row.get("artist") or "Tidal"),
-                    album=str(row.get("album") or "Tidal"),
-                    duration_sec=float(row.get("durationSec") or 0.0),
-                    requested_by=requested_by,
-                )
-            )
-        return out
-
-    def _resolve_track_native_sync(self, tid: int) -> tuple[str | None, str, str, str, float] | None:
-        session, tidalapi_mod = self._ensure_session_sync()
-        if session is None or tidalapi_mod is None:
-            return None
-        quality = self._quality()
-        track_obj = session.track(tid)
-        if track_obj is None:
-            return None
-        stream_url = _extract_stream_url_sync(session, tidalapi_mod, track_obj, quality)
-        name = str(getattr(track_obj, "name", "") or f"Tidal {tid}")
-        artist = _track_artist_name(track_obj)
-        album = _track_album_name(track_obj)
-        dur = float(getattr(track_obj, "duration", 0.0) or 0.0)
-        return stream_url, name, artist, album, dur
-
-    def _resolve_collection_native_sync(
-        self,
-        kind: Literal["album", "playlist"],
-        cid: str,
-        limit: int,
-    ) -> list[tuple[str, str, str, str, float]]:
-        session, _ = self._ensure_session_sync()
-        if session is None:
-            return []
-        obj = session.playlist(cid) if kind == "playlist" else session.album(cid)
-        if obj is None:
-            return []
-        try:
-            tracks = obj.tracks(limit=limit) if callable(getattr(obj, "tracks", None)) else list(obj.tracks)
-        except Exception:
-            tracks = getattr(obj, "items", lambda: [])()
-        rows: list[tuple[str, str, str, str, float]] = []
-        for t in (tracks or [])[:limit]:
-            tid = getattr(t, "id", None)
-            if tid is None:
-                continue
-            rows.append(
-                (
-                    str(tid),
-                    str(getattr(t, "name", "") or f"Tidal {tid}"),
-                    _track_artist_name(t),
-                    _track_album_name(t),
-                    float(getattr(t, "duration", 0.0) or 0.0),
-                )
-            )
-        return rows
-
-    def _search_tracks_native_sync(self, query: str, limit: int) -> list[tuple[str, str, str, str, float]]:
-        session, tidalapi_mod = self._ensure_session_sync()
-        if session is None or tidalapi_mod is None:
-            return []
-        res = session.search(query, models=[tidalapi_mod.Track], limit=limit)
-        tracks = (res or {}).get("tracks") or []
-        out: list[tuple[str, str, str, str, float]] = []
-        for t in tracks[:limit]:
-            tid = getattr(t, "id", None)
-            if tid is None:
-                continue
-            out.append(
-                (
-                    str(tid),
-                    str(getattr(t, "name", "") or f"Tidal {tid}"),
-                    _track_artist_name(t),
-                    _track_album_name(t),
-                    float(getattr(t, "duration", 0.0) or 0.0),
-                )
-            )
-        return out
-
-    async def _scrape_public_tidal_title(self, tid: str) -> str | None:
-        for page_url in (f"https://embed.tidal.com/tracks/{tid}", f"https://tidal.com/browse/track/{tid}"):
-            try:
-                res = await self._http.get(page_url, timeout=5.0)
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                res = await client.get(f"{base}/resolve", params={"uri": uri})
                 if res.status_code != 200:
-                    continue
-                body = res.text[:65536]
-                for pattern in (_OG_TITLE_RE, _OG_TITLE_ALT_RE, _HTML_TITLE_RE):
-                    if m := pattern.search(body):
-                        cleaned = _clean_tidal_page_title(m.group(1))
-                        if cleaned and cleaned.lower() != "tidal":
-                            return cleaned
-            except Exception as exc:
-                log.debug("Tidal metadata scrape failed for %s: %s", page_url, exc)
-        return None
+                    return None
+                data = res.json()
+                return data if isinstance(data, dict) else None
+        except Exception as exc:  # noqa: BLE001
+            log.debug("External Tidal bridge /resolve failed (%s)", type(exc).__name__)
+            return None
+
+    async def _ext_playlist(self, uri: str) -> list[dict[str, Any]] | None:
+        base = self.effective_bridge_url()
+        if not base:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                res = await client.get(f"{base}/playlist", params={"uri": uri})
+                if res.status_code != 200:
+                    return None
+                data = res.json()
+                items = data.get("tracks") if isinstance(data, dict) else data
+                return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else None
+        except Exception as exc:  # noqa: BLE001
+            log.debug("External Tidal bridge /playlist failed (%s)", type(exc).__name__)
+            return None
+
+    async def close(self) -> None:
+        """Clear cached ephemeral stream URLs on shutdown."""
+        self._ext_stream_cache.clear()
+
+    def _safe_session_path(self) -> Path | None:
+        if self.session_file is None:
+            return None
+        parent = self.session_file.parent.resolve()
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "posix":
+            os.chmod(parent, 0o700)
+        target = self.session_file.resolve()
+        if os.path.commonpath([str(parent), str(target)]) != str(parent) or target.parent != parent:
+            raise ValueError("Invalid Tidal session file path")
+        return target
+
+    def _save_session_locked(self, sess: Any) -> None:
+        target = self._safe_session_path()
+        if target is None:
+            return
+        expiry = getattr(sess, "expiry_time", None)
+        if isinstance(expiry, datetime.datetime):
+            expiry_iso: str | None = expiry.isoformat()
+        elif isinstance(expiry, str) and expiry.strip():
+            expiry_iso = expiry.strip()
+        else:
+            expiry_iso = None
+        payload = {
+            "token_type": {"data": str(getattr(sess, "token_type", "Bearer") or "Bearer")},
+            "session_id": {"data": getattr(sess, "session_id", None)},
+            "access_token": {"data": str(getattr(sess, "access_token", "") or "")},
+            "refresh_token": {"data": getattr(sess, "refresh_token", None)},
+            "is_pkce": {"data": bool(getattr(sess, "is_pkce", False))},
+            "expiry_time": {"data": expiry_iso},
+        }
+        tmp = target.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            if os.name == "posix":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+            if os.name == "posix":
+                os.chmod(target, 0o600)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def _sync_rotated_tokens_locked(self, sess: Any, prev_pair: tuple[str, str]) -> None:
+        cur_pair = (
+            str(getattr(sess, "access_token", "") or ""),
+            str(getattr(sess, "refresh_token", "") or ""),
+        )
+        if cur_pair == prev_pair or self.session_file is None:
+            return
+        if self.session_file.is_file() or prev_pair[1]:
+            try:
+                self._save_session_locked(sess)
+            except Exception as exc:  # noqa: BLE001 - avoid crashing playback on persist error
+                log.warning("Failed to persist rotated Tidal session (%s)", type(exc).__name__)
+
+    def _ensure_session_sync(
+        self,
+        tidal_token: str = "",
+        tidal_refresh_token: str = "",
+        quality: str = "LOSSLESS",
+    ) -> Any | None:
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
+            return None
+
+        q_enum = _resolve_quality_enum(tidalapi, quality)
+        with self._lock:
+            if self._session is not None and getattr(self._session, "access_token", None):
+                _set_session_quality(self._session, q_enum)
+                return self._session
+
+            payload: dict[str, Any] | None = None
+            from_file = False
+            if self.session_file is not None and self.session_file.is_file():
+                try:
+                    payload = _parse_tidal_token_payload(self.session_file.read_text(encoding="utf-8"))
+                    from_file = payload is not None
+                except OSError as exc:
+                    log.debug("Failed reading Tidal session file (%s)", type(exc).__name__)
+
+            if payload is None:
+                if tidal_token.strip():
+                    payload = _parse_tidal_token_payload(tidal_token)
+                    if payload is not None and tidal_refresh_token.strip() and not payload["refresh_token"]:
+                        payload["refresh_token"] = tidal_refresh_token.strip()
+                elif tidal_refresh_token.strip():
+                    payload = {
+                        "token_type": "Bearer",
+                        "access_token": "",
+                        "refresh_token": tidal_refresh_token.strip(),
+                        "expiry_time": None,
+                        "is_pkce": False,
+                    }
+
+            if payload is None:
+                return None
+
+            sess = _new_tidal_session(tidalapi, q_enum)
+            token_type = str(payload.get("token_type") or "Bearer")
+            access_token = str(payload.get("access_token") or "")
+            refresh_token = str(payload.get("refresh_token") or "")
+            expiry_time = payload.get("expiry_time")
+            is_pkce = bool(payload.get("is_pkce"))
+            prev_pair = (access_token, refresh_token)
+
+            try:
+                if not access_token and refresh_token:
+                    sess.token_refresh(refresh_token)
+                    access_token = str(getattr(sess, "access_token", "") or "")
+                    refresh_token = str(getattr(sess, "refresh_token", "") or refresh_token)
+                    expiry_time = getattr(sess, "expiry_time", expiry_time)
+                    token_type = str(getattr(sess, "token_type", token_type) or token_type)
+                if not access_token:
+                    return None
+                ok = sess.load_oauth_session(
+                    token_type,
+                    access_token,
+                    refresh_token or None,
+                    expiry_time,
+                    is_pkce,
+                )
+            except Exception as exc:  # noqa: BLE001 - never log token contents
+                log.warning("Tidal OAuth session load failed (%s)", type(exc).__name__)
+                return None
+
+            if not ok:
+                return None
+
+            self._session = sess
+            rotated = (
+                str(getattr(sess, "access_token", "") or ""),
+                str(getattr(sess, "refresh_token", "") or ""),
+            ) != prev_pair
+            if self.session_file is not None and (from_file or rotated):
+                try:
+                    self._save_session_locked(sess)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Failed to save Tidal session file (%s)", type(exc).__name__)
+            return sess
+
+    def _start_login_sync(self, quality: str = "LOSSLESS") -> tuple[dict[str, Any], Any]:
+        import concurrent.futures
+
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
+            raise RuntimeError("tidalapi is not installed")
+
+        q_enum = _resolve_quality_enum(tidalapi, quality)
+        sess = _new_tidal_session(tidalapi, q_enum)
+        if hasattr(sess, "login_oauth"):
+            login_info, future = sess.login_oauth()
+        else:
+            login_info = sess.get_link_login()
+            future = concurrent.futures.Future()
+
+            def _poll_link() -> None:
+                try:
+                    ok = bool(sess.process_link_login(login_info, True))
+                    future.set_result(ok)
+                except Exception as exc:  # noqa: BLE001
+                    future.set_exception(exc)
+
+            threading.Thread(target=_poll_link, daemon=True, name="tidal-link-login").start()
+        raw_url = str(
+            getattr(login_info, "verification_uri_complete", "")
+            or getattr(login_info, "verification_uri", "")
+            or ""
+        ).strip()
+        if raw_url and not raw_url.startswith(("http://", "https://")):
+            raw_url = f"https://{raw_url}"
+        user_code = str(getattr(login_info, "user_code", "") or "").strip()
+        expires_in = int(float(getattr(login_info, "expires_in", 300) or 300))
+
+        def _on_done(fut: Any) -> None:
+            with self._lock:
+                self._pending_login = None
+                try:
+                    if fut.exception() is not None:
+                        return
+                    if not sess.check_login():
+                        return
+                    self._session = sess
+                    self._save_session_locked(sess)
+                except Exception as exc:  # noqa: BLE001 - never leak auth exceptions/tokens
+                    log.warning("Tidal device login completion failed (%s)", type(exc).__name__)
+
+        future.add_done_callback(_on_done)
+        public_info = {
+            "verification_url": raw_url,
+            "user_code": user_code,
+            "expires_in": expires_in,
+        }
+        with self._lock:
+            self._pending_login = dict(public_info)
+        return public_info, future
+
+    async def start_device_login(self, *, quality: str = "LOSSLESS") -> dict[str, Any]:
+        """Start non-blocking Tidal OAuth device-code login and return public link details only."""
+        public_info, _future = await asyncio.to_thread(self._start_login_sync, quality)
+        return public_info
+
+    async def run_device_login_blocking(
+        self,
+        *,
+        quality: str = "LOSSLESS",
+        timeout: float = 300.0,
+    ) -> tuple[dict[str, Any], bool]:
+        """Start device-code login and wait for approval (CLI helper)."""
+        public_info, future = await asyncio.to_thread(self._start_login_sync, quality)
+        ok = False
+        try:
+            await asyncio.to_thread(future.result, max(1.0, float(timeout)))
+            with self._lock:
+                ok = self._session is not None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Tidal blocking login failed (%s)", type(exc).__name__)
+        return public_info, ok
+
+    def status(
+        self,
+        *,
+        tidal_token: str = "",
+        tidal_refresh_token: str = "",
+        quality: str = "LOSSLESS",
+    ) -> dict[str, Any]:
+        """Return safe non-secret Tidal session diagnostics."""
+        bridge_url = self.effective_bridge_url()
+        with self._lock:
+            sess = self._session
+            pending = dict(self._pending_login) if self._pending_login else None
+            session_file_present = bool(self.session_file is not None and self.session_file.is_file())
+            logged_in = bool(sess is not None and getattr(sess, "access_token", None))
+            country = str(getattr(sess, "country_code", "") or "") if sess is not None else ""
+        return {
+            "mode": "external" if bridge_url else "native",
+            "logged_in": logged_in,
+            "native_logged_in": logged_in,
+            "configured": bool(
+                bridge_url or session_file_present or tidal_token.strip() or tidal_refresh_token.strip()
+            ),
+            "bridge_url": bridge_url,
+            "session_file_present": session_file_present,
+            "quality": quality.strip().upper() if quality.strip().upper() in _TIDAL_QUALITIES else "LOSSLESS",
+            "country_code": country,
+            "pending_login_url": pending.get("verification_url", "") if pending else "",
+            "pending_user_code": pending.get("user_code", "") if pending else "",
+        }
+
+    async def check_status_live(
+        self,
+        *,
+        tidal_token: str = "",
+        tidal_refresh_token: str = "",
+        quality: str = "LOSSLESS",
+    ) -> dict[str, Any]:
+        ext = await self._ext_health()
+        st = self.status(
+            tidal_token=tidal_token,
+            tidal_refresh_token=tidal_refresh_token,
+            quality=quality,
+        )
+        if st["configured"] and not st["native_logged_in"]:
+            has_local_creds = (
+                (self.session_file is not None and self.session_file.is_file())
+                or bool(tidal_token.strip())
+                or bool(tidal_refresh_token.strip())
+            )
+            if has_local_creds:
+                await asyncio.to_thread(
+                    self._ensure_session_sync,
+                    tidal_token,
+                    tidal_refresh_token,
+                    quality,
+                )
+                st = self.status(
+                    tidal_token=tidal_token,
+                    tidal_refresh_token=tidal_refresh_token,
+                    quality=quality,
+                )
+        st["bridge_reachable"] = bool(ext["reachable"])
+        st["bridge_logged_in"] = bool(ext["logged_in"])
+        if ext["configured"] and ext["reachable"]:
+            st["mode"] = "external"
+            st["logged_in"] = bool(ext["logged_in"] or st["native_logged_in"])
+        elif st["native_logged_in"]:
+            st["mode"] = "native"
+        elif ext["configured"]:
+            st["mode"] = "external_unreachable"
+        else:
+            st["mode"] = "native"
+        return st
+
+    def logout(self) -> bool:
+        self._ext_stream_cache.clear()
+        with self._lock:
+            self._session = None
+            self._pending_login = None
+            if self.session_file is not None:
+                try:
+                    self.session_file.unlink(missing_ok=True)
+                except OSError as exc:
+                    log.warning("Failed to remove Tidal session file (%s)", type(exc).__name__)
+        return True
+
+    def _resolve_track_sync(
+        self,
+        track_id: int,
+        requested_by: str,
+        tidal_token: str,
+        tidal_refresh_token: str,
+        quality: str,
+    ) -> Track | None:
+        sess = self._ensure_session_sync(tidal_token, tidal_refresh_token, quality)
+        if sess is None:
+            return None
+        with self._lock:
+            prev_pair = (
+                str(getattr(sess, "access_token", "") or ""),
+                str(getattr(sess, "refresh_token", "") or ""),
+            )
+            try:
+                item = sess.track(track_id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Tidal track lookup failed (%s)", type(exc).__name__)
+                return None
+            self._sync_rotated_tokens_locked(sess, prev_pair)
+        return _media_track_to_track(item, requested_by=requested_by)
 
     async def resolve_track(
         self,
-        ref: str,
+        track_id: int,
         *,
         requested_by: str = "",
-        allow_youtube_fallback: bool = True,
+        tidal_token: str = "",
+        tidal_refresh_token: str = "",
+        quality: str = "LOSSLESS",
     ) -> Track | None:
-
-        raw = _unwrap_ref(ref)
-        parsed = parse_tidal_ref(raw)
-        if parsed is not None:
-            kind, tid = parsed
-            if kind != "track":
-                return None
-        elif raw.isdigit():
-            tid = raw
-        else:
-            return None
-
-        canonical_uri = f"https://tidal.com/browse/track/{tid}"
-        ext_res = await self._resolve_track_external(canonical_uri, requested_by=requested_by)
-        if ext_res is not None:
-            track, stream_url = ext_res
-            self._cache_stream_url(tid, stream_url)
-            return track
-
-        meta_title = ""
-        meta_artist = ""
-        try:
-            native = await asyncio.to_thread(self._resolve_track_native_sync, int(tid))
-        except Exception as exc:
-            log.warning("Native Tidal resolve failed for track %s: %s", tid, exc)
-            native = None
-
-        if native is not None:
-            stream_url, name, artist, album, dur = native
-            meta_title, meta_artist = name, artist
-            if stream_url and await self._validate_stream_url(stream_url):
-                self._cache_stream_url(tid, stream_url)
-                return Track(
-                    track_key=f"tidal:{tid}",
+        if self.effective_bridge_url():
+            canonical_uri = f"https://tidal.com/browse/track/{track_id}"
+            data = await self._ext_resolve(canonical_uri)
+            if data:
+                stream_url = str(data.get("stream_url") or data.get("url") or "").strip()
+                if stream_url and await _music().is_safe_public_url_async(stream_url):
+                    self._ext_stream_cache[track_id] = (stream_url, time.monotonic() + 240.0)
+                return _music().Track(
+                    track_key=f"tidal:{track_id}",
                     platform="tidal",
                     source=canonical_uri,
-                    title=name,
-                    artist=artist,
-                    album=album,
-                    duration_sec=dur,
+                    title=str(data.get("title") or data.get("name") or f"Tidal {track_id}").strip(),
+                    artist=str(data.get("artist") or "").strip(),
+                    album=str(data.get("album") or "").strip(),
+                    duration_sec=float(data.get("duration") or data.get("duration_sec") or 0.0),
                     requested_by=requested_by,
                 )
+        return await asyncio.to_thread(
+            self._resolve_track_sync,
+            track_id,
+            requested_by,
+            tidal_token,
+            tidal_refresh_token,
+            quality,
+        )
 
-        if not allow_youtube_fallback:
+    def _resolve_stream_url_sync(
+        self,
+        track_id: int,
+        tidal_token: str,
+        tidal_refresh_token: str,
+        quality: str,
+    ) -> str | None:
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
             return None
 
-        search_q = f"{meta_artist} - {meta_title}".strip(" -") if meta_title else ""
-        if not search_q:
-            search_q = await self._scrape_public_tidal_title(tid) or ""
-        if search_q:
-            return await resolve_youtube(search_q, requested_by=requested_by)
-        return None
+        sess = self._ensure_session_sync(tidal_token, tidal_refresh_token, quality)
+        if sess is None:
+            return None
+        q_norm = quality.strip().upper()
+        with self._lock:
+            prev_pair = (
+                str(getattr(sess, "access_token", "") or ""),
+                str(getattr(sess, "refresh_token", "") or ""),
+            )
+            orig_quality = _get_session_quality(sess)
+            try:
+                track_obj = sess.track(track_id)
+                url = _extract_playable_tidal_url(track_obj)
+                if not url and q_norm == "HI_RES_LOSSLESS":
+                    # Multi-segment MPEG-DASH cannot play via a single init URL; step down to single-file FLAC.
+                    _set_session_quality(sess, tidalapi.Quality.high_lossless)
+                    fallback_obj = sess.track(track_id)
+                    url = _extract_playable_tidal_url(fallback_obj)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Tidal stream URL resolve failed (%s)", type(exc).__name__)
+                return None
+            finally:
+                if orig_quality is not None:
+                    _set_session_quality(sess, orig_quality)
+            self._sync_rotated_tokens_locked(sess, prev_pair)
+        return url
+
+    async def resolve_stream_url(
+        self,
+        track_id: int,
+        *,
+        tidal_token: str = "",
+        tidal_refresh_token: str = "",
+        quality: str = "LOSSLESS",
+    ) -> str | None:
+        if self.effective_bridge_url():
+            cached = self._ext_stream_cache.get(track_id)
+            if cached and cached[1] > time.monotonic():
+                if await _music().is_safe_public_url_async(cached[0]):
+                    return cached[0]
+                self._ext_stream_cache.pop(track_id, None)
+            data = await self._ext_resolve(f"https://tidal.com/browse/track/{track_id}")
+            if data:
+                stream_url = str(data.get("stream_url") or data.get("url") or "").strip()
+                if stream_url and await _music().is_safe_public_url_async(stream_url):
+                    self._ext_stream_cache[track_id] = (stream_url, time.monotonic() + 240.0)
+                    return stream_url
+        url = await asyncio.to_thread(
+            self._resolve_stream_url_sync,
+            track_id,
+            tidal_token,
+            tidal_refresh_token,
+            quality,
+        )
+        if not url:
+            return None
+        if not await _music().is_safe_public_url_async(url):
+            log.warning("Rejected unsafe Tidal stream URL host")
+            return None
+        return url
+
+    def _resolve_collection_sync(
+        self,
+        kind: str,
+        collection_id: str,
+        requested_by: str,
+        tidal_token: str,
+        tidal_refresh_token: str,
+        quality: str,
+        limit: int,
+    ) -> list[Track]:
+        sess = self._ensure_session_sync(tidal_token, tidal_refresh_token, quality)
+        if sess is None:
+            return []
+        cap = max(1, min(50, int(limit)))
+        with self._lock:
+            prev_pair = (
+                str(getattr(sess, "access_token", "") or ""),
+                str(getattr(sess, "refresh_token", "") or ""),
+            )
+            try:
+                if kind == "album":
+                    raw_items = list(sess.album(collection_id).tracks(limit=cap))
+                elif kind == "playlist":
+                    raw_items = list(sess.playlist(collection_id).tracks(limit=cap))
+                elif kind == "mix":
+                    raw_items = list(sess.mix(collection_id).items())
+                else:
+                    return []
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Tidal %s resolve failed (%s)", kind, type(exc).__name__)
+                return []
+            self._sync_rotated_tokens_locked(sess, prev_pair)
+        out: list[Track] = []
+        for item in raw_items:
+            tr = _media_track_to_track(item, requested_by=requested_by)
+            if tr is not None:
+                out.append(tr)
+                if len(out) >= cap:
+                    break
+        return out
 
     async def resolve_collection(
         self,
-        ref: str,
+        kind: str,
+        collection_id: str,
         *,
         requested_by: str = "",
-        limit: int = 50,
+        tidal_token: str = "",
+        tidal_refresh_token: str = "",
+        quality: str = "LOSSLESS",
+        limit: int = 25,
     ) -> list[Track]:
+        if self.effective_bridge_url() and kind in ("album", "playlist"):
+            uri = f"https://tidal.com/browse/{kind}/{collection_id}"
+            items = await self._ext_playlist(uri)
+            if items:
+                cap = max(1, min(50, int(limit)))
+                out: list[Track] = []
+                for row in items:
+                    row_uri = str(row.get("uri") or row.get("url") or "").strip()
+                    tid = _extract_tidal_track_id(row_uri) or _extract_tidal_track_id(str(row.get("id") or ""))
+                    if tid is None and str(row.get("id") or "").isdigit():
+                        tid = int(str(row.get("id")))
+                    if tid is None:
+                        continue
+                    out.append(
+                        _music().Track(
+                            track_key=f"tidal:{tid}",
+                            platform="tidal",
+                            source=f"https://tidal.com/browse/track/{tid}",
+                            title=str(row.get("title") or row.get("name") or f"Tidal {tid}").strip(),
+                            artist=str(row.get("artist") or "").strip(),
+                            album=str(row.get("album") or "").strip(),
+                            duration_sec=float(row.get("duration") or row.get("duration_sec") or 0.0),
+                            requested_by=requested_by,
+                        )
+                    )
+                    if len(out) >= cap:
+                        break
+                if out:
+                    return out
+        return await asyncio.to_thread(
+            self._resolve_collection_sync,
+            kind,
+            collection_id,
+            requested_by,
+            tidal_token,
+            tidal_refresh_token,
+            quality,
+            limit,
+        )
 
-        raw = _unwrap_ref(ref)
-        parsed = parse_tidal_ref(raw)
-        if parsed is None or parsed[0] not in ("album", "playlist"):
+    def _search_tracks_sync(
+        self,
+        query: str,
+        requested_by: str,
+        tidal_token: str,
+        tidal_refresh_token: str,
+        quality: str,
+        limit: int,
+    ) -> list[Track]:
+        tidalapi = _import_tidalapi()
+        if tidalapi is None:
             return []
-        kind, cid = parsed
-        cap = max(1, min(200, int(limit)))
 
-        if kind == "playlist":
-            ext_tracks = await self._resolve_playlist_external(raw, requested_by=requested_by, limit=cap)
-            if ext_tracks:
-                return ext_tracks
-
-        try:
-            rows = await asyncio.to_thread(self._resolve_collection_native_sync, kind, cid, cap)
-        except Exception as exc:
-            log.warning("Native Tidal %s resolve failed (%s): %s", kind, cid, exc)
+        clean_q = query.strip()
+        if not clean_q:
             return []
-        return [
-            Track(
-                track_key=f"tidal:{tid}",
-                platform="tidal",
-                source=f"https://tidal.com/browse/track/{tid}",
-                title=title,
-                artist=artist,
-                album=album,
-                duration_sec=dur,
-                requested_by=requested_by,
-            )
-            for tid, title, artist, album, dur in rows
-        ]
-
-    async def search_tracks(self, query: str, *, requested_by: str = "", limit: int = 5) -> list[Track]:
-
-        q = query.strip()
-        if not q:
+        sess = self._ensure_session_sync(tidal_token, tidal_refresh_token, quality)
+        if sess is None:
             return []
         cap = max(1, min(25, int(limit)))
-        try:
-            rows = await asyncio.to_thread(self._search_tracks_native_sync, q, cap)
-        except Exception as exc:
-            log.warning("Native Tidal search failed for %r: %s", q, exc)
-            return []
-        return [
-            Track(
-                track_key=f"tidal:{tid}",
-                platform="tidal",
-                source=f"https://tidal.com/browse/track/{tid}",
-                title=title,
-                artist=artist,
-                album=album,
-                duration_sec=dur,
-                requested_by=requested_by,
-            )
-            for tid, title, artist, album, dur in rows
-        ]
-
-    async def resolve_playback_url(self, track: Track) -> str | None:
-
-        tid = ""
-        if track.track_key.startswith("tidal:"):
-            tid = track.track_key.split(":", 1)[1].strip()
-        if not tid:
-            parsed = parse_tidal_ref(track.source)
-            if parsed and parsed[0] == "track":
-                tid = parsed[1]
-
-        if tid:
-            cached = self._get_cached_stream_url(tid)
-            if cached:
-                return cached
-            canonical_uri = f"https://tidal.com/browse/track/{tid}"
-            ext_res = await self._resolve_track_external(canonical_uri, requested_by=track.requested_by)
-            if ext_res is not None:
-                _, stream_url = ext_res
-                self._cache_stream_url(tid, stream_url)
-                return stream_url
-            try:
-                native = await asyncio.to_thread(self._resolve_track_native_sync, int(tid))
-            except Exception as exc:
-                log.warning("Native Tidal playback re-resolve failed for %s: %s", tid, exc)
-                native = None
-            if native is not None and native[0] and await self._validate_stream_url(native[0]):
-                self._cache_stream_url(tid, native[0])
-                return native[0]
-
-        if track.title:
-            search_q = f"{track.artist} - {track.title}".strip(" -")
-            yt = await resolve_youtube(search_q, requested_by=track.requested_by)
-            if yt is not None:
-                return yt.source
-        return None
-
-    async def start_device_login(self) -> dict[str, Any]:
-        now = time.monotonic()
-        pending = self._pending_login
-        if pending is not None and pending.expires_at > now and pending.task is not None and not pending.task.done():
-            return {
-                "ok": True,
-                "url": pending.verification_uri_complete,
-                "user_code": pending.user_code,
-                "expires_in_sec": int(pending.expires_at - now),
-            }
-
-        tidalapi_mod = self._load_tidalapi()
-        if tidalapi_mod is None:
-            return {"ok": False, "error": "tidalapi package is not installed."}
-
-        def _init_login() -> tuple[Any, Any]:
-            session = tidalapi_mod.Session()
-            _apply_quality_sync(session, tidalapi_mod, self._quality())
-            link_login = session.get_link_login()
-            return session, link_login
-
-        try:
-            session, link_login = await asyncio.to_thread(_init_login)
-        except Exception as exc:
-            log.warning("Tidal device login init failed: %s", exc)
-            return {"ok": False, "error": f"Failed to initiate Tidal device login: {exc}"}
-
-        raw_uri = str(getattr(link_login, "verification_uri_complete", "") or "").strip()
-        if raw_uri and not raw_uri.startswith(("https://", "http://")):
-            raw_uri = f"https://{raw_uri}"
-        user_code = str(getattr(link_login, "user_code", "") or "").strip()
-        expires_in = int(float(getattr(link_login, "expires_in", 300) or 300))
-
-        async def _poll() -> None:
-            try:
-                ok = await asyncio.to_thread(session.process_link_login, link_login, True)
-                if ok:
-                    with self._lock:
-                        self._session = session
-                    await asyncio.to_thread(self._save_session_sync, session)
-                    if self._on_activity is not None:
-                        self._on_activity("Tidal HiFi login complete - session saved.")
-                else:
-                    log.warning("Tidal device login did not complete.")
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                log.warning("Tidal device login polling failed: %s", exc)
-            finally:
-                if self._pending_login is not None and self._pending_login.user_code == user_code:
-                    self._pending_login = None
-
-        task = asyncio.create_task(_poll(), name="tidal-device-login")
-        self._pending_login = _PendingLogin(
-            verification_uri_complete=raw_uri,
-            user_code=user_code,
-            expires_at=time.monotonic() + max(30, expires_in),
-            task=task,
-        )
-        return {
-            "ok": True,
-            "url": raw_uri,
-            "user_code": user_code,
-            "expires_in_sec": expires_in,
-        }
-
-    async def _cancel_pending_login(self) -> None:
-        pending = self._pending_login
-        self._pending_login = None
-        if pending is not None and pending.task is not None:
-            pending.task.cancel()
-            try:
-                await pending.task
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                log.debug("Tidal pending login task ended with error: %s", exc)
-
-    async def logout(self) -> None:
-        await self._cancel_pending_login()
+        media_mod = getattr(tidalapi, "media", None)
+        track_model = getattr(media_mod, "Track", None) if media_mod is not None else getattr(tidalapi, "Track", None)
+        models = [track_model] if track_model is not None else None
         with self._lock:
-            self._session = None
-        self._stream_cache.clear()
-        try:
-            if self.session_file.is_file():
-                self.session_file.unlink()
-        except OSError as exc:
-            log.warning("Failed to delete Tidal session file: %s", exc)
+            prev_pair = (
+                str(getattr(sess, "access_token", "") or ""),
+                str(getattr(sess, "refresh_token", "") or ""),
+            )
+            try:
+                res = sess.search(clean_q, models=models, limit=cap)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Tidal search failed (%s)", type(exc).__name__)
+                return []
+            self._sync_rotated_tokens_locked(sess, prev_pair)
+        raw_tracks = res.get("tracks") if isinstance(res, dict) else getattr(res, "tracks", None)
+        out: list[Track] = []
+        for item in raw_tracks or []:
+            tr = _media_track_to_track(item, requested_by=requested_by)
+            if tr is not None:
+                out.append(tr)
+                if len(out) >= cap:
+                    break
+        return out
 
-    async def diagnostics(self) -> dict[str, Any]:
-        ext = await self.external_health()
-        native_ok = await asyncio.to_thread(self._native_is_logged_in_sync)
-        pending = self._pending_login
-        now = time.monotonic()
-        pending_active = (
-            pending is not None
-            and pending.expires_at > now
-            and pending.task is not None
-            and not pending.task.done()
+    async def search_tracks(
+        self,
+        query: str,
+        *,
+        requested_by: str = "",
+        tidal_token: str = "",
+        tidal_refresh_token: str = "",
+        quality: str = "LOSSLESS",
+        limit: int = 5,
+    ) -> list[Track]:
+        return await asyncio.to_thread(
+            self._search_tracks_sync,
+            query,
+            requested_by,
+            tidal_token,
+            tidal_refresh_token,
+            quality,
+            limit,
         )
-        if ext["configured"] and ext["reachable"]:
-            mode = "external"
-        elif native_ok:
-            mode = "native"
-        elif ext["configured"]:
-            mode = "external_unreachable"
-        else:
-            mode = "unauthenticated"
-        return {
-            "mode": mode,
-            "logged_in": bool(ext["logged_in"] or native_ok),
-            "quality": self._quality(),
-            "bridge_url": ext["url"],
-            "bridge_reachable": bool(ext["reachable"]),
-            "bridge_logged_in": bool(ext["logged_in"]),
-            "native_logged_in": bool(native_ok),
-            "session_file_present": self.session_file.is_file(),
-            "pending_login_url": pending.verification_uri_complete if pending_active and pending else "",
-            "pending_user_code": pending.user_code if pending_active and pending else "",
-            "pending_expires_in_sec": int(pending.expires_at - now) if pending_active and pending else 0,
-        }
 
-    async def close(self) -> None:
-        await self._cancel_pending_login()
-        if self._owns_http:
-            await self._http.aclose()
+
+_TIDAL_MANAGER = TidalSessionManager()
+
+async def resolve_tidal_collection(
+    raw: str,
+    *,
+    requested_by: str = "",
+    tidal_token: str = "",
+    tidal_refresh_token: str = "",
+    tidal_quality: str = "LOSSLESS",
+    tidal_manager: TidalSessionManager | None = None,
+    limit: int = 25,
+) -> list[Track]:
+    """Expand a Tidal album, playlist, or mix URL/URI into canonical `tidal:<id>` tracks."""
+    ref = parse_tidal_ref(raw)
+    if not ref or ref[0] not in ("album", "playlist", "mix"):
+        return []
+    mgr = tidal_manager or _TIDAL_MANAGER
+    return await mgr.resolve_collection(
+        ref[0],
+        ref[1],
+        requested_by=requested_by,
+        tidal_token=tidal_token,
+        tidal_refresh_token=tidal_refresh_token,
+        quality=tidal_quality,
+        limit=limit,
+    )
