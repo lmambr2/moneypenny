@@ -6,10 +6,13 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 from pathlib import Path
 
 import bcrypt
+import pytest
 
+from moneypenny.db import store as store_mod
 from moneypenny.db.migrate_v1 import migrate_v1_to_v2
 from moneypenny.db.store import Database
 
@@ -221,5 +224,62 @@ def test_v1_migration_translates_numeric_rights_rules(tmp_path: Path) -> None:
         assert s.rights.member_server_groups == ["102", "103", "106"]
         assert s.rights.classification_groups["org"] == ["102", "103", "106"]
         assert s.rights.classification_groups["classified"] == ["106"]
+    finally:
+        db.close()
+
+
+def _other_thread_can_take_lock(db: Database) -> bool:
+    acquired = threading.Event()
+
+    def grab() -> None:
+        if db._lock.acquire(timeout=0.4):
+            acquired.set()
+            db._lock.release()
+
+    worker = threading.Thread(target=grab)
+    worker.start()
+    worker.join(timeout=1.0)
+    return acquired.is_set()
+
+
+def test_authenticate_user_releases_the_lock_during_password_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Argon2 and bcrypt must not run while the SQLite lock is held."""
+    db = Database(tmp_path / "auth.db")
+    try:
+        db.create_user("allie", "LegacyPass!23", role="admin")
+        bcrypt_hash = bcrypt.hashpw(b"LegacyPass!23", bcrypt.gensalt()).decode()
+        with db._lock:
+            db._conn.execute(
+                "UPDATE users SET password_hash = ? WHERE username = ?",
+                (bcrypt_hash, "allie"),
+            )
+            db._conn.commit()
+
+        seen: dict[str, bool] = {}
+        real_verify = store_mod.verify_password
+        real_hash = store_mod.hash_password
+
+        def wrapped_verify(password: str, stored_hash: str) -> tuple[bool, bool]:
+            seen["verify"] = _other_thread_can_take_lock(db)
+            return real_verify(password, stored_hash)
+
+        def wrapped_hash(password: str) -> str:
+            seen["rehash"] = _other_thread_can_take_lock(db)
+            return real_hash(password)
+
+        monkeypatch.setattr(store_mod, "verify_password", wrapped_verify)
+        monkeypatch.setattr(store_mod, "hash_password", wrapped_hash)
+
+        user = db.authenticate_user("allie", "LegacyPass!23")
+        assert user is not None and user["username"] == "allie"
+        assert seen["verify"] is True
+        assert seen["rehash"] is True
+        row = db._conn.execute("SELECT password_hash FROM users WHERE username = 'allie'").fetchone()
+        assert str(row["password_hash"]).startswith("$argon2id$")
+
+        assert db.authenticate_user("allie", "WrongPass") is None
+        assert seen["verify"] is True
     finally:
         db.close()

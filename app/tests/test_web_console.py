@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -459,3 +462,43 @@ def test_english_only_source_policy() -> None:
             )
             assert not cjk_re.search(decoded), f"Non-English CJK characters found in {p}"
     assert scanned > 20
+
+
+@pytest.mark.asyncio
+async def test_login_password_check_does_not_block_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow password check must leave the console event loop free to run other work."""
+    runtime = _make_runtime(tmp_path)
+    runtime.db.create_user("admin", "StrongPassword123!", role="admin")
+    app = create_app(runtime, manage_lifecycle=False)
+    real_auth = runtime.db.authenticate_user
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_auth(username: str, password: str):
+        started.set()
+        if not release.wait(timeout=0.5):
+            return None
+        return real_auth(username, password)
+
+    monkeypatch.setattr(runtime.db, "authenticate_user", blocking_auth)
+
+    async def watcher() -> None:
+        for _ in range(80):
+            if started.is_set():
+                release.set()
+                return
+            await asyncio.sleep(0.01)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        watch = asyncio.create_task(watcher())
+        response = await client.post(
+            "/login",
+            data={"username": "admin", "password": "StrongPassword123!"},
+            follow_redirects=False,
+        )
+        await watch
+    assert response.status_code == 303
+    runtime.db.close()

@@ -358,24 +358,25 @@ class Database:
                 "SELECT id, username, password_hash, role, ts_nickname FROM users WHERE username = ?",
                 (username.strip(),),
             ).fetchone()
-            if row is None:
-                return None
-            ok, needs_rehash = verify_password(password, row["password_hash"])
-            if not ok:
-                return None
-            if needs_rehash:
-                new_hash = hash_password(password)
+        if row is None:
+            return None
+        ok, needs_rehash = verify_password(password, row["password_hash"])
+        if not ok:
+            return None
+        if needs_rehash:
+            new_hash = hash_password(password)
+            with self._lock:
                 self._conn.execute(
                     "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
                     (new_hash, _now_ts(), row["id"]),
                 )
                 self._conn.commit()
-            return {
-                "id": row["id"],
-                "username": row["username"],
-                "role": row["role"],
-                "ts_nickname": row["ts_nickname"],
-            }
+        return {
+            "id": row["id"],
+            "username": row["username"],
+            "role": row["role"],
+            "ts_nickname": row["ts_nickname"],
+        }
 
     def create_session(self, user_id: str, ttl_seconds: int = 86400 * 7) -> dict[str, Any]:
         raw_token = secrets.token_urlsafe(32)
