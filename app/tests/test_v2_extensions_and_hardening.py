@@ -122,7 +122,9 @@ def test_silero_vad_accumulates_320_sample_frames_to_512() -> None:
             return [FakeInput("input"), FakeInput("state"), FakeInput("sr")]
 
         def run(self, _out: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
-            assert feed["input"].shape == (1, 512)
+            # 64 samples of Silero context, then the 512-sample window of new audio.
+            assert feed["input"].shape == (1, 576)
+            assert np.all(feed["input"][0, :64] == 0)
             calls.append(int(feed["input"].shape[1]))
             return [np.array([[0.85]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)]
 
@@ -134,9 +136,9 @@ def test_silero_vad_accumulates_320_sample_frames_to_512() -> None:
     det.is_speech(speaker_id=7, pcm_16k=frame_20ms)
     assert len(calls) == 0
 
-    # Frame 2: 320 + 320 = 640 >= 512 -> ONNX runs on 512 samples and keeps 128 remainder!
+    # Frame 2: 320 + 320 = 640 >= 512 -> one ONNX window (64 context + 512 new) and 128 remainder.
     assert det.is_speech(speaker_id=7, pcm_16k=frame_20ms) is True
-    assert calls == [512]
+    assert calls == [576]
 
 
 def test_word_boundary_blocked_genres_and_user_voice_aliases() -> None:

@@ -155,6 +155,11 @@ def pcm16_to_wav_bytes(pcm_16k: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+# Silero's exported 16 kHz graph reads 64 samples of prior audio ahead of each
+# 512-sample window. The window of new audio stays 512.
+_SILERO_CONTEXT = 64
+
+
 class SpeechDetector:
     """In-process ONNX Silero VAD with per-speaker 512-sample rolling accumulator (`B3`) & RMS fallback."""
 
@@ -164,6 +169,7 @@ class SpeechDetector:
         self._states: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._sample_accum: dict[int, np.ndarray] = {}
         self._last_decision: dict[int, bool] = {}
+        self._context: dict[int, np.ndarray] = {}
         p = Path(model_path)
         if model_path and p.is_file():
             try:
@@ -211,12 +217,17 @@ class SpeechDetector:
         return rms >= 500.0
 
     def _run_silero(self, speaker_id: int, chunk_512: np.ndarray) -> bool:
-        x = (chunk_512.astype(np.float32) / 32768.0)[None, :]
+        audio = chunk_512.astype(np.float32) / 32768.0
+        ctx = self._context.get(speaker_id)
+        if ctx is None or ctx.shape != (_SILERO_CONTEXT,):
+            ctx = np.zeros(_SILERO_CONTEXT, dtype=np.float32)
+        window = np.concatenate((ctx, audio))
+        x = window[None, :]
         state = self._states.get(speaker_id)
         if state is None:
             state = (np.zeros((2, 1, 64), dtype=np.float32), np.zeros((2, 1, 64), dtype=np.float32))
         h, c = state
-        sr = np.array([16000], dtype=np.int64)
+        sr = np.array(16000, dtype=np.int64)
         inputs = {inp.name for inp in self._session.get_inputs()}
         if "state" in inputs:
             st = np.concatenate([h, c], axis=2)
@@ -225,6 +236,7 @@ class SpeechDetector:
         else:
             out, hn, cn = self._session.run(None, {"input": x, "h": h, "c": c, "sr": sr})
             self._states[speaker_id] = (hn, cn)
+        self._context[speaker_id] = window[-_SILERO_CONTEXT:].copy()
         prob = float(out[0][0])
         return prob >= self.threshold
 
@@ -232,6 +244,7 @@ class SpeechDetector:
         self._states.pop(speaker_id, None)
         self._sample_accum.pop(speaker_id, None)
         self._last_decision.pop(speaker_id, None)
+        self._context.pop(speaker_id, None)
 
 
 class ResidentPiperTts:

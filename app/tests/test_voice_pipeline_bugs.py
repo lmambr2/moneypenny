@@ -27,7 +27,7 @@ class _SpeechSession:
         return [_FakeInput("input"), _FakeInput("state"), _FakeInput("sr")]
 
     def run(self, _out: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
-        assert feed["input"].shape == (1, 512)
+        assert feed["input"].shape == (1, 576)
         return [np.array([[0.9]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)]
 
 
