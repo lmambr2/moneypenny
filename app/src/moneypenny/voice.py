@@ -24,6 +24,7 @@ import ssl
 import struct
 import time
 import wave
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -199,6 +200,9 @@ class SpeechDetector:
                     return any_window_speech
                 if speaker_id in self._last_decision:
                     return self._last_decision[speaker_id]
+                # A 20 ms frame is shorter than Silero's window. Do not call it
+                # speech or silence from RMS until a real window has run.
+                return False
             except Exception as exc:
                 log.debug("Silero VAD inference error, falling back to RMS: %s", exc)
 
@@ -397,12 +401,44 @@ class VoiceEngine(Protocol):
         raise NotImplementedError
 
 
+_PREROLL_FRAMES = 4
+_BARGE_IN_MS = 160.0
+_STT_INFLIGHT = 2
+_STT_PENDING = 8
+
+
 @dataclass
 class _SpeakerBuffer:
     pcm: bytearray = field(default_factory=bytearray)
     in_speech: bool = False
     last_speech_ms: float = 0.0
     started_ms: float = 0.0
+    preroll: deque[bytes] = field(default_factory=lambda: deque(maxlen=_PREROLL_FRAMES))
+
+
+def _note_rx_frame(buf: _SpeakerBuffer, speaking: bool, pcm: bytes, now_ms: float) -> None:
+    """Keep up to 80 ms of audio from before the speech edge, then the utterance."""
+    if speaking:
+        if not buf.in_speech:
+            buf.in_speech = True
+            buf.started_ms = now_ms
+            for prior in buf.preroll:
+                buf.pcm.extend(prior)
+            buf.preroll.clear()
+        buf.last_speech_ms = now_ms
+        buf.pcm.extend(pcm)
+    elif buf.in_speech:
+        buf.pcm.extend(pcm)
+    else:
+        buf.preroll.append(pcm)
+
+
+def _drop_oldest_tasks(tasks: set[asyncio.Task[None]], limit: int) -> None:
+    """Keep the pending set bounded. Cancel the oldest without waiting on it."""
+    while len(tasks) >= limit:
+        oldest = next(iter(tasks))
+        oldest.cancel()
+        tasks.discard(oldest)
 
 
 UtteranceHandler = Callable[[int, str], Awaitable[str | None]]
@@ -436,6 +472,8 @@ class CascadedVoiceEngine:
         self.tts = ResidentPiperTts(settings.piper_model_path)
         self._buffers: dict[int, _SpeakerBuffer] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._speak_gen = 0
+        self._stt_slots = asyncio.Semaphore(_STT_INFLIGHT)
 
     def _max_utterance_bytes(self) -> int:
         return int(max(5.0, float(self.settings.max_utterance_sec)) * 16000 * 2)
@@ -452,32 +490,32 @@ class CascadedVoiceEngine:
             return
 
         speaking = self.vad.is_speech(speaker_id, pcm_16k)
-        if speaking:
-            if not buf.in_speech:
-                buf.in_speech = True
-                buf.started_ms = now_ms
-            buf.last_speech_ms = now_ms
-            buf.pcm.extend(pcm_16k)
-            if len(buf.pcm) >= self._max_utterance_bytes():
-                self._schedule_flush(speaker_id, buf)
-        elif buf.in_speech:
-            buf.pcm.extend(pcm_16k)
-            if (now_ms - buf.last_speech_ms) >= self.settings.silence_ms:
-                self._schedule_flush(speaker_id, buf)
+        _note_rx_frame(buf, speaking, pcm_16k, now_ms)
+        over_cap = speaking and len(buf.pcm) >= self._max_utterance_bytes()
+        trailed_off = (
+            buf.in_speech
+            and not speaking
+            and (now_ms - buf.last_speech_ms) >= self.settings.silence_ms
+        )
+        if over_cap or trailed_off:
+            self._schedule_flush(speaker_id, buf)
 
     def _schedule_flush(self, speaker_id: int, buf: _SpeakerBuffer) -> None:
         audio = bytes(buf.pcm)
         buf.pcm.clear()
+        buf.preroll.clear()
         buf.in_speech = False
         self.vad.reset_speaker(speaker_id)
         if len(audio) < 6400:  # < 200 ms
             return
+        _drop_oldest_tasks(self._tasks, _STT_PENDING)
         task = asyncio.create_task(self._process_utterance(speaker_id, audio))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     async def _process_utterance(self, speaker_id: int, audio: bytes) -> None:
-        transcript = await self.stt.transcribe(audio)
+        async with self._stt_slots:
+            transcript = await self.stt.transcribe(audio)
         if not transcript:
             return
         if self.on_transcript is not None:
@@ -485,7 +523,7 @@ class CascadedVoiceEngine:
                 await self.on_transcript(speaker_id, transcript)
 
         payload = extract_wake_payload(transcript, self.settings.wake_words)
-        if payload is None:
+        if not payload:
             return
 
         await self.ipc.set_duck(True, self.settings.duck_volume)
@@ -500,14 +538,18 @@ class CascadedVoiceEngine:
         if not text.strip() or not self.tts.loaded:
             return False
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+        generation = self._speak_gen
         utterance_id = self.ipc.next_utterance_id()
         sent_any = False
         for sentence in sentences:
+            if generation != self._speak_gen:
+                break
             pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, sentence)
-            if pcm:
-                await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
-                sent_any = True
-        if sent_any:
+            if not pcm or generation != self._speak_gen:
+                continue
+            await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
+            sent_any = True
+        if sent_any and generation == self._speak_gen:
             await self.ipc.end_voice_utterance(utterance_id)
         return sent_any
 
@@ -515,32 +557,46 @@ class CascadedVoiceEngine:
         """Consume an LLM SSE token stream, synthesizing each sentence immediately (`O1`)."""
         full_parts: list[str] = []
         pending = ""
+        generation = self._speak_gen
         utterance_id = self.ipc.next_utterance_id()
         sent_any = False
 
         async for piece in token_stream:
+            if generation != self._speak_gen:
+                break
             full_parts.append(piece)
             if not self.settings.reply_in_voice or not self.tts.loaded:
                 continue
             pending += piece
             ready, pending = pop_complete_sentences(pending)
             for sentence in ready:
+                if generation != self._speak_gen:
+                    break
                 pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, sentence)
-                if pcm:
-                    await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
-                    sent_any = True
-
-        tail = pending.strip()
-        if tail and self.settings.reply_in_voice and self.tts.loaded:
-            pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, tail)
-            if pcm:
+                if not pcm or generation != self._speak_gen:
+                    continue
                 await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
                 sent_any = True
-        if sent_any:
+            if generation != self._speak_gen:
+                break
+
+        cancelled = generation != self._speak_gen
+        tail = pending.strip()
+        if tail and not cancelled and self.settings.reply_in_voice and self.tts.loaded:
+            pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, tail)
+            if pcm and generation == self._speak_gen:
+                await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
+                sent_any = True
+        if sent_any and generation == self._speak_gen:
             await self.ipc.end_voice_utterance(utterance_id)
+        if cancelled:
+            closer = getattr(token_stream, "aclose", None)
+            if closer is not None:
+                await closer()
         return "".join(full_parts).strip()
 
     async def interrupt(self) -> None:
+        self._speak_gen += 1
         await self.ipc.flush_voice()
 
     def diagnostics(self) -> dict[str, Any]:
@@ -767,6 +823,9 @@ class DuplexVoiceEngine:
         self._lease_until = 0.0
         self._active_utterance: int = 0
         self._bot_speaking: bool = False
+        self._discard_tx = False
+        self._barge_ms = 0.0
+        self._stt_slots = asyncio.Semaphore(_STT_INFLIGHT)
         self._ws_connected: bool = False
         self._ws: _Rfc6455Client | None = None
         self._stop = asyncio.Event()
@@ -813,26 +872,26 @@ class DuplexVoiceEngine:
         now_ms = time.monotonic() * 1000.0
         buf = self._sidecar_buffers.setdefault(speaker_id, _SpeakerBuffer())
         speaking = self.vad.is_speech(speaker_id, pcm_16k)
-        if speaking:
-            if not buf.in_speech:
-                buf.in_speech = True
-                buf.started_ms = now_ms
-            buf.last_speech_ms = now_ms
-            buf.pcm.extend(pcm_16k)
-            if len(buf.pcm) >= int(max(5.0, float(self.settings.max_utterance_sec)) * 16000 * 2):
-                self._schedule_sidecar(speaker_id, buf)
-        elif buf.in_speech:
-            buf.pcm.extend(pcm_16k)
-            if (now_ms - buf.last_speech_ms) >= self.settings.silence_ms:
-                self._schedule_sidecar(speaker_id, buf)
+        _note_rx_frame(buf, speaking, pcm_16k, now_ms)
+        cap = int(max(5.0, float(self.settings.max_utterance_sec)) * 16000 * 2)
+        over_cap = speaking and len(buf.pcm) >= cap
+        trailed_off = (
+            buf.in_speech
+            and not speaking
+            and (now_ms - buf.last_speech_ms) >= self.settings.silence_ms
+        )
+        if over_cap or trailed_off:
+            self._schedule_sidecar(speaker_id, buf)
 
     def _schedule_sidecar(self, speaker_id: int, buf: _SpeakerBuffer) -> None:
         audio = bytes(buf.pcm)
         buf.pcm.clear()
+        buf.preroll.clear()
         buf.in_speech = False
         self.vad.reset_speaker(speaker_id)
         if len(audio) < 6400:
             return
+        _drop_oldest_tasks(self._sidecar_tasks, _STT_PENDING)
         task = asyncio.create_task(self._process_sidecar(speaker_id, audio))
         self._sidecar_tasks.add(task)
         task.add_done_callback(self._sidecar_tasks.discard)
@@ -840,7 +899,8 @@ class DuplexVoiceEngine:
     async def _process_sidecar(self, speaker_id: int, audio: bytes) -> None:
         if self._stt is None:
             return
-        transcript = await self._stt.transcribe(audio)
+        async with self._stt_slots:
+            transcript = await self._stt.transcribe(audio)
         if transcript:
             await self.handle_sidecar_text(speaker_id, transcript)
 
@@ -877,16 +937,25 @@ class DuplexVoiceEngine:
             self.start()
         if self.settings.duplex_parallel_stt:
             await self._feed_sidecar(speaker_id, pcm_16k)
+        lease_before = self._lease_speaker_id
         self._note_spotter(speaker_id, pcm_16k)
         now = time.time()
         if self._lease_speaker_id is not None and now > self._lease_until:
             self._lease_speaker_id = None
             await self._send_idle_silence()
+        opened_lease = lease_before is None and self._lease_speaker_id == speaker_id
         if self._lease_speaker_id is None or speaker_id != self._lease_speaker_id:
             return
         self._lease_until = now + max(1.0, float(self.settings.duplex_lease_sec))
-        if self._bot_speaking and self.vad.is_speech(speaker_id, pcm_16k):
-            await self.interrupt()
+        speech = self.vad.is_speech(speaker_id, pcm_16k)
+        if self._discard_tx and speech and not self._bot_speaking:
+            self._discard_tx = False
+        if self._bot_speaking and not opened_lease and speech:
+            self._barge_ms += len(pcm_16k) / 32.0
+            if self._barge_ms >= _BARGE_IN_MS:
+                await self.interrupt()
+        else:
+            self._barge_ms = 0.0
         if self._rx_queue.full():
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._rx_queue.get_nowait()
@@ -992,6 +1061,8 @@ class DuplexVoiceEngine:
                     ch = int(ev.get("channels", 1))
                     await self.push_duplex_tx_pcm(base64.b64decode(b64), sample_rate=sr, channels=ch)
             elif etype in ("turn_end", "response.done", "response.audio.done"):
+                self._discard_tx = False
+                self._barge_ms = 0.0
                 if self._active_utterance:
                     await self.ipc.end_voice_utterance(self._active_utterance)
                     self._active_utterance = 0
@@ -1014,7 +1085,7 @@ class DuplexVoiceEngine:
                 await ws.send_json({"type": "inject_tool_answer", "text": reply, "filler": "Right."})
 
     async def push_duplex_tx_pcm(self, pcm: bytes, *, sample_rate: int = 24000, channels: int = 1) -> None:
-        if not pcm:
+        if not pcm or self._discard_tx:
             return
         if self._active_utterance == 0:
             self._active_utterance = self.ipc.next_utterance_id()
@@ -1046,6 +1117,8 @@ class DuplexVoiceEngine:
         return text
 
     async def interrupt(self) -> None:
+        self._discard_tx = True
+        self._barge_ms = 0.0
         self._active_utterance = 0
         self._bot_speaking = False
         if self._ws is not None and self._ws_connected:
