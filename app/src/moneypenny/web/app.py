@@ -35,7 +35,13 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from moneypenny import __version__
-from moneypenny.config import BUILTIN_PROFILES, AppSettings, RightsRule, npu_hub_url_allowed, validate_active_profiles
+from moneypenny.config import (
+    BUILTIN_PROFILES,
+    AppSettings,
+    RightsRule,
+    classify_active_profiles,
+    npu_hub_url_allowed,
+)
 from moneypenny.control import ALIASES, LLM_PROPOSABLE_COMMANDS, BrainDisposer, CommandResult
 from moneypenny.economy import ORE_CATALOG, REFINERY_METHODS, calculate_refinery, sync_ship_list_to_db
 from moneypenny.ingest_schemas import IngestReviewDecision
@@ -1603,11 +1609,14 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             expanded: list[str] = []
             for item in raw_profiles:
                 expanded.extend(part.strip() for part in item.split(",") if part.strip())
-            try:
-                updated.active_profiles = validate_active_profiles(expanded)
-            except ValueError as exc:
-                log.warning("Rejected active profiles (%s)", type(exc).__name__)
-                return HTMLResponse('<div class="flash error">Invalid active profiles.</div>', status_code=400)
+            cleaned, reason = classify_active_profiles(expanded)
+            if reason is not None:
+                log.warning("Rejected active profiles")
+                return HTMLResponse(
+                    f'<div class="flash error">{html.escape(reason)}</div>',
+                    status_code=400,
+                )
+            updated.active_profiles = cleaned
         updated.npu_enabled = _chk("npu_enabled", updated.npu_enabled)
         if "npu_hub_url" in form:
             updated.npu_hub_url = str(form.get("npu_hub_url") or "").strip()

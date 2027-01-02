@@ -303,30 +303,49 @@ def profile_vision_routes() -> dict[str, tuple[str, ...]]:
 BUILTIN_PROFILES: tuple[str, ...] = tuple(PROFILE_REGISTRY)
 
 
+def classify_active_profiles(
+    active_profiles: list[str],
+    *,
+    vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
+) -> tuple[list[str], str | None]:
+    """Return the cleaned profile list and a rejection reason, or None when it is valid.
+
+    The reason is built from the submitted names so a caller can show it without
+    forwarding an exception object.
+    """
+    routes_map = vision_routes_by_profile if vision_routes_by_profile is not None else profile_vision_routes()
+    cleaned = [str(p).strip() for p in active_profiles if str(p).strip()]
+    unknown = [p for p in cleaned if p not in routes_map]
+    if unknown:
+        return cleaned, f"Unknown profile(s): {', '.join(unknown)}"
+
+    seen_profiles: set[str] = set()
+    route_owners: dict[str, str] = {}
+    for prof in cleaned:
+        if prof in seen_profiles:
+            return cleaned, f"Duplicate active profile: {prof}"
+        seen_profiles.add(prof)
+        for route in routes_map[prof]:
+            if route in route_owners:
+                return (
+                    cleaned,
+                    f"Duplicate OCR vision route '{route}' across profiles '{route_owners[route]}' and '{prof}'",
+                )
+            route_owners[route] = prof
+    return cleaned, None
+
+
 def validate_active_profiles(
     active_profiles: list[str],
     *,
     vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
 ) -> list[str]:
     """Validate selected domain profiles and reject unknown names or duplicate OCR vision routes."""
-    routes_map = vision_routes_by_profile if vision_routes_by_profile is not None else profile_vision_routes()
-    cleaned = [str(p).strip() for p in active_profiles if str(p).strip()]
-    unknown = [p for p in cleaned if p not in routes_map]
-    if unknown:
-        raise ValueError(f"Unknown profile(s): {', '.join(unknown)}")
-
-    seen_profiles: set[str] = set()
-    route_owners: dict[str, str] = {}
-    for prof in cleaned:
-        if prof in seen_profiles:
-            raise ValueError(f"Duplicate active profile: {prof}")
-        seen_profiles.add(prof)
-        for route in routes_map[prof]:
-            if route in route_owners:
-                raise ValueError(
-                    f"Duplicate OCR vision route '{route}' across profiles '{route_owners[route]}' and '{prof}'"
-                )
-            route_owners[route] = prof
+    cleaned, reason = classify_active_profiles(
+        active_profiles, vision_routes_by_profile=vision_routes_by_profile
+    )
+    if reason is not None:
+        raise ValueError(reason)
     return cleaned
 
 
