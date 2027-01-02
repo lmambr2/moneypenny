@@ -1,0 +1,25 @@
+# Qwen3-Embedding-0.6B Q8_0 on the utility R9700 (HIP_VISIBLE_DEVICES=0).
+# GPU 1 is the language model. Do not point this unit at it.
+# --embedding and --reranking cannot share a process. The reranker is
+# moneypenny-rerank.service on 127.0.0.1:8082.
+# Binary and GGUF paths expand %h. Override them in:
+#   ~/.config/systemd/user/moneypenny-embed.service.d/override.conf
+# deploy/deploy-server.sh --with-embed installs this unit and does not start it.
+# 1024 dimensions, last-token pooling. Stored rows are raw text. The app
+# prefixes search queries.
+
+[Unit]
+Description=Moneypenny Qwen3 embedding server
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=HIP_VISIBLE_DEVICES=0
+ExecStart=%h/src/llama.cpp/build/bin/llama-server --host 127.0.0.1 --port 8081 --embedding --pooling last -c 8192 -ub 8192 -ngl 99 --alias Qwen3-Embedding-0.6B-Q8_0 -m %h/models/embed/Qwen3-Embedding-0.6B-Q8_0.gguf
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

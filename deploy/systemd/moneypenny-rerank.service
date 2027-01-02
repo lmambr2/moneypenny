@@ -1,0 +1,23 @@
+# Qwen3-Reranker-0.6B Q8_0 on the utility R9700 (HIP_VISIBLE_DEVICES=0).
+# GPU 1 is the language model. Do not point this unit at it.
+# Separate from moneypenny-embed.service: llama-server will not serve
+# --embedding and --reranking in one process.
+# Binary and GGUF paths expand %h. Override them in:
+#   ~/.config/systemd/user/moneypenny-rerank.service.d/override.conf
+# deploy/deploy-server.sh --with-rerank installs this unit and does not start it.
+
+[Unit]
+Description=Moneypenny Qwen3 rerank server
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=HIP_VISIBLE_DEVICES=0
+ExecStart=%h/src/llama.cpp/build/bin/llama-server --host 127.0.0.1 --port 8082 --reranking --pooling rank -b 2048 -ub 2048 -ngl 99 --alias Qwen3-Reranker-0.6B-Q8_0 -m %h/models/rerank/qwen3-reranker-0.6b-q8_0.gguf
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

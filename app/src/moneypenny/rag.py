@@ -317,7 +317,7 @@ class DoctrineStore:
         k = top_k or self.settings.top_k
         q_vec: list[float] | None = None
         if self.llm is not None:
-            vecs = await self.llm.embed([query])
+            vecs = await self.llm.embed([query], query=True)
             if vecs:
                 q_vec = vecs[0]
 

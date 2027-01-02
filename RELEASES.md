@@ -15,6 +15,8 @@ Moneypenny v2 deploys directly from git onto `bigboi` and Linux workstations usi
 | **Native STT (optional)** | `~/.local/share/moneypenny/whisper.cpp/build/bin/whisper-server` (`moneypenny-whisper.service`) | `./scripts/build-whisper-server.sh` |
 | **Container STT (optional)** | `localhost/moneypenny-whisper-server:latest` (`whisper-server.container`) | `podman build -t localhost/moneypenny-whisper-server:latest -f deploy/quadlets/whisper-server.Containerfile deploy/quadlets` |
 | **Native TTS (optional)** | `moneypenny-tts.service` (`crispasr` on `127.0.0.1:8804`) | `./deploy/deploy-server.sh --with-tts` (installs the unit, does not start it) |
+| **Embeddings** | `Qwen3-Embedding-0.6B-Q8_0.gguf` on `127.0.0.1:8081` | `./deploy/deploy-server.sh --with-embed` (installs the unit, does not start it) |
+| **Reranker** | `qwen3-reranker-0.6b-q8_0.gguf` on `127.0.0.1:8082` | `./deploy/deploy-server.sh --with-rerank` (installs the unit, does not start it) |
 
 Excluded from version control and backups of public trees:
 - `~/.config/moneypenny/secrets.env` (`0600` runtime secrets)
@@ -46,6 +48,8 @@ This verifies:
 ./deploy/deploy-server.sh --app-only           # skip Rust build & restart moneypenny-app only
 ./deploy/deploy-server.sh --with-native-stt    # also build & install native moneypenny-whisper.service
 ./deploy/deploy-server.sh --with-tts           # install moneypenny-tts.service; does not start it
+./deploy/deploy-server.sh --with-embed         # install moneypenny-embed.service; does not start it
+./deploy/deploy-server.sh --with-rerank        # install moneypenny-rerank.service; does not start it
 ./deploy/deploy-server.sh --verify             # run post-deploy assertions only
 ```
 

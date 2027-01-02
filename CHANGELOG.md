@@ -11,6 +11,7 @@ assistant** authored each batch of work, since not every commit carries a
 ### Voice
 - Retired the full-duplex S2S path (`DuplexVoiceEngine`, `serve-duplex`, the duplex systemd unit, and the duplex Quadlet). Every utterance is `Whisper -> BrainDisposer -> TTS`. A saved `voice.mode` of `duplex` loads as `cascaded`.
 - Speech is a resident CosyVoice3-RL process (`moneypenny-tts.service` on `127.0.0.1:8804`, idle GPU). The app posts one sentence at a time and resamples 24 kHz mono to 48 kHz stereo before Bus B. Piper remains the in-process fallback when that process does not answer. `deploy/deploy-server.sh --with-tts` installs the unit and does not start it.
+- Dense retrieval defaults to resident Qwen3-Embedding-0.6B on `127.0.0.1:8081` and Qwen3-Reranker-0.6B on `127.0.0.1:8082`, both on the utility GPU. Search queries get an instruction prefix. Stored rows stay raw text. `scripts/reembed-vectors.py` replaces old vectors and leaves a row alone when the new vector does not arrive. `--with-embed` and `--with-rerank` install the units and do not start them.
 
 ### Backlog Completion Pass (PR #125 base, legacy v1 integrations excluded)
 - **Media Appliance & TeamSpeak Dispatch (`media/`, `ipc_client.py`):**

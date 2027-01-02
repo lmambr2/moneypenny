@@ -2172,7 +2172,7 @@ class AppRuntime:
         return CommandResult(True, f"Noted and stored in your personal memory (#{mem_id}).")
 
     async def _cmd_recall(self, cmd: ParsedCommand, ident: Identity) -> CommandResult:
-        vecs = await self.llm.embed([cmd.raw_args]) if cmd.raw_args else None
+        vecs = await self.llm.embed([cmd.raw_args], query=True) if cmd.raw_args else None
         rows = self.db.search_user_memory(
             ident.uid or ident.name,
             cmd.raw_args,
@@ -2228,7 +2228,7 @@ class AppRuntime:
                 embedding=vecs[0] if vecs else None,
             )
             return CommandResult(True, f"Recorded KG fact #{fid} under **{subject}**.")
-        vecs = await self.llm.embed([cmd.raw_args])
+        vecs = await self.llm.embed([cmd.raw_args], query=True)
         rows = self.db.search_kg_facts(cmd.raw_args, query_embedding=vecs[0] if vecs else None, limit=8)
         if not rows:
             return CommandResult(True, f"No KG facts matching `{cmd.raw_args}`.")
