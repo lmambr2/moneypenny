@@ -28,6 +28,8 @@ dependencies = [
 voice = [
     "onnxruntime>=1.32.0",
     "piper-tts>=1.9.3",
+    "sentencepiece>=0.2.3",
+    "sherpa-onnx>=1.12.0",
 ]
 streams = [
     "tidalapi>=0.9.0",

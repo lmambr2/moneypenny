@@ -42,6 +42,7 @@ from moneypenny.runtime import AppRuntime
 from moneypenny.voice import (
     CascadedVoiceEngine,
     DuplexVoiceEngine,
+    SpeakerFrameMixer,
     SpeechDetector,
     pop_complete_sentences,
     voice_command_shape_ok,
@@ -450,6 +451,44 @@ async def test_vision_ocr_terminal_pricer_and_crew_wing_planner(tmp_path: Path) 
         await runtime.stop()
 
 
+def test_two_speakers_mix_into_one_frame_instead_of_stacking() -> None:
+    """Overlapping talkers must be summed, not played one after the other.
+
+    Sending both frames in series makes the model hear two seconds of audio
+    for every one second of wall time, which is the lag when two people talk.
+    """
+    left = struct.pack("<4h", 1000, 1000, 1000, 1000)
+    right = struct.pack("<4h", 2000, 2000, 2000, 2000)
+    mixer = SpeakerFrameMixer()
+    mixer.push(1, left)
+    mixer.push(2, right)
+    mixed = mixer.take()
+    assert mixed == struct.pack("<4h", 3000, 3000, 3000, 3000)
+    assert mixer.take() is None
+
+
+def test_one_speaker_frame_passes_through_unchanged() -> None:
+    frame = struct.pack("<4h", 1000, -1000, 0, 50)
+    mixer = SpeakerFrameMixer()
+    mixer.push(7, frame)
+    assert mixer.take() == frame
+
+
+def test_overlapping_samples_clip_instead_of_wrapping() -> None:
+    mixer = SpeakerFrameMixer()
+    mixer.push(1, struct.pack("<1h", 30000))
+    mixer.push(2, struct.pack("<1h", 30000))
+    assert struct.unpack("<1h", mixer.take() or b"")[0] == 32767
+
+
+def test_a_later_frame_from_the_same_speaker_replaces_the_earlier_one() -> None:
+    mixer = SpeakerFrameMixer()
+    mixer.push(1, struct.pack("<2h", 1, 1))
+    mixer.push(1, struct.pack("<2h", 2, 2))
+    assert mixer.take() == struct.pack("<2h", 2, 2)
+    assert mixer.take() is None
+
+
 @pytest.mark.asyncio
 async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: Path) -> None:
     """E4: Spin up a real local RFC 6455 WebSocket server and verify DuplexVoiceEngine end-to-end."""
@@ -576,7 +615,7 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
     async def on_tap(spk: int, text: str) -> None:
         tapped.append((spk, text))
 
-    cfg = VoiceSettings(mode="duplex", duplex_ws_url=f"ws://127.0.0.1:{port}/v1/duplex")
+    cfg = VoiceSettings(mode="duplex", duplex_ws_url=f"ws://127.0.0.1:{port}/v1/duplex", duplex_parallel_stt=False)
     duplex = DuplexVoiceEngine(cfg, ipc, on_tool_call=on_tool, on_transcript=on_tap)
     duplex.start()
     try:
@@ -587,6 +626,7 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
         assert duplex._ws_connected is True
 
         loud_20ms = struct.pack("<320h", *([8000] * 320))
+        duplex.note_transcript(5, "Moneypenny")
         await duplex.push_rx_pcm(5, False, loud_20ms)
 
         for _ in range(40):
@@ -599,14 +639,95 @@ async def test_duplex_voice_engine_rfc6455_websocket_s2s_and_barge_in(tmp_path: 
         assert tool_results[0]["output"] == "Skipped track."
         assert tapped == [(5, "Target sighted")]
 
-        # Verify <200 ms speech-onset barge-in triggers flush_voice while assistant is speaking
+        # 160 ms of sustained speech cancels. One 20 ms frame, and 140 ms, do not.
         duplex._bot_speaking = True
-        await duplex.push_rx_pcm(9, False, loud_20ms)
+        for _ in range(7):
+            await duplex.push_rx_pcm(5, False, loud_20ms)
+        assert flushed == 0
+        await duplex.push_rx_pcm(5, False, loud_20ms)
         assert flushed >= 1
     finally:
         await duplex.close()
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_duplex_connect_drops_pcm_queued_while_the_socket_was_down(tmp_path: Path) -> None:
+    """PCM queued during a disconnect must not be dumped into the new socket."""
+    ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    rx_audio: list[bytes] = []
+
+    async def read_client_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+        b0, b1 = await reader.readexactly(2)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack("!H", await reader.readexactly(2))
+        mask_key = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
+        raw = bytearray(await reader.readexactly(length))
+        if masked:
+            for i in range(length):
+                raw[i] ^= mask_key[i & 3]
+        return opcode, bytes(raw)
+
+    async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req = await reader.readuntil(b"\r\n\r\n")
+            m = re.search(rb"Sec-WebSocket-Key:\s*([^\r\n]+)", req, re.IGNORECASE)
+            assert m is not None
+            accept = base64.b64encode(
+                hashlib.sha1(m.group(1).strip() + ws_guid.encode(), usedforsecurity=False).digest()
+            ).decode()
+            writer.write(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode()
+            )
+            await writer.drain()
+            _op, payload = await read_client_frame(reader)
+            rx_audio.append(base64.b64decode(json.loads(payload)["audio"]))
+        except (asyncio.IncompleteReadError, ConnectionResetError):
+            return
+        finally:
+            writer.close()
+
+    ipc = MediaIpcClient(tmp_path / "unused.sock")
+    cfg = VoiceSettings(mode="duplex", duplex_ws_url="ws://127.0.0.1:9/v1/duplex", duplex_parallel_stt=False)
+    duplex = DuplexVoiceEngine(cfg, ipc)
+    duplex.start()
+    duplex.note_transcript(3, "Moneypenny")
+    stale = struct.pack("<320h", *([1000] * 320))
+    live = struct.pack("<320h", *([2000] * 320))
+    try:
+        for _ in range(8):
+            await duplex.push_rx_pcm(3, False, stale)
+        server = await asyncio.start_server(handle_ws, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        duplex.settings.duplex_ws_url = f"ws://127.0.0.1:{port}/v1/duplex"
+        try:
+            for _ in range(50):
+                if duplex._ws_connected:
+                    break
+                await asyncio.sleep(0.05)
+            assert duplex._ws_connected is True
+            await duplex.push_rx_pcm(3, False, live)
+            for _ in range(40):
+                if rx_audio:
+                    break
+                await asyncio.sleep(0.02)
+            assert rx_audio == [live]
+        finally:
+            await duplex.close()
+            server.close()
+            await server.wait_closed()
+    finally:
+        if not duplex._stop.is_set():
+            await duplex.close()
 
 
 def test_web_console_audio_stream_uploads_and_full_settings(tmp_path: Path) -> None:

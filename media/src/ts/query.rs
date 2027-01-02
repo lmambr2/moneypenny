@@ -8,6 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::sync_lock::PoisonTolerant;
+
 const QUERY_COOLDOWN_MS: i64 = 5 * 60_000;
 
 /// Skip TS6 HTTP Query after auth/timeout failures so polls do not wait 5s each.
@@ -37,12 +39,12 @@ impl QueryCooldown {
             || m.contains("ehostunreach")
             || m.contains("socket hang up");
         if transient {
-            *self.until_ms.lock().expect("cooldown") = now_ms + self.ttl_ms;
+            *self.until_ms.lock_or_recover() = now_ms + self.ttl_ms;
         }
     }
 
     pub fn reject_reason(&self, now_ms: i64) -> Option<String> {
-        let until = *self.until_ms.lock().expect("cooldown");
+        let until = *self.until_ms.lock_or_recover();
         if until > now_ms {
             Some("TS6 HTTP Query cooldown".into())
         } else {
@@ -206,7 +208,7 @@ impl QueryClient {
         }
         let parsed = parse_server_group_list(&body);
         if !parsed.is_empty() {
-            let mut cache = self.group_cache.lock().expect("group_cache");
+            let mut cache = self.group_cache.lock_or_recover();
             cache.0 = now_ms() + 5 * 60_000;
             cache.1 = parsed
                 .iter()
@@ -219,13 +221,13 @@ impl QueryClient {
     pub async fn server_group_map(&self) -> std::collections::HashMap<String, String> {
         let now = now_ms();
         {
-            let cache = self.group_cache.lock().expect("group_cache");
+            let cache = self.group_cache.lock_or_recover();
             if cache.0 > now && !cache.1.is_empty() {
                 return cache.1.clone();
             }
         }
         let _ = self.server_group_list().await;
-        self.group_cache.lock().expect("group_cache").1.clone()
+        self.group_cache.lock_or_recover().1.clone()
     }
 
     pub async fn expand_group_tokens(&self, raw: &[String]) -> Vec<String> {

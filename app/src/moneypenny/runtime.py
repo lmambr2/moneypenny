@@ -462,6 +462,7 @@ class AppRuntime:
                 self.ipc,
                 on_tool_call=self._on_duplex_tool_call,
                 on_transcript=self._on_voice_transcript_tap,
+                on_sidecar=self._on_duplex_sidecar,
                 app_settings=self.settings,
                 stt_api_key=self.secrets.stt_api_key,
             )
@@ -526,6 +527,8 @@ class AppRuntime:
             "piper_model_path",
             "silero_vad_path",
             "duplex_ws_url",
+            "duplex_parallel_stt",
+            "kws_model_dir",
             "vad_threshold",
         )
         npu_voice_rebuild = any(
@@ -1222,6 +1225,30 @@ class AppRuntime:
         )
         await self.ipc.send_chat(res.reply, target="channel")
         return res.reply
+
+    async def _on_duplex_sidecar(self, speaker_id: int, payload: str, det_cmd: str | None) -> str | None:
+        """Whisper sidecar: DJ commands and doctrine answers, spoken by the duplex model."""
+        ident = await self._resolve_speaker_identity(speaker_id)
+        if det_cmd is None:
+            det_cmd = self.skills.match_voice_utterance(payload)
+        if det_cmd is None:
+            allowed, reason = self.rights.check_command("ask", ident)
+            if not allowed:
+                return reason
+            parts: list[str] = []
+            async for delta in self._stream_ai_turn(payload, ident, analyst=False):
+                parts.append(delta)
+            reply = "".join(parts).strip()
+        else:
+            res = await self.router.dispatch_text(det_cmd, ident)
+            reply = "" if res is None else res.reply
+        if not reply:
+            return None
+        self.events.publish(
+            "activity", {"kind": "voice", "msg": f"{ident.name} (duplex): {payload} -> {reply[:120]}"}
+        )
+        await self.ipc.send_chat(reply, target="channel")
+        return reply
 
     # ── Deterministic Command Handlers ───────────────────────────────────────
 

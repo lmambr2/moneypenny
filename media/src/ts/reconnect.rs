@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::sync_lock::PoisonTolerant;
+
 pub fn reconnect_delay_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
     if attempt < 1 {
         return base_ms;
@@ -75,43 +77,33 @@ impl ReconnectScheduler {
     }
 
     fn generation_of(&self, id: &str) -> u64 {
-        *self
-            .inner
-            .generation
-            .lock()
-            .expect("gen")
-            .get(id)
-            .unwrap_or(&0)
+        *self.inner.generation.lock_or_recover().get(id).unwrap_or(&0)
     }
 
     fn bump_gen(&self, id: &str) -> u64 {
         let g = self.inner.gen_clock.fetch_add(1, Ordering::SeqCst) + 1;
-        self.inner
-            .generation
-            .lock()
-            .expect("gen")
-            .insert(id.to_string(), g);
+        self.inner.generation.lock_or_recover().insert(id.to_string(), g);
         g
     }
 
     pub fn is_busy(&self, id: &str) -> bool {
-        self.inner.pending.lock().expect("p").contains(id)
-            || self.inner.in_flight.lock().expect("f").contains(id)
+        self.inner.pending.lock_or_recover().contains(id)
+            || self.inner.in_flight.lock_or_recover().contains(id)
     }
 
     pub fn cancel(&self, id: &str) {
-        self.inner.pending.lock().expect("p").remove(id);
-        self.inner.attempts.lock().expect("a").remove(id);
+        self.inner.pending.lock_or_recover().remove(id);
+        self.inner.attempts.lock_or_recover().remove(id);
         self.bump_gen(id);
     }
 
     pub fn reset(&self, id: &str) {
-        self.inner.pending.lock().expect("p").remove(id);
-        self.inner.attempts.lock().expect("a").remove(id);
+        self.inner.pending.lock_or_recover().remove(id);
+        self.inner.attempts.lock_or_recover().remove(id);
     }
 
     pub fn get_attempt(&self, id: &str) -> u32 {
-        *self.inner.attempts.lock().expect("a").get(id).unwrap_or(&0)
+        *self.inner.attempts.lock_or_recover().get(id).unwrap_or(&0)
     }
 
     pub fn schedule(&self, id: &str, reason: &str) {
@@ -124,7 +116,7 @@ impl ReconnectScheduler {
             return;
         }
         let attempt = {
-            let mut a = self.inner.attempts.lock().expect("a");
+            let mut a = self.inner.attempts.lock_or_recover();
             let n = a.get(id).copied().unwrap_or(0) + 1;
             a.insert(id.to_string(), n);
             n
@@ -138,21 +130,13 @@ impl ReconnectScheduler {
             delay_ms = delay,
             "Scheduling reconnect"
         );
-        self.inner.pending.lock().expect("p").insert(id.to_string());
+        self.inner.pending.lock_or_recover().insert(id.to_string());
         let inner = Arc::clone(&self.inner);
         let id = id.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            inner.pending.lock().expect("p").remove(&id);
-            if inner
-                .generation
-                .lock()
-                .expect("g")
-                .get(&id)
-                .copied()
-                .unwrap_or(0)
-                != gen_at
-            {
+            inner.pending.lock_or_recover().remove(&id);
+            if inner.generation.lock_or_recover().get(&id).copied().unwrap_or(0) != gen_at {
                 return;
             }
             let _ = inner.due_tx.send(Due {
@@ -167,16 +151,15 @@ impl ReconnectScheduler {
         let ids: Vec<String> = self
             .inner
             .generation
-            .lock()
-            .expect("g")
+            .lock_or_recover()
             .keys()
             .cloned()
-            .chain(self.inner.pending.lock().expect("p").iter().cloned())
+            .chain(self.inner.pending.lock_or_recover().iter().cloned())
             .collect();
         for id in ids {
             self.cancel(&id);
         }
-        self.inner.in_flight.lock().expect("f").clear();
+        self.inner.in_flight.lock_or_recover().clear();
     }
 }
 
@@ -200,22 +183,17 @@ impl ReconnectDriver {
         let gen_now = self
             .inner
             .generation
-            .lock()
-            .expect("g")
+            .lock_or_recover()
             .get(&due.id)
             .copied()
             .unwrap_or(0);
         if gen_now != due.generation {
             return;
         }
-        if self.inner.in_flight.lock().expect("f").contains(&due.id) {
+        if self.inner.in_flight.lock_or_recover().contains(&due.id) {
             return;
         }
-        self.inner
-            .in_flight
-            .lock()
-            .expect("f")
-            .insert(due.id.clone());
+        self.inner.in_flight.lock_or_recover().insert(due.id.clone());
         tracing::info!(bot_id = %due.id, attempt = due.attempt, "Reconnect attempt starting");
         let mut failed = false;
         match reconnect(due.id.clone()).await {
@@ -223,15 +201,14 @@ impl ReconnectDriver {
                 let gen_now = self
                     .inner
                     .generation
-                    .lock()
-                    .expect("g")
+                    .lock_or_recover()
                     .get(&due.id)
                     .copied()
                     .unwrap_or(0);
                 if gen_now != due.generation {
                     tracing::info!(bot_id = %due.id, "Reconnect finished after cancel — ignoring");
                 } else {
-                    self.inner.attempts.lock().expect("a").remove(&due.id);
+                    self.inner.attempts.lock_or_recover().remove(&due.id);
                     tracing::info!(bot_id = %due.id, attempt = due.attempt, "Reconnect attempt succeeded");
                 }
             }
@@ -240,18 +217,17 @@ impl ReconnectDriver {
                 tracing::error!(bot_id = %due.id, attempt = due.attempt, error = %e, "Reconnect attempt failed");
             }
         }
-        self.inner.in_flight.lock().expect("f").remove(&due.id);
+        self.inner.in_flight.lock_or_recover().remove(&due.id);
         if failed
             && self
                 .inner
                 .generation
-                .lock()
-                .expect("g")
+                .lock_or_recover()
                 .get(&due.id)
                 .copied()
                 .unwrap_or(0)
                 == due.generation
-            && !self.inner.pending.lock().expect("p").contains(&due.id)
+            && !self.inner.pending.lock_or_recover().contains(&due.id)
         {
             // Reschedule using a cloned scheduler handle.
             ReconnectScheduler {

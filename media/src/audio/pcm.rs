@@ -154,6 +154,112 @@ pub fn resample_to_48k_stereo(pcm: &[u8], src_rate: u32, src_channels: u32) -> R
     Ok(out)
 }
 
+/// Linear resampler that keeps the fractional source position across chunks of one utterance.
+/// A one-shot buffer still goes through [`resample_to_48k_stereo`].
+#[derive(Debug, Default, Clone)]
+pub struct StreamResampler {
+    pos: f64,
+    pending: Vec<i16>,
+    rate: u32,
+    channels: u32,
+}
+
+impl StreamResampler {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn push(&mut self, pcm: &[u8], src_rate: u32, src_channels: u32) -> Result<Vec<i16>> {
+        if src_channels != 1 && src_channels != 2 {
+            return Err(AudioError::Channels(src_channels));
+        }
+        if !(8_000..=96_000).contains(&src_rate) {
+            return Err(AudioError::SampleRate(src_rate));
+        }
+        if self.rate != 0 && (self.rate != src_rate || self.channels != src_channels) {
+            self.reset();
+        }
+        self.rate = src_rate;
+        self.channels = src_channels;
+        if src_rate == 48_000 {
+            self.pending.clear();
+            self.pos = 0.0;
+            return resample_to_48k_stereo(pcm, src_rate, src_channels);
+        }
+
+        let ch = src_channels as usize;
+        let mut frames = std::mem::take(&mut self.pending);
+        frames.extend(samples_i16(pcm)?);
+        let src_frames = frames.len() / ch;
+        if src_frames == 0 {
+            return Ok(Vec::new());
+        }
+
+        let ratio = f64::from(src_rate) / 48_000.0;
+        let mut out = Vec::new();
+        let mut pos = self.pos;
+        loop {
+            let idx0 = pos.floor() as usize;
+            if idx0 >= src_frames {
+                break;
+            }
+            let frac = pos - (idx0 as f64);
+            if frac > 1e-9 && idx0 + 1 >= src_frames {
+                break;
+            }
+            let idx1 = (idx0 + 1).min(src_frames - 1);
+            out.extend(lerp_stereo(&frames, ch, idx0, idx1, frac));
+            pos += ratio;
+        }
+        let keep = (pos.floor() as usize).min(src_frames);
+        self.pos = pos - (keep as f64);
+        if keep * ch < frames.len() {
+            self.pending = frames.split_off(keep * ch);
+        }
+        Ok(out)
+    }
+
+    /// Emit the held tail by clamping the last source frame, matching a one-shot end.
+    pub fn finish(&mut self) -> Vec<i16> {
+        if self.pending.is_empty() || self.channels == 0 || self.rate == 0 || self.rate == 48_000 {
+            self.reset();
+            return Vec::new();
+        }
+        let ch = self.channels as usize;
+        let src_frames = self.pending.len() / ch;
+        let ratio = f64::from(self.rate) / 48_000.0;
+        let limit = src_frames as f64;
+        let mut out = Vec::new();
+        let mut pos = self.pos;
+        while pos < limit {
+            let idx0 = (pos.floor() as usize).min(src_frames - 1);
+            let idx1 = (idx0 + 1).min(src_frames - 1);
+            let frac = pos - (idx0 as f64);
+            out.extend(lerp_stereo(&self.pending, ch, idx0, idx1, frac));
+            pos += ratio;
+        }
+        self.reset();
+        out
+    }
+}
+
+fn lerp_stereo(frames: &[i16], ch: usize, idx0: usize, idx1: usize, frac: f64) -> [i16; 2] {
+    let mix = |a: i16, b: i16| {
+        let s0 = f64::from(a);
+        let s1 = f64::from(b);
+        (s0 + (s1 - s0) * frac).round().clamp(-32_768.0, 32_767.0) as i16
+    };
+    if ch == 1 {
+        let v = mix(frames[idx0], frames[idx1]);
+        [v, v]
+    } else {
+        [
+            mix(frames[idx0 * 2], frames[idx1 * 2]),
+            mix(frames[idx0 * 2 + 1], frames[idx1 * 2 + 1]),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
