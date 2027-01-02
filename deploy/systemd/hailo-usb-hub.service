@@ -1,0 +1,24 @@
+# Optional Hailo-10H NPU USB Hub user systemd unit.
+# Machine-specific overrides (device path, HEF directory, extra flags) belong in:
+#   ~/.config/systemd/user/hailo-usb-hub.service.d/override.conf
+# deploy-server.sh preserves existing ~/.config/systemd/user/*.service files unless --install-units is passed.
+
+[Unit]
+Description=Moneypenny v2 Hailo-10H NPU USB Hub (Optional)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/media/storage/moneypenny
+EnvironmentFile=-%h/.config/moneypenny/secrets.env
+Environment=HAILO_HUB_HOST=127.0.0.1
+Environment=HAILO_HUB_PORT=18095
+ExecStart=%h/.local/bin/hailo-usb-hub --host ${HAILO_HUB_HOST} --port ${HAILO_HUB_PORT}
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
