@@ -6,6 +6,8 @@
 [Unit]
 Description=Moneypenny v2 Full-Duplex S2S WebSocket Server (ROCm)
 After=network-online.target
+# personaplex-s2s.container also binds 127.0.0.1:8999.
+Conflicts=personaplex-s2s.service
 
 [Container]
 Image=localhost/moneypenny-duplex-s2s:latest

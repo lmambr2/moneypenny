@@ -6,6 +6,9 @@
 [Unit]
 Description=Moneypenny v2 Resident PersonaPlex S2S Server
 After=network-online.target
+# duplex-s2s.container and moneypenny-duplex.service also bind 127.0.0.1:8999.
+Conflicts=duplex-s2s.service
+Conflicts=moneypenny-duplex.service
 
 [Container]
 Image=personaplex-s2s:local
@@ -28,10 +31,13 @@ Volume=%h/.cache/personaplex-rocm:%h/.cache/personaplex-rocm
 HealthCmd=curl -fsS http://127.0.0.1:8999/health
 HealthInterval=30s
 HealthRetries=3
+# hipMemCreate VMM chunks exhaust the default 1024 nofile limit (Issue #140).
+PodmanArgs=--ulimit nofile=65536:65536
 
 [Service]
 Restart=always
 TimeoutStartSec=120
+LimitNOFILE=65536
 
 [Install]
 WantedBy=default.target
