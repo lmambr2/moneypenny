@@ -9,7 +9,7 @@ same `RightsEvaluator` + `CommandRouter` before anything executes.
 from __future__ import annotations
 
 import shlex
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Set
 from dataclasses import dataclass
 from typing import Any
 
@@ -97,6 +97,7 @@ class CommandRouter:
         self.rights = rights
         self._handlers: dict[str, CommandHandler] = {}
         self._skill_dispatcher: SkillCommandDispatcher | None = None
+        self._profile_gate = None
 
     def register(self, name: str, handler: CommandHandler) -> None:
         self._handlers[name.lower()] = handler
@@ -104,6 +105,9 @@ class CommandRouter:
     def set_skill_dispatcher(self, dispatcher: SkillCommandDispatcher | None) -> None:
         """Register dynamic `!<skill-name>` dispatcher evaluated only after built-in commands."""
         self._skill_dispatcher = dispatcher
+
+    def set_profile_gate(self, gate: Callable[[str], tuple[bool, str]] | None) -> None:
+        self._profile_gate = gate
 
     @property
     def registered_commands(self) -> list[str]:
@@ -119,6 +123,10 @@ class CommandRouter:
         # Built-in deterministic handlers ALWAYS take precedence over dynamic skills.
         handler = self._handlers.get(cmd.name)
         if handler is not None:
+            if self._profile_gate is not None:
+                enabled, reason = self._profile_gate(cmd.name)
+                if not enabled:
+                    return CommandResult(ok=False, reply=reason)
             allowed, reason = self.rights.check_command(cmd.name, identity)
             if not allowed:
                 return CommandResult(ok=False, reply=reason)
@@ -191,6 +199,25 @@ LLM_TS_ADMIN_COMMANDS: set[str] = {
     "servergroup",
     "broadcast",
 }
+
+
+ECONOMY_COMMANDS = frozenset({"mine", "refine", "craft", "workorder", "trade", "ships", "hangar", "crew", "patchdiff"})
+VALHEIM_COMMANDS = frozenset({"valheim-mods", "vmods"})
+MUSIC_COMMANDS = frozenset({
+    "play", "playnext", "add", "skip", "jump", "prev", "clear", "remove", "mode", "album",
+    "artist", "pause", "resume", "seek", "vol", "queue", "np", "playlist", "playlists",
+    "rate", "unrate", "vote", "karaoke", "tags", "saveyt", "tidal", "lyrics", "radio",
+})
+
+def profile_block_reason(name: str, command_groups: Set[str], *, music_radio_enabled: bool) -> str | None:
+    key = name.strip().lower()
+    if key in ECONOMY_COMMANDS and "economy" not in command_groups:
+        return f"Command `!{key}` is not available for the active profiles."
+    if key in VALHEIM_COMMANDS and "valheim" not in command_groups:
+        return f"Command `!{key}` is not available for the active profiles."
+    if key in MUSIC_COMMANDS and not music_radio_enabled:
+        return f"Command `!{key}` is not available for the active profiles."
+    return None
 
 # Full set of commands an LLM is permitted to propose (blacklist, voice, doctrine reindex remain blocked).
 LLM_PROPOSABLE_COMMANDS: set[str] = LLM_SAFE_COMMANDS | LLM_TS_ADMIN_COMMANDS

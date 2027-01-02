@@ -104,7 +104,7 @@ def test_tag_phrase_search_requires_every_token_and_excludes_bumpers(tmp_path: P
 
 
 def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
-    settings = AppSettings()
+    settings = AppSettings(active_profiles=["star_citizen", "valheim"])
     settings.mcp.enabled = True
     secrets = Secrets.from_env(tmp_path)
     # Construct Secrets with known MCP token

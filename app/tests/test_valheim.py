@@ -240,6 +240,7 @@ async def test_valheim_command_strata_tool_calling_and_offline_fallback(tmp_path
         strata_url="http://127.0.0.1:8082",
         strata_model="qwen3.5-9b",
     )
+    runtime.reload_settings(runtime.settings.model_copy(update={"active_profiles": ["star_citizen", "valheim"]}))
 
     seen_bodies: list[dict[str, object]] = []
     call_phase = {"n": 0}

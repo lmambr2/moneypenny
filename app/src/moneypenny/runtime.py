@@ -15,11 +15,13 @@ from urllib.parse import urlparse
 from moneypenny.brain import LlmClient
 from moneypenny.config import AppSettings, RuntimePaths, Secrets
 from moneypenny.control import (
+    LLM_PROPOSABLE_COMMANDS,
     LLM_SAFE_COMMANDS,
     BrainDisposer,
     CommandResult,
     CommandRouter,
     ParsedCommand,
+    profile_block_reason,
 )
 from moneypenny.db.store import Database
 from moneypenny.economy import (
@@ -54,6 +56,7 @@ from moneypenny.ocr_ingest import (
     VisionOcrRunner,
 )
 from moneypenny.ops import OpsScribe, TsHudSynchronizer, is_afk_channel_name, pick_autofollow_target
+from moneypenny.profiles import resolve_active_profiles
 from moneypenny.radio import RadioDirector
 from moneypenny.rag import (
     DoctrineStore,
@@ -266,6 +269,7 @@ class AppRuntime:
         self.secrets = secrets
         self.db = db or Database(paths.db_path, session_secret=secrets.session_secret)
         self.settings: AppSettings = self.db.get_settings()
+        self.profile_context = resolve_active_profiles(list(self.settings.active_profiles))
         self.events = EventHub()
         self._speaker_names: dict[int, str] = {}
 
@@ -292,6 +296,8 @@ class AppRuntime:
             get_secrets=lambda: self.secrets,
         )
         self.llm = LlmClient(self.settings.llm, secrets)
+        self.router.set_profile_gate(self._profile_gate)
+        self._apply_profile_commands()
         self.doctrine = DoctrineStore(
             paths.doctrine_dir,
             self.db,
@@ -468,12 +474,40 @@ class AppRuntime:
             stt_api_key=self.secrets.stt_api_key,
         )
 
+    def _profile_gate(self, name: str) -> tuple[bool, str]:
+        reason = profile_block_reason(
+            name,
+            self.profile_context.command_groups,
+            music_radio_enabled=self.settings.music_radio_enabled,
+        )
+        if reason is None:
+            return True, ""
+        return False, reason
+
+    def _apply_profile_commands(self) -> None:
+        blocked = {
+            cmd
+            for cmd in LLM_PROPOSABLE_COMMANDS
+            if profile_block_reason(
+                cmd,
+                self.profile_context.command_groups,
+                music_radio_enabled=self.settings.music_radio_enabled,
+            )
+        }
+        self.disposer = BrainDisposer(
+            self.router,
+            allowed_commands=frozenset(LLM_PROPOSABLE_COMMANDS - blocked),
+        )
+        self.llm.profile_persona = self.profile_context.persona_prompt
+
     def reload_settings(self, new_settings: AppSettings) -> int:
         old_icecast = self.settings.radio.icecast_url
         prev_settings = self.settings
         prev_voice = self.settings.voice
         version = self.db.save_settings(new_settings)
         self.settings = new_settings
+        self.profile_context = resolve_active_profiles(list(self.settings.active_profiles))
+        self._apply_profile_commands()
         self.rights.settings = new_settings.rights
         self.llm.settings = new_settings.llm
         self.doctrine.settings = new_settings.rag
