@@ -1,11 +1,8 @@
-"""Cascaded voice: ONNX Silero VAD, resident whisper-server, and in-process PiperVoice
-over the bidirectional UDS PCM interface.
+"""Cascaded voice: ONNX Silero VAD, resident whisper-server, and sentence TTS.
 
-Preserves all AGENTS.md voice invariants:
-- Never hard-pause music on wake — duck Rust Mixer Bus A smoothly instead.
-- Strict command-shape & bare-`play` rejection guards; operator-defined `user_aliases` only.
-- Zero cold-spawn subprocesses: `PiperVoice` stays resident in-process (~30 ms/sentence)
-  and `whisper-server` stays resident on the AMD GPU via Podman Quadlet.
+Speech is a resident CosyVoice server on the loopback. Piper stays loaded and
+speaks only when that server does not answer. Nothing in this module starts a
+TTS process per sentence.
 """
 
 from __future__ import annotations
@@ -464,8 +461,91 @@ UtteranceHandler = Callable[[int, str], Awaitable[str | None]]
 TranscriptTap = Callable[[int, str], Awaitable[None]]
 
 
+class SpeechAborted(Exception):
+    """The in-flight CosyVoice request was cancelled by interrupt()."""
+
+
+def resample_24k_mono_to_48k_stereo(pcm: bytes) -> bytes:
+    """Whole-sentence 24 kHz mono s16le to 48 kHz stereo s16le.
+
+    One pass over the sentence. Chunking this per 20 ms frame clamps each
+    chunk's last sample against itself and clicks.
+    """
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable < 2:
+        return b""
+    source = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32)
+    count = int(source.size)
+    up = np.empty(count * 2, dtype=np.float32)
+    up[0::2] = source
+    if count == 1:
+        up[1] = source[0]
+    else:
+        up[1:-1:2] = (source[:-1] + source[1:]) * 0.5
+        up[-1] = source[-1]
+    mono = np.clip(np.rint(up), -32768, 32767).astype(np.int16)
+    stereo = np.empty(mono.size * 2, dtype=np.int16)
+    stereo[0::2] = mono
+    stereo[1::2] = mono
+    return stereo.tobytes()
+
+
+class CosyVoiceClient:
+    """POST /v1/audio/speech. The voice is fixed on the server, not in the body."""
+
+    def __init__(self, base_url: str, client: httpx.AsyncClient | None = None) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._client = client
+        self._owned: httpx.AsyncClient | None = None
+        self._call: asyncio.Task[bytes] | None = None
+
+    async def _http(self) -> httpx.AsyncClient:
+        if self._client is not None:
+            return self._client
+        if self._owned is None:
+            self._owned = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=0.4))
+        return self._owned
+
+    def abort(self) -> None:
+        task = self._call
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def close(self) -> None:
+        self.abort()
+        owned = self._owned
+        self._owned = None
+        if owned is not None:
+            await owned.aclose()
+
+    async def synthesize_pcm(self, text: str) -> bytes:
+        task = asyncio.create_task(self._post(text))
+        self._call = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                if not task.done():
+                    task.cancel()
+                raise
+            raise SpeechAborted from None
+        finally:
+            if self._call is task:
+                self._call = None
+
+    async def _post(self, text: str) -> bytes:
+        client = await self._http()
+        response = await client.post(
+            f"{self.base_url}/v1/audio/speech",
+            json={"input": text, "response_format": "pcm", "spoken_disclaimer": False},
+        )
+        response.raise_for_status()
+        return bytes(response.content)
+
+
 class CascadedVoiceEngine:
-    """Per-speaker Silero VAD -> GPU whisper-server -> handler -> streaming PiperVoice Bus B."""
+    """Per-speaker Silero VAD -> GPU whisper-server -> handler -> sentence TTS on Bus B."""
 
     def __init__(
         self,
@@ -487,6 +567,8 @@ class CascadedVoiceEngine:
             api_key=stt_api_key,
         )
         self.tts = ResidentPiperTts(settings.piper_model_path)
+        tts_url = settings.tts_url.strip().rstrip("/")
+        self._cosy = CosyVoiceClient(tts_url) if tts_url else None
         self._buffers: dict[int, _SpeakerBuffer] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._speak_gen = 0
@@ -551,21 +633,59 @@ class CascadedVoiceEngine:
         finally:
             await self.ipc.set_duck(False)
 
+    def _can_speak(self) -> bool:
+        return self._cosy is not None or self.tts.loaded
+
+    async def _render_sentence(self, sentence: str) -> tuple[bytes, int, int] | None:
+        """PCM, rate, channels. None means interrupt() aborted the request."""
+        if self._cosy is not None:
+            try:
+                raw = await self._cosy.synthesize_pcm(sentence)
+            except SpeechAborted:
+                return None
+            except httpx.HTTPError as exc:
+                log.warning("cosyvoice tts failed open to piper: %s", exc)
+            else:
+                if raw:
+                    return resample_24k_mono_to_48k_stereo(raw), 48000, 2
+        if not self.tts.loaded:
+            return b"", 22050, 1
+        pcm, rate = await asyncio.to_thread(self.tts.synthesize_pcm, sentence)
+        return pcm, rate, 1
+
+    async def _emit_sentence(self, sentence: str, generation: int, utterance_id: int) -> str:
+        if generation != self._speak_gen:
+            return "stop"
+        try:
+            rendered = await self._render_sentence(sentence)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            return "stop"
+        if rendered is None or generation != self._speak_gen:
+            return "stop"
+        pcm, sample_rate, channels = rendered
+        if not pcm:
+            return "skip"
+        await self.ipc.push_voice_pcm(
+            utterance_id, pcm, sample_rate=sample_rate, channels=channels
+        )
+        return "pushed"
+
     async def speak(self, text: str) -> bool:
-        if not text.strip() or not self.tts.loaded:
+        if not text.strip() or not self._can_speak():
             return False
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
         generation = self._speak_gen
         utterance_id = self.ipc.next_utterance_id()
         sent_any = False
         for sentence in sentences:
-            if generation != self._speak_gen:
+            outcome = await self._emit_sentence(sentence, generation, utterance_id)
+            if outcome == "stop":
                 break
-            pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, sentence)
-            if not pcm or generation != self._speak_gen:
-                continue
-            await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
-            sent_any = True
+            if outcome == "pushed":
+                sent_any = True
         if sent_any and generation == self._speak_gen:
             await self.ipc.end_voice_utterance(utterance_id)
         return sent_any
@@ -582,27 +702,24 @@ class CascadedVoiceEngine:
             if generation != self._speak_gen:
                 break
             full_parts.append(piece)
-            if not self.settings.reply_in_voice or not self.tts.loaded:
+            if not self.settings.reply_in_voice or not self._can_speak():
                 continue
             pending += piece
             ready, pending = pop_complete_sentences(pending)
             for sentence in ready:
-                if generation != self._speak_gen:
+                outcome = await self._emit_sentence(sentence, generation, utterance_id)
+                if outcome == "stop":
                     break
-                pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, sentence)
-                if not pcm or generation != self._speak_gen:
-                    continue
-                await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
-                sent_any = True
+                if outcome == "pushed":
+                    sent_any = True
             if generation != self._speak_gen:
                 break
 
         cancelled = generation != self._speak_gen
         tail = pending.strip()
-        if tail and not cancelled and self.settings.reply_in_voice and self.tts.loaded:
-            pcm, sr = await asyncio.to_thread(self.tts.synthesize_pcm, tail)
-            if pcm and generation == self._speak_gen:
-                await self.ipc.push_voice_pcm(utterance_id, pcm, sample_rate=sr, channels=1)
+        if tail and not cancelled and self.settings.reply_in_voice and self._can_speak():
+            outcome = await self._emit_sentence(tail, generation, utterance_id)
+            if outcome == "pushed":
                 sent_any = True
         if sent_any and generation == self._speak_gen:
             await self.ipc.end_voice_utterance(utterance_id)
@@ -614,6 +731,8 @@ class CascadedVoiceEngine:
 
     async def interrupt(self) -> None:
         self._speak_gen += 1
+        if self._cosy is not None:
+            self._cosy.abort()
         await self.ipc.flush_voice()
 
     def diagnostics(self) -> dict[str, Any]:
@@ -623,6 +742,7 @@ class CascadedVoiceEngine:
             "silero_onnx_loaded": self.vad._session is not None,
             "piper_loaded": self.tts.loaded,
             "piper_sample_rate": self.tts.sample_rate,
+            "tts_url": self.settings.tts_url,
             "whisper_url": self.settings.whisper_url,
             "whisper_model": self.settings.whisper_model,
             "max_utterance_sec": self.settings.max_utterance_sec,
@@ -634,4 +754,6 @@ class CascadedVoiceEngine:
         for t in list(self._tasks):
             t.cancel()
         self._tasks.clear()
+        if self._cosy is not None:
+            await self._cosy.close()
         await self.stt.close()

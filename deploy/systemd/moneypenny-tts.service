@@ -1,0 +1,38 @@
+# Resident CosyVoice3-RL on the idle GPU. Do not install this on the language-model card.
+# Machine paths belong in:
+#   ~/.config/systemd/user/moneypenny-tts.service.d/override.conf
+#
+# Binary: crispasr-linux-x86_64-hip7.tar.gz on ROCm 7 or newer (this host is 10.2).
+# crispasr-linux-x86_64-hip.tar.gz is the ROCm 6 build. Do not use the Vulkan zip.
+# Unpack it to %h/.local/bin/crispasr.
+#
+# -m is the RL talker (cosyvoice3-llm-rl-f16.gguf). Flow, HiFT, CAMPPlus, the
+# speech tokenizer, and the voice bank sit in the same directory and are picked
+# up as siblings. The reference wav and its transcript are not in the repo.
+# --ref-text-file is not a crispasr flag; deploy/moneypenny-tts.sh reads the
+# transcript file and passes --ref-text. --i-have-rights is required for a wav
+# clone. --no-c2pa and --no-spoken-disclaimer require --accept-marking-responsibility.
+
+[Unit]
+Description=Moneypenny v2 Resident CosyVoice TTS
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/media/storage/moneypenny
+Environment=CRISPASR_BIN=%h/.local/bin/crispasr
+Environment=TTS_HOST=127.0.0.1
+Environment=TTS_PORT=8804
+Environment=TTS_MODEL=/srv/models/cosyvoice3/cosyvoice3-llm-rl-f16.gguf
+Environment=TTS_VOICE=/srv/models/cosyvoice3/moneypenny_ref.wav
+Environment=TTS_REF_TEXT_FILE=/srv/models/cosyvoice3/moneypenny_ref.txt
+Environment=HIP_VISIBLE_DEVICES=0
+ExecStart=/media/storage/moneypenny/deploy/moneypenny-tts.sh
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

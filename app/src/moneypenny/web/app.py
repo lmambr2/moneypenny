@@ -1724,6 +1724,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             updated.voice.whisper_model = str(form.get("voice_whisper_model") or "").strip()
         if "voice_piper_model_path" in form and str(form.get("voice_piper_model_path")).strip():
             updated.voice.piper_model_path = str(form.get("voice_piper_model_path")).strip()
+        if "voice_tts_url" in form:
+            updated.voice.tts_url = str(form.get("voice_tts_url") or "").strip().rstrip("/")
         if "voice_silero_vad_path" in form and str(form.get("voice_silero_vad_path")).strip():
             updated.voice.silero_vad_path = str(form.get("voice_silero_vad_path")).strip()
         if "voice_vad_threshold" in form and str(form.get("voice_vad_threshold")).strip():

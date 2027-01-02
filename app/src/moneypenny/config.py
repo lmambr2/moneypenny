@@ -147,6 +147,8 @@ class VoiceSettings(BaseModel):
     whisper_url: str = "http://127.0.0.1:9000"
     whisper_model: str = ""
     piper_model_path: str = "/opt/moneypenny/models/piper/en_GB-cori-medium.onnx"
+    # Empty skips the resident server and uses Piper only.
+    tts_url: str = "http://127.0.0.1:8804"
     silero_vad_path: str = "/opt/moneypenny/models/silero/silero_vad.onnx"
 
     @field_validator("mode", mode="before")

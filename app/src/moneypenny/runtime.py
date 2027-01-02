@@ -510,6 +510,7 @@ class AppRuntime:
             "whisper_url",
             "whisper_model",
             "piper_model_path",
+            "tts_url",
             "silero_vad_path",
             "vad_threshold",
         )

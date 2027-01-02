@@ -65,7 +65,7 @@ async def test_quiet_onset_frame_is_kept_when_speech_starts(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_interrupt_drops_the_sentence_not_yet_pushed(tmp_path: Path) -> None:
     ipc = MediaIpcClient(tmp_path / "media.sock")
-    engine = CascadedVoiceEngine(VoiceSettings(mode="cascaded"), ipc, _no_utterance)
+    engine = CascadedVoiceEngine(VoiceSettings(mode="cascaded", tts_url=""), ipc, _no_utterance)
     engine.tts._voice = object()
     spoken: list[str] = []
     pushed: list[bytes] = []
@@ -133,7 +133,7 @@ class _HangStt:
 @pytest.mark.asyncio
 async def test_stt_tasks_stay_capped(tmp_path: Path) -> None:
     ipc = MediaIpcClient(tmp_path / "media.sock")
-    engine = CascadedVoiceEngine(VoiceSettings(mode="cascaded"), ipc, _no_utterance)
+    engine = CascadedVoiceEngine(VoiceSettings(mode="cascaded", tts_url=""), ipc, _no_utterance)
     engine.stt = _HangStt()  # type: ignore[assignment]
     audio = bytearray(b"\x01\x00" * 4000)
     try:

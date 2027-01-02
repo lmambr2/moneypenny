@@ -35,7 +35,7 @@ Check detected GPU & VRAM headroom anytime with:
 | **Deep Analyst (`!analyst`)** | `gemma-4-31b-it` | Host `Ollama` / `llama-swap` (`analyst_max_tokens=16384`) |
 | **Dense Embeddings (RAG / Memory / KG)** | `BAAI/bge-large-en-v1.5` | `/v1/embeddings` |
 | **Speech-to-Text (STT)** | `ggml-large-v3-turbo.bin` | Native `moneypenny-whisper.service`, Docker/Podman, or `/v1/audio/transcriptions` |
-| **Text-to-Speech (TTS)** | `en_GB-cori-medium.onnx` | Resident in-process `PiperVoice` (CPU, ~30 ms synthesis) |
+| **Text-to-Speech (TTS)** | CosyVoice3-RL F16 (`cstr/cosyvoice3-0.5b-2512-GGUF`) | Resident `moneypenny-tts.service` on `127.0.0.1:8804`. Piper (`en_GB-cori-medium.onnx`) is the in-process fallback. |
 | **Voice Activity Detection** | `silero_vad.onnx` (v5) | Resident in-process ONNX Runtime (`512`-sample frames) |
 
 Fetch voice weights with:
