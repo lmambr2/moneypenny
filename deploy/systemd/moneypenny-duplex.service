@@ -2,6 +2,8 @@
 Description=Moneypenny v2 Local Full-Duplex S2S WebSocket Server
 After=network-online.target
 Wants=network-online.target
+# personaplex-s2s.container also binds 127.0.0.1:8999.
+Conflicts=personaplex-s2s.service
 
 [Service]
 Type=simple
