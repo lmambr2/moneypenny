@@ -454,3 +454,48 @@ def test_web_console_skills_health_diagnostics_and_reload(tmp_path: Path) -> Non
         assert admin_client.get("/api/health").json()["skills_loaded"] == 2
     finally:
         runtime.db.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_skill_retains_ts_admin_tools_and_denies_non_admins(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    (paths.effective_skills_dir / "mod-sweep.md").write_text(
+        "---\n"
+        "name: mod-sweep\n"
+        "min_role: admin\n"
+        "tools: [clients, kick, move_client]\n"
+        "---\n"
+        "Perform TeamSpeak moderation sweep.\n",
+        encoding="utf-8",
+    )
+    runtime = AppRuntime(paths, Secrets.from_env(paths.data_dir))
+    skill = runtime.skills.get("mod-sweep")
+    assert skill is not None
+    assert skill.allowed_commands == frozenset({"clients", "kick", "moveclient"})
+
+    seen_tools: list[set[str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            tools = body.get("tools") or []
+            if tools:
+                seen_tools.append(set(tools[0]["function"]["parameters"]["properties"]["command"]["enum"]))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Sweep complete."}}]})
+        return httpx.Response(404)
+
+    await runtime.llm._client.aclose()
+    runtime.llm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        member = Identity(source="ts_chat", uid="m1", name="Member", web_role=Role.MEMBER)
+        dj = Identity(source="ts_chat", uid="d1", name="DJ", web_role=Role.DJ)
+        admin = Identity(source="ts_chat", uid="a1", name="Admin", web_role=Role.ADMIN)
+
+        assert (await runtime.router.dispatch_text("!mod-sweep", member)).ok is False  # type: ignore[union-attr]
+        assert (await runtime.router.dispatch_text("!mod-sweep", dj)).ok is False  # type: ignore[union-attr]
+        res_adm = await runtime.router.dispatch_text("!mod-sweep check lobby", admin)
+        assert res_adm is not None and res_adm.ok is True
+        assert seen_tools[-1] == {"clients", "kick", "moveclient"}
+    finally:
+        await runtime.llm.close()
+        runtime.db.close()

@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from moneypenny.control import ALIASES, LLM_PROPOSABLE_COMMANDS
+from moneypenny.control import ALIASES, LLM_PROPOSABLE_COMMANDS, LLM_SAFE_COMMANDS
 from moneypenny.rights import DEFAULT_COMMAND_ROLES, Role
 from moneypenny.voice import normalize_transcript
 
@@ -36,7 +36,7 @@ _SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 
 # Maps legacy v1 skill frontmatter tool identifiers (e.g. `docs/examples/skills/hangar-dj.example.md`)
-# onto canonical v2 command verbs before intersecting with `LLM_PROPOSABLE_COMMANDS`.
+# onto canonical v2 command verbs before intersecting with the role-capped tool pool.
 LEGACY_SKILL_TOOL_MAP: dict[str, tuple[str, ...]] = {
     "play_music": ("play",),
     "add_to_queue": ("add",),
@@ -49,6 +49,8 @@ LEGACY_SKILL_TOOL_MAP: dict[str, tuple[str, ...]] = {
     "list_library_docs": ("doctrine",),
     "read_library_doc": ("doctrine",),
     "search_doctrine": ("doctrine",),
+    "move_client": ("moveclient",),
+    "move_all_clients": ("moveall",),
 }
 
 _EXPLICIT_ROLES: dict[str, Role] = {
@@ -107,8 +109,8 @@ def _parse_str_list(raw: Any) -> list[str]:
     return []
 
 
-def normalize_skill_tools(raw_tools: list[str]) -> frozenset[str]:
-    """Translate v1/v2 frontmatter tool names and intersect with `LLM_PROPOSABLE_COMMANDS`."""
+def normalize_skill_tools(raw_tools: list[str], *, min_role: Role = Role.MEMBER) -> frozenset[str]:
+    """Translate v1/v2 frontmatter tool names and intersect with the role-capped tool pool."""
     mapped: set[str] = set()
     for item in raw_tools:
         key = item.strip().lower().lstrip("!")
@@ -119,7 +121,8 @@ def normalize_skill_tools(raw_tools: list[str]) -> frozenset[str]:
             continue
         canonical = ALIASES.get(key, key)
         mapped.add(canonical)
-    return frozenset(mapped & LLM_PROPOSABLE_COMMANDS)
+    cap = LLM_PROPOSABLE_COMMANDS if min_role >= Role.ADMIN else LLM_SAFE_COMMANDS
+    return frozenset(mapped & cap)
 
 
 def _parse_skill_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
@@ -246,9 +249,12 @@ class SkillRegistry:
                 self._dropped.append(f"{fname} (duplicate !{raw_name})")
                 continue
 
+            min_role = _parse_skill_role(meta.get("min_role", meta.get("role")))
             declares_tools = "tools" in meta
             raw_tools = tuple(_parse_str_list(meta.get("tools"))) if declares_tools else ()
-            allowed_cmds = normalize_skill_tools(list(raw_tools)) if declares_tools else None
+            allowed_cmds = (
+                normalize_skill_tools(list(raw_tools), min_role=min_role) if declares_tools else None
+            )
 
             raw_steps = meta.get("maxSteps", meta.get("max_steps", 3))
             try:
@@ -257,7 +263,6 @@ class SkillRegistry:
                 parsed_steps = 3
             max_steps = max(1, min(8, parsed_steps if parsed_steps > 0 else 3))
 
-            min_role = _parse_skill_role(meta.get("min_role", meta.get("role")))
             analyst = str(meta.get("analyst", "")).strip().lower() in ("true", "1", "yes")
 
             valid_aliases: list[str] = []

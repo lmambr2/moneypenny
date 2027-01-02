@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use crate::Error;
 use crate::crypto::Crypt;
 use crate::handshake::process_init1;
-use crate::types::Logger;
+use crate::types::{Logger, WhisperTarget};
 
 use super::generation_window::GenerationWindow;
 use super::packet::{
@@ -219,6 +219,16 @@ impl PacketSender {
         final_bytes.extend_from_slice(&core.crypt.fake_signature);
         final_bytes.extend_from_slice(&header);
         final_bytes.extend_from_slice(&voice_payload);
+        drop(core);
+
+        if let Some(tx) = self.send_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(final_bytes);
+        }
+    }
+
+    pub fn send_voice_whisper_packet(&self, data: Vec<u8>, codec: i32, target: &WhisperTarget) {
+        let mut core = self.core.lock().unwrap();
+        let final_bytes = build_voice_whisper_frame(&mut core, &data, codec, target);
         drop(core);
 
         if let Some(tx) = self.send_tx.lock().unwrap().as_ref() {
@@ -462,6 +472,16 @@ impl PacketHandler {
         final_bytes.extend_from_slice(&core.crypt.fake_signature);
         final_bytes.extend_from_slice(&header);
         final_bytes.extend_from_slice(&voice_payload);
+        drop(core);
+
+        if let Some(tx) = self.send_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(final_bytes);
+        }
+    }
+
+    pub fn send_voice_whisper_packet(&self, data: Vec<u8>, codec: i32, target: &WhisperTarget) {
+        let mut core = self.core.lock().unwrap();
+        let final_bytes = build_voice_whisper_frame(&mut core, &data, codec, target);
         drop(core);
 
         if let Some(tx) = self.send_tx.lock().unwrap().as_ref() {
@@ -1182,4 +1202,140 @@ fn build_c2s_header_raw(id: u16, client_id: u16, type_flagged: u8) -> Vec<u8> {
     header[2..4].copy_from_slice(&client_id.to_be_bytes());
     header[4] = type_flagged;
     header
+}
+
+fn build_voice_whisper_frame(
+    core: &mut HandlerCore,
+    data: &[u8],
+    codec: i32,
+    target: &WhisperTarget,
+) -> Vec<u8> {
+    let p_id = core.packet_counter[PacketType::VoiceWhisper as usize];
+    core.packet_counter[PacketType::VoiceWhisper as usize] = p_id.wrapping_add(1);
+    if core.packet_counter[PacketType::VoiceWhisper as usize] == 0 {
+        core.generation_counter[PacketType::VoiceWhisper as usize] =
+            core.generation_counter[PacketType::VoiceWhisper as usize].wrapping_add(1);
+    }
+
+    let (type_flagged, payload) = if let Some((ty, ta, target_id)) = target.group {
+        let mut p = Vec::with_capacity(13 + data.len());
+        p.extend_from_slice(&p_id.to_be_bytes());
+        p.push(codec as u8);
+        p.push(ty);
+        p.push(ta);
+        p.extend_from_slice(&target_id.to_be_bytes());
+        p.extend_from_slice(data);
+        (
+            (PacketType::VoiceWhisper as u8) | PacketFlags::Unencrypted | PacketFlags::NewProtocol,
+            p,
+        )
+    } else {
+        let channels = &target.channels[..target.channels.len().min(24)];
+        let clients = &target.clients[..target.clients.len().min(48)];
+        let mut p = Vec::with_capacity(5 + channels.len() * 8 + clients.len() * 2 + data.len());
+        p.extend_from_slice(&p_id.to_be_bytes());
+        p.push(codec as u8);
+        p.push(channels.len() as u8);
+        p.push(clients.len() as u8);
+        for &cid in channels {
+            p.extend_from_slice(&cid.to_be_bytes());
+        }
+        for &clid in clients {
+            p.extend_from_slice(&clid.to_be_bytes());
+        }
+        p.extend_from_slice(data);
+        ((PacketType::VoiceWhisper as u8) | PacketFlags::Unencrypted, p)
+    };
+
+    let header = build_c2s_header_raw(p_id, core.client_id, type_flagged);
+    let mut final_bytes = Vec::with_capacity(TAG_SIZE + HEADER_SIZE + payload.len());
+    final_bytes.extend_from_slice(&core.crypt.fake_signature);
+    final_bytes.extend_from_slice(&header);
+    final_bytes.extend_from_slice(&payload);
+    final_bytes
+}
+
+#[cfg(test)]
+mod whisper_tests {
+    use super::*;
+    use crate::types::NoopLogger;
+
+    fn test_core() -> HandlerCore {
+        let mut crypt = Crypt::new(crate::crypto::generate_identity(0));
+        crypt.fake_signature = [0xAA; TAG_SIZE].to_vec();
+        HandlerCore {
+            crypt,
+            client_id: 7,
+            closed: false,
+            last_message_received: Instant::now(),
+            packet_counter: [0; 9],
+            generation_counter: [0; 9],
+            recv_window_command: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
+            recv_window_command_low: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
+            send_window_command: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
+            send_window_command_low: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
+            command_queue: HashMap::new(),
+            command_low_queue: HashMap::new(),
+            ack_manager: HashMap::new(),
+            init_packet_check: None,
+            next_command_id: 0,
+            next_command_low_id: 0,
+            pending_sends: Vec::new(),
+            logger: Arc::new(NoopLogger),
+        }
+    }
+
+    #[test]
+    fn direct_voice_whisper_wire_bytes_match_spec() {
+        let mut core = test_core();
+        core.packet_counter[PacketType::VoiceWhisper as usize] = 42;
+        let target = WhisperTarget {
+            channels: vec![12],
+            clients: vec![3, 9],
+            group: None,
+        };
+        let frame = build_voice_whisper_frame(&mut core, &[0xDE, 0xAD], 4, &target);
+        assert_eq!(&frame[..8], &[0xAA; 8]);
+        assert_eq!(&frame[8..13], &[0, 42, 0, 7, 0x81]);
+        assert_eq!(
+            &frame[13..],
+            &[
+                0, 42, // VId
+                4, // Codec
+                1, // N channels
+                2, // M clients
+                0, 0, 0, 0, 0, 0, 0, 12, // channel 12 (u64 BE)
+                0, 3, // client 3 (u16 BE)
+                0, 9, // client 9 (u16 BE)
+                0xDE, 0xAD,
+            ]
+        );
+        assert_eq!(core.packet_counter[PacketType::VoiceWhisper as usize], 43);
+    }
+
+    #[test]
+    fn group_voice_whisper_sets_new_protocol_flag() {
+        let mut core = test_core();
+        let all_target = WhisperTarget {
+            group: Some((3, 0, 0)),
+            ..Default::default()
+        };
+        let frame = build_voice_whisper_frame(&mut core, &[1, 2, 3], 5, &all_target);
+        assert_eq!(&frame[8..13], &[0, 0, 0, 7, 0xA1]);
+        assert_eq!(
+            &frame[13..],
+            &[0, 0, 5, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]
+        );
+
+        let sg_target = WhisperTarget {
+            group: Some((0, 0, 6)),
+            ..Default::default()
+        };
+        let eos_frame = build_voice_whisper_frame(&mut core, &[], 4, &sg_target);
+        assert_eq!(&eos_frame[8..13], &[0, 1, 0, 7, 0xA1]);
+        assert_eq!(
+            &eos_frame[13..],
+            &[0, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6]
+        );
+    }
 }

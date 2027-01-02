@@ -31,5 +31,19 @@
     <div id="skills-flash"></div>
     <pre class="mono">{{ skills_diag | tojson(indent=2) }}</pre>
   </div>
+
+  <div class="card">
+    <div class="row between">
+      <h2>Tidal HiFi Bridge</h2>
+      {% if user.role == 'admin' %}
+      <div class="row" style="gap:0.5rem">
+        <button hx-post="/actions/tidal/login" hx-target="#tidal-flash" class="primary">Pair Tidal</button>
+        <button hx-post="/actions/tidal/logout" hx-target="#tidal-flash" class="danger">Logout</button>
+      </div>
+      {% endif %}
+    </div>
+    <div id="tidal-flash"></div>
+    <pre class="mono">{{ tidal_diag | tojson(indent=2) }}</pre>
+  </div>
 </div>
 {% endblock %}

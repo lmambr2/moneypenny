@@ -8,10 +8,12 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
+import moneypenny.ocr_ingest as ocr_ingest
 from moneypenny.db.store import Database, ensure_ingest_schema
 from moneypenny.economy import plan_wing_composition
 from moneypenny.ingest_schemas import (
@@ -37,7 +39,6 @@ from moneypenny.ocr_ingest import (
     canonicalize_and_validate,
     commit_canonical_payload,
 )
-import moneypenny.ocr_ingest as ocr_ingest
 
 _APP_DIR = Path(__file__).resolve().parents[1]
 _SCHEMA_PATH = _APP_DIR / "src" / "moneypenny" / "db" / "schema.sql"
@@ -1022,3 +1023,369 @@ def test_connect_busy_timeout_matches_sqlite_timeout(tmp_path):
     with worker._connect() as conn:
         timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     assert timeout == 30000
+
+
+def test_multi_order_refinery_preserved_updates_on_merge_and_iso_timestamps(tmp_path):
+    db_file = _make_db(tmp_path)
+    db = Database(db_file)
+    try:
+        user = db.create_user("refiner", "StrongPass123!", role="member", ts_nickname="Silo")
+        initial = RefineryOrderExtraction(
+            station_name="CRU-L1",
+            orders=[
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 16.0,
+                    "ready_for_pickup": False,
+                },
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 24.0,
+                    "ready_for_pickup": True,
+                },
+            ],
+        ).model_dump(mode="json")
+        updated = RefineryOrderExtraction(
+            station_name="CRU-L1",
+            orders=[
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 18.0,
+                    "ready_for_pickup": True,
+                },
+                {
+                    "ore_type": "Quantanium",
+                    "method": "Dinyx Solventation",
+                    "yield_scu": 24.0,
+                    "ready_for_pickup": True,
+                },
+            ],
+        ).model_dump(mode="json")
+        haul_v1 = ContractHaulingExtraction(
+            title="Medical Supply Run",
+            commodity="Medical Supplies",
+            qty_scu=10.0,
+            origin_terminal="Everus Harbor",
+            destination_terminal="Lorville CBD",
+            payout_auec=20000.0,
+        ).model_dump(mode="json")
+        haul_v2 = ContractHaulingExtraction(
+            title="Medical Supply Run",
+            commodity="Medical Supplies",
+            qty_scu=12.0,
+            origin_terminal="Everus Harbor",
+            destination_terminal="Lorville CBD",
+            payout_auec=25000.0,
+        ).model_dump(mode="json")
+
+        with db._lock:
+            commit_canonical_payload(
+                db._conn,
+                ingest_job_id=50,
+                owner_key=user["id"],
+                kind=ScreenshotKind.REFINERY_ORDER,
+                payload=initial,
+                screenshot_sha256="ref-multi-1",
+                batch_id=None,
+                verified_status="auto_committed",
+            )
+            assert db._conn.execute("SELECT COUNT(*) FROM work_orders").fetchone()[0] == 2
+            assert (
+                db._conn.execute(
+                    "SELECT COUNT(*) FROM logistics_jobs WHERE job_type = 'REFINERY_PICKUP'"
+                ).fetchone()[0]
+                == 1
+            )
+
+            commit_canonical_payload(
+                db._conn,
+                ingest_job_id=50,
+                owner_key=user["id"],
+                kind=ScreenshotKind.REFINERY_ORDER,
+                payload=updated,
+                screenshot_sha256="ref-multi-2",
+                batch_id=None,
+                verified_status="verified",
+            )
+            wo_rows = db._conn.execute(
+                "SELECT id, qty, lines_json FROM work_orders ORDER BY id ASC"
+            ).fetchall()
+            assert len(wo_rows) == 2
+            assert wo_rows[0]["qty"] == 18
+            assert json.loads(wo_rows[0]["lines_json"])[0]["ready_for_pickup"] is True
+            assert wo_rows[1]["qty"] == 24
+            assert (
+                db._conn.execute(
+                    "SELECT COUNT(*) FROM logistics_jobs WHERE job_type = 'REFINERY_PICKUP'"
+                ).fetchone()[0]
+                == 2
+            )
+
+            commit_canonical_payload(
+                db._conn,
+                ingest_job_id=51,
+                owner_key=user["id"],
+                kind=ScreenshotKind.CONTRACT_HAULING,
+                payload=haul_v1,
+                screenshot_sha256="haul-1",
+                batch_id=None,
+                verified_status="auto_committed",
+            )
+            merge_info = commit_canonical_payload(
+                db._conn,
+                ingest_job_id=52,
+                owner_key=user["id"],
+                kind=ScreenshotKind.CONTRACT_HAULING,
+                payload=haul_v2,
+                screenshot_sha256="haul-2",
+                batch_id=None,
+                verified_status="verified",
+            )
+            db._conn.commit()
+            assert merge_info["deduplicated"] is True
+            haul_rows = db._conn.execute(
+                "SELECT qty_scu, payout_auec, created_at FROM logistics_jobs WHERE job_type = 'COMMODITY_HAUL'"
+            ).fetchall()
+            assert len(haul_rows) == 1
+            assert haul_rows[0]["qty_scu"] == 12.0
+            assert haul_rows[0]["payout_auec"] == 25000.0
+            ts = str(haul_rows[0]["created_at"])
+            assert "T" in ts and ts.endswith("Z")
+    finally:
+        db.close()
+
+
+def test_reject_blob_pruning_respects_live_refs_and_path_containment(tmp_path):
+    db_file = _make_db(tmp_path)
+    uploads = tmp_path / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    outside_blob = outside / "shaext.png"
+    outside_blob.write_bytes(_PNG_1X1)
+
+    async def _go():
+        worker = OcrIngestWorker(
+            db_path=db_file,
+            runner=_make_runner(
+                ScreenshotClassification(),
+                CommodityTerminalExtraction(terminal_name="Test"),
+            ),
+            dictionaries_provider=CanonicalDictionaries,
+        )
+        j1 = await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=uploads,
+        )
+        j2 = await worker.enqueue_file(
+            owner_key="owner-b",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="b.png",
+            uploads_dir=uploads,
+        )
+        blob = uploads / f"{j1.screenshot_sha256}.png"
+        assert blob.exists()
+        worker._mark_job(j1.ingest_job_id, status=IngestStatus.NEEDS_REVIEW)
+        worker._mark_job(j2.ingest_job_id, status=IngestStatus.NEEDS_REVIEW)
+
+        # Rejecting j1 keeps the blob because j2 is still non-REJECTED.
+        await apply_ingest_review(worker, j1.ingest_job_id, IngestReviewDecision(action="reject"), "analyst")
+        assert blob.exists()
+
+        # Rejecting j2 removes the now-unreferenced blob inside uploads_dir.
+        await apply_ingest_review(worker, j2.ingest_job_id, IngestReviewDecision(action="reject"), "analyst")
+        assert not blob.exists()
+
+        # Rejecting a job pointing outside allowed upload roots refuses to unlink.
+        with worker._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ingest_jobs (owner_key, source_channel, file_path, screenshot_sha256, status)
+                VALUES ('owner-c', 'test', ?, 'shaext', 'NEEDS_REVIEW')
+                """,
+                (str(outside_blob),),
+            )
+            outside_id = int(cur.lastrowid or 0)
+        await apply_ingest_review(worker, outside_id, IngestReviewDecision(action="reject"), "analyst")
+        assert outside_blob.exists()
+
+    _run(_go())
+
+
+def test_vision_ocr_runner_mock_http_and_400_fallback(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img_path = tmp_path / "kiosk.png"
+    Image.new("RGB", (64, 48), color=(20, 40, 60)).save(img_path, format="PNG")
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            # Stage 1 classify succeeds directly with structured response_format
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "kind": "COMMODITY_TERMINAL",
+                                        "environment": "LIVE",
+                                        "confidence": 0.94,
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        if len(seen_payloads) == 2:
+            # Stage 2 extract triggers HTTP 400 when response_format is rejected by backend
+            assert "response_format" in body
+            return httpx.Response(400, json={"error": "response_format unsupported"})
+        # Stage 2 fallback omits response_format and returns fenced JSON
+        assert "response_format" not in body
+        fenced = (
+            "```json\n"
+            + json.dumps(
+                {
+                    "terminal_name": "TDD Orison",
+                    "terminal_type": "commodity",
+                    "environment": "LIVE",
+                    "prices": [
+                        {
+                            "commodity": "Laranite",
+                            "price_buy": 25.0,
+                            "price_sell": 31.0,
+                            "scu_stock": 200,
+                            "row_confidence": 0.9,
+                        }
+                    ],
+                }
+            )
+            + "\n```"
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": fenced}}]})
+
+    async def _go() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            runner = VisionOcrRunner(
+                VisionOcrConfig(
+                    enabled=True,
+                    llm_base_url="http://127.0.0.1:11434/v1",
+                    vision_model="mock-vlm",
+                ),
+                client=client,
+            )
+            cls_res = await runner.classify(img_path)
+            assert cls_res.kind == ScreenshotKind.COMMODITY_TERMINAL
+            ext_res = await runner.extract(img_path, cls_res.kind)
+            assert isinstance(ext_res, CommodityTerminalExtraction)
+            assert ext_res.terminal_name == "TDD Orison"
+            assert ext_res.prices[0].commodity == "Laranite"
+            assert len(seen_payloads) == 3
+
+    _run(_go())
+
+
+def test_reupload_rewrites_missing_blob_for_live_job(tmp_path):
+    db_file = _make_db(tmp_path)
+    uploads = tmp_path / "uploads"
+    runner = _make_runner(
+        ScreenshotClassification(),
+        CommodityTerminalExtraction(terminal_name="T"),
+    )
+
+    async def _go():
+        worker = OcrIngestWorker(
+            db_path=db_file,
+            runner=runner,
+            dictionaries_provider=CanonicalDictionaries,
+        )
+        await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=uploads,
+        )
+        stored = next(uploads.iterdir())
+        stored.unlink()
+        again = await worker.enqueue_file(
+            owner_key="owner-a",
+            source_channel="test",
+            file_bytes=_PNG_1X1,
+            filename="a.png",
+            uploads_dir=uploads,
+        )
+        return again, stored
+
+    again, stored = _run(_go())
+    assert again.deduplicated is True
+    assert stored.is_file()
+    assert stored.read_bytes() == _PNG_1X1
+
+
+def test_stage2_model_is_sent_and_triage_off_still_classifies(tmp_path: Path) -> None:
+    img_path = tmp_path / "shot.png"
+    img_path.write_bytes(_PNG_1X1)
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        if len(seen) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"kind":"ASOP_HANGAR","environment":"LIVE","confidence":0.9}'
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ships": []}'}}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    runner = VisionOcrRunner(
+        VisionOcrConfig(
+            llm_base_url="http://127.0.0.1:11434/v1",
+            vision_model="stage1-model",
+            stage2_model="stage2-model",
+            triage_enabled=False,
+        ),
+        client=client,
+    )
+
+    async def _go() -> tuple[ScreenshotClassification, ScreenshotClassification]:
+        try:
+            classified = await runner.classify(img_path)
+            await runner.extract(img_path, ScreenshotKind.ASOP_HANGAR)
+            forced = await runner.classify(img_path, forced_label=ScreenshotKind.COMMODITY_TERMINAL)
+            return classified, forced
+        finally:
+            await client.aclose()
+
+    classified, forced = asyncio.run(_go())
+    assert classified.kind == ScreenshotKind.ASOP_HANGAR
+    assert any(req.get("model") == "stage2-model" for req in seen)
+    assert forced.kind == ScreenshotKind.COMMODITY_TERMINAL
+    assert forced.confidence == 1.0

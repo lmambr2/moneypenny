@@ -17,23 +17,40 @@ from moneypenny.rights import Identity, RightsEvaluator
 
 ALIASES: dict[str, str] = {
     "p": "play",
+    "pn": "playnext",
     "next": "skip",
+    "go": "jump",
+    "rm": "remove",
     "s": "stop",
     "unpause": "resume",
     "volume": "vol",
     "q": "queue",
+    "now": "np",
     "nowplaying": "np",
     "bl": "blacklist",
+    "voteskip": "vote",
     "pl": "playlist",
     "fleet": "ships",
     "wo": "workorder",
     "kb": "doctrine",
     "intel": "analyst",
     "reset": "newchat",
+    "roastout": "roastoptout",
+    "patch": "patchdiff",
     "h": "help",
     "valheim": "valheim-mods",
     "vmods": "valheim-mods",
     "valheimmods": "valheim-mods",
+    "ckick": "channelkick",
+    "kickchannel": "channelkick",
+    "bans": "banlist",
+    "sg": "servergroup",
+    "group": "servergroup",
+    "gm": "broadcast",
+    "tsclients": "clients",
+    "who": "clients",
+    "whois": "clients",
+    "tschannels": "channels",
 }
 
 
@@ -118,21 +135,35 @@ class CommandRouter:
         return CommandResult(ok=False, reply=f"Unknown command `!{cmd.name}`. Try `!help`.")
 
 
-# Safe subset of commands an LLM is permitted to propose via tool calls.
-# High-impact admin actions (kick, moveall, blacklist, voice) are never auto-executed by LLM.
-LLM_PROPOSABLE_COMMANDS: set[str] = {
+# Safe subset of commands an LLM may propose without elevated TS moderation rights.
+LLM_SAFE_COMMANDS: set[str] = {
     "play",
+    "playnext",
     "add",
     "skip",
     "stop",
     "pause",
     "resume",
+    "seek",
     "vol",
     "queue",
     "np",
+    "mode",
+    "album",
+    "artist",
+    "tags",
+    "tidal",
     "playlist",
     "radio",
     "follow",
+    "status",
+    "help",
+    "op",
+    "workorder",
+    "move",
+    "poke",
+    "clients",
+    "channels",
     "remember",
     "recall",
     "forget",
@@ -143,9 +174,26 @@ LLM_PROPOSABLE_COMMANDS: set[str] = {
     "trade",
     "ships",
     "crew",
+    "patchdiff",
     "doctrine",
     "valheim-mods",
 }
+
+# TeamSpeak 6 moderation / admin verbs exposed ONLY to callers cleared by RightsEvaluator.
+LLM_TS_ADMIN_COMMANDS: set[str] = {
+    "kick",
+    "channelkick",
+    "ban",
+    "unban",
+    "banlist",
+    "moveclient",
+    "moveall",
+    "servergroup",
+    "broadcast",
+}
+
+# Full set of commands an LLM is permitted to propose (blacklist, voice, doctrine reindex remain blocked).
+LLM_PROPOSABLE_COMMANDS: set[str] = LLM_SAFE_COMMANDS | LLM_TS_ADMIN_COMMANDS
 
 
 class BrainDisposer:
@@ -168,6 +216,14 @@ class BrainDisposer:
             return frozenset(LLM_PROPOSABLE_COMMANDS)
         return self._allowed_commands & LLM_PROPOSABLE_COMMANDS
 
+    def commands_for_caller(self, caller: Identity | None = None) -> frozenset[str]:
+        """Return commands permitted for `caller` (fail-closed without TS admin verbs if caller is None)."""
+        if caller is None:
+            return frozenset(self.effective_commands - LLM_TS_ADMIN_COMMANDS)
+        return frozenset(
+            cmd for cmd in self.effective_commands if self.router.rights.check_command(cmd, caller)[0]
+        )
+
     def scoped(
         self,
         *,
@@ -177,20 +233,36 @@ class BrainDisposer:
         """Return a turn-scoped disposer intersecting `allowed_commands` with safe proposable commands."""
         return BrainDisposer(self.router, allowed_commands=allowed_commands, max_calls=max_calls)
 
-    def openai_tools(self) -> list[dict[str, Any]]:
+    def openai_tools(self, caller: Identity | None = None) -> list[dict[str, Any]]:
         """Compact single-tool OpenAI schema minimizing prompt tokens and preserving KV prefix cache."""
-        allowed = sorted(self.effective_commands)
+        allowed = sorted(self.commands_for_caller(caller))
         if not allowed:
             return []
+        has_ts_admin = bool(set(allowed) & LLM_TS_ADMIN_COMMANDS)
+        desc = (
+            "Execute a deterministic Moneypenny transport, radio, TeamSpeak moderation/admin, "
+            "memory, doctrine, or Star Citizen economy command on behalf of the caller when requested."
+            if has_ts_admin
+            else (
+                "Execute a deterministic Moneypenny transport, radio, memory, doctrine, "
+                "or Star Citizen economy command on behalf of the caller when requested."
+            )
+        )
+        args_desc = "Arguments for the command (e.g. 'synthwave' or 'quantanium 32 dinyx')."
+        if has_ts_admin:
+            args_desc += (
+                " TS syntax: kick/channelkick '<nick> [reason]'; "
+                "ban '<nick|uid> [15m|2h|7d|perm] [reason]'; unban '<ban_id|nick|uid>'; "
+                "moveclient '<nick> <channel>'; moveall '<channel>'; "
+                "servergroup 'list | add <nick> <group> | remove <nick> <group>'; "
+                "broadcast '<msg>'; poke '<nick> <msg>'; move '<channel>'."
+            )
         return [
             {
                 "type": "function",
                 "function": {
                     "name": "execute_bot_command",
-                    "description": (
-                        "Execute a deterministic Moneypenny transport, radio, memory, doctrine, "
-                        "or Star Citizen economy command on behalf of the caller when requested."
-                    ),
+                    "description": desc,
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -201,7 +273,7 @@ class BrainDisposer:
                             },
                             "args": {
                                 "type": "string",
-                                "description": "Arguments for the command (e.g. 'synthwave' or 'quantanium 32 dinyx').",
+                                "description": args_desc,
                             },
                         },
                         "required": ["command"],
@@ -230,6 +302,11 @@ class BrainDisposer:
             return CommandResult(
                 ok=False,
                 reply="LLM tool proposal rejected: `doctrine reindex` requires direct operator command.",
+            )
+        if canonical == "tidal" and args and args[0].lower() in ("login", "logout"):
+            return CommandResult(
+                ok=False,
+                reply="LLM tool proposal rejected: `tidal login/logout` requires direct operator command.",
             )
         parsed = ParsedCommand(name=canonical, args=args, raw_args=raw_args.strip())
         return await self.router.dispatch(parsed, identity)

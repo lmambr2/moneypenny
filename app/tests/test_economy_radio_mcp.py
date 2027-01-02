@@ -144,10 +144,21 @@ def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
     assert r.status_code == 401
 
     hdrs = {"Authorization": "Bearer super-secret-mcp-token"}
+    r_ping = client.post("/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 99, "method": "ping"})
+    assert r_ping.status_code == 200 and r_ping.json()["result"] == {}
+    r_notif = client.post(
+        "/mcp",
+        headers=hdrs,
+        json={"jsonrpc": "2.0", "id": None, "method": "notifications/initialized"},
+    )
+    assert r_notif.status_code == 200 and r_notif.json()["result"] == {}
+
     r_list = client.post("/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert r_list.status_code == 200
     tools = r_list.json()["result"]["tools"]
-    assert len(tools) == 30
+    assert len(tools) == 37
+    tool_names = {t["name"] for t in tools}
+    assert "tidal" in tool_names
     assert {
         "refine",
         "crew",
@@ -156,7 +167,16 @@ def test_mcp_bearer_auth_and_high_impact_confirmation(tmp_path: Path) -> None:
         "forget",
         "kick",
         "stop",
-    }.issubset({t["name"] for t in tools})
+        "valheim-mods",
+        "skills",
+        "tags",
+        "whisper",
+        "broadcast",
+        "patchdiff",
+    }.issubset(tool_names)
+    from moneypenny.mcp_server import HIGH_IMPACT_TOOLS
+
+    assert {"kick", "moveall", "blacklist"} == HIGH_IMPACT_TOOLS
 
     # Transport `stop` MUST execute immediately in one call without confirmation (S4 fix)
     r_stop = client.post(

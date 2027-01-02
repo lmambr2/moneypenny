@@ -15,7 +15,7 @@
 Outbound frames use a **priority `biased` dual-queue writer** (`ctrl_tx` bounded `512` drained ahead of lossy `voice_tx` bounded `256`), and Python's `MediaIpcClient` dispatches events via non-blocking tasks so re-entrant RPCs (`list_clients`, `send_chat`) inside event callbacks never deadlock.
 
 All frames use `[u32 BE length][u8 frame_type][payload]` (1 MiB cap):
-- **`0x01` Control JSON**: TS chat/poke/presence events, WebQuery client/channel/server-group listings, playback commands (`play` w/ `crossfade_ms`, `pause`, `resume`, `seek`, `stop`, `set_volume`, `set_duck`, `flush_voice`, `set_hud`, `set_icecast`, `set_audio_tee`), and `Hello`/`Status` snapshots.
+- **`0x01` Control JSON**: TS chat/poke/presence events, WebQuery client/channel/server-group listings, playback commands (`play` w/ `crossfade_ms`, `pause`, `resume`, `seek`, `stop`, `set_volume`, `set_duck`, `flush_voice`, `set_hud`, `set_icecast`, `set_audio_tee`, `set_nickname`, `set_whisper_target`), and `Hello`/`Status` snapshots.
 - **`0x02` RX Voice PCM (Rust -> Python)**: `[i32 BE speaker_clid][u8 dtx][16 kHz mono s16le PCM]`, decoded via per-speaker `HashMap<i32, SpeakerState>` (`NativeOpus`) so concurrent speakers never corrupt decoder state.
 - **`0x03` TX Voice PCM (Python -> Rust)**: `[u32 BE utterance_id][u8 channels][u32 BE sample_rate][s16le PCM]`, resampled in Rust to 48 kHz stereo and mixed onto **Bus B** while **Bus A (Music)** smoothly cosine-ducks over 120 ms.
 - **`0x04` TX Voice End (Python -> Rust)**: `[u32 BE utterance_id]` pads trailing partial samples so final syllables play cleanly.
@@ -40,10 +40,10 @@ Doctrine chunks, personal memories (`user_memory`), and temporal knowledge graph
 All RX/TX voice traffic runs through `VoiceEngine` (`app/src/moneypenny/voice.py`):
 
 - **`CascadedVoiceEngine`:** Per-speaker 512-sample rolling buffer into ONNX Silero VAD -> persistent HTTP call to resident GPU `whisper-server` (`ggml-large-v3-turbo.bin` on Vulkan `renderD129`) -> wake-word & command-shape guard + passive `OpsScribe` tap -> deterministic command OR SSE-streamed LLM tokens split on sentence boundaries directly into resident `PiperVoice` (~450 ms first audio) -> Rust Mixer Bus B.
-- **`DuplexVoiceEngine`:** Zero-dependency RFC 6455 WebSocket S2S client streaming 16 kHz RX PCM frames, piping returned PCM into Bus B, triggering `<200 ms` speech-onset barge-in (`flush_voice`), and bridging model tool calls through `BrainDisposer`.
+- **`DuplexVoiceEngine` & `DuplexServer`:** Zero-dependency RFC 6455 WebSocket S2S client and companion local server (`moneypenny serve-duplex`, `duplex_server.py`) streaming 16 kHz RX PCM frames, piping returned PCM into Bus B, triggering `<200 ms` speech-onset barge-in (`flush_voice` / `response.cancel`), and bridging model tool calls through `BrainDisposer`.
 
 ---
 
 ## 5. Operator Console & MCP
 
-Served directly from FastAPI (`127.0.0.1:3000`) using Jinja2 + 108 KB of vendored static HTMX 2.0.4, SSE 2.2.2, and Alpine.js 3.14.8 (zero CDN, zero frontend build step). Includes `/api/audio/stream` live browser audio monitoring, multipart uploads (audio, Markdown doctrine, SC terminal OCR screenshots), `!crew` wing planning, full hot-reload settings/rights editors, and a 30-tool `/mcp` JSON-RPC 2.0 server.
+Served directly from FastAPI (`127.0.0.1:3000`) using Jinja2 + 108 KB of vendored static HTMX 2.0.4, SSE 2.2.2, and Alpine.js 3.14.8 (zero CDN, zero frontend build step). Includes `/api/audio/stream` live browser audio monitoring, `/history` (playback history + LRCLIB lyrics), `/harness` (dry-run AI/RAG prompt tester), multipart uploads (audio, Markdown doctrine, SC terminal OCR screenshots), YouTube search/save, Tidal HiFi search & OAuth device login (`0600` `.tidal-session.json`), track tag editor, radio profile selector, work order completion/clearing, `!crew` wing planning, admin password reset, full hot-reload settings/rights editors, and a 37-tool `/mcp` JSON-RPC 2.0 server (`initialize`, `ping`, `notifications/*`, `tools/list`, `tools/call`).

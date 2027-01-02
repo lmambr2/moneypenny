@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}AI Harness — Moneypenny v2{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>AI Prompt &amp; RAG Harness</h2>
+  <p class="muted">
+    Inspect exact rank-gated Doctrine chunks, User Memory hits, Org KG facts, and packed Operator Skills
+    sent to the model. Keep <strong>Dry-Run Tools</strong> checked to record proposed tool calls without mutating live playback or state.
+  </p>
+  <form hx-post="/actions/harness/run" hx-target="#harness-out" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div>
+      <label>Prompt</label>
+      <textarea name="prompt" rows="3" required placeholder="Ask a doctrine, ops, economy, or command question..."></textarea>
+    </div>
+    <div class="row" style="gap:1.2rem;flex-wrap:wrap">
+      <input type="hidden" name="_dry_run_present" value="1">
+      <label class="row"><input type="checkbox" name="dry_run" checked style="width:auto"> Dry-Run Tools (safe)</label>
+      <label class="row"><input type="checkbox" name="fresh" style="width:auto"> Fresh Session</label>
+      {% if can_analyst %}
+      <label class="row"><input type="checkbox" name="analyst" style="width:auto"> Use Analyst Model</label>
+      {% endif %}
+    </div>
+    <button type="submit" class="primary" style="width:fit-content">Run Harness</button>
+  </form>
+</div>
+<div id="harness-out"></div>
+{% endblock %}

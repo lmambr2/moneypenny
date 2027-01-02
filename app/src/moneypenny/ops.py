@@ -283,6 +283,14 @@ class TsHudSynchronizer:
         )
 
 
+_AFK_CHANNEL_RE = re.compile(r"(?:afk|\baway\b)", re.IGNORECASE)
+
+
+def is_afk_channel_name(name: str) -> bool:
+    """Return True for AFK / Away channels (e.g. 'AFK', 'Away', 'AFK / Away')."""
+    return bool(_AFK_CHANNEL_RE.search(name or ""))
+
+
 def pick_autofollow_target(
     clients: list[dict[str, Any]],
     channels: list[dict[str, Any]],
@@ -296,7 +304,7 @@ def pick_autofollow_target(
     afk_cids = {
         int(ch.get("id", 0))
         for ch in channels
-        if "afk" in str(ch.get("name") or "").lower()
+        if is_afk_channel_name(str(ch.get("name") or ""))
     }
     own_cid = current_channel_id
     if self_client_id > 0:
@@ -315,7 +323,8 @@ def pick_autofollow_target(
             continue
         counts[cid] = counts.get(cid, 0) + 1
 
-    own_humans = counts.get(own_cid, 0) if own_cid > 0 else 0
+    # Occupants of an AFK/Away channel never trap Moneypenny away from active channels.
+    own_humans = 0 if own_cid in afk_cids else (counts.get(own_cid, 0) if own_cid > 0 else 0)
     if own_humans > 0:
         return None, None
 
@@ -326,8 +335,9 @@ def pick_autofollow_target(
             eligible.sort(key=lambda pair: (-pair[0], pair[1]))
             return eligible[0][1], None
 
+    non_afk_counts = {cid: cnt for cid, cnt in counts.items() if cid not in afk_cids}
     idle = idle_channel.strip()
-    if idle and not counts:
+    if idle and not non_afk_counts:
         if idle.isdigit():
             idle_cid = int(idle)
             if idle_cid != own_cid:

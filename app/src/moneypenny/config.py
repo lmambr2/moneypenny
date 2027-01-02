@@ -9,13 +9,17 @@ Strict security split:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from moneypenny.profiles import PROFILE_REGISTRY
 
 
 def _read_secret(env_name: str, cred_name: str | None = None) -> str:
@@ -44,6 +48,7 @@ class Secrets:
     mcp_token: str
     session_secret: str
     stt_api_key: str = ""
+    tidal_refresh_token: str = ""
 
     @classmethod
     def from_env(cls, data_dir: Path | None = None) -> Secrets:
@@ -77,6 +82,7 @@ class Secrets:
             mcp_token=_read_secret("MCP_TOKEN"),
             session_secret=session_secret,
             stt_api_key=_read_secret("STT_API_KEY"),
+            tidal_refresh_token=_read_secret("TIDAL_REFRESH_TOKEN"),
         )
 
     def status_summary(self) -> dict[str, bool]:
@@ -87,7 +93,7 @@ class Secrets:
             "ts_identity": bool(self.ts_identity),
             "llm_api_key": bool(self.llm_api_key),
             "uex_api_key": bool(self.uex_api_key),
-            "tidal_token": bool(self.tidal_token),
+            "tidal_token": bool(self.tidal_token or self.tidal_refresh_token),
             "spotify_credentials": bool(self.spotify_client_id and self.spotify_client_secret),
             "mcp_token": bool(self.mcp_token),
             "session_secret": bool(self.session_secret),
@@ -165,6 +171,50 @@ class MusicSettings(BaseModel):
     crossfade_ms: int = Field(default=2000, ge=0, le=5000)
     allow_lan_streams: bool = False
     allowed_stream_hosts: list[str] = Field(default_factory=list)
+    save_youtube_to_library: bool = False
+    tidal_bridge_url: str = ""
+    tidal_quality: Literal["LOW", "HIGH", "LOSSLESS", "HI_RES_LOSSLESS"] = "LOSSLESS"
+
+
+class RadioProfile(BaseModel):
+    genre_filter: list[str] = Field(default_factory=list)
+    mood_filter: list[str] = Field(default_factory=list)
+    bpm_min: float | None = Field(default=None, ge=30.0, le=300.0)
+    bpm_max: float | None = Field(default=None, ge=30.0, le=300.0)
+    bumper_topics: list[str] = Field(default_factory=list)
+
+
+def _default_radio_profiles() -> dict[str, RadioProfile]:
+    return {
+        "ops": RadioProfile(
+            genre_filter=["synthwave", "soundtrack", "electronic", "orchestral"],
+            mood_filter=["focused", "tactical", "driving"],
+            bpm_min=95.0,
+            bpm_max=135.0,
+            bumper_topics=["active operations", "logistics readiness", "fleet coordination"],
+        ),
+        "mining": RadioProfile(
+            genre_filter=["ambient", "synthwave", "space", "chill"],
+            mood_filter=["steady", "relaxed", "industrial"],
+            bpm_min=75.0,
+            bpm_max=115.0,
+            bumper_topics=["refinery yield tips", "ore prices", "cargo runs"],
+        ),
+        "combat": RadioProfile(
+            genre_filter=["metal", "rock", "darksynth", "industrial"],
+            mood_filter=["intense", "aggressive", "high-energy"],
+            bpm_min=120.0,
+            bpm_max=180.0,
+            bumper_topics=["weapons hot", "wing cohesion", "shields and flares"],
+        ),
+        "chill": RadioProfile(
+            genre_filter=["lofi", "ambient", "jazz", "downtempo"],
+            mood_filter=["calm", "late-night", "relaxed"],
+            bpm_min=60.0,
+            bpm_max=100.0,
+            bumper_topics=["hangar banter", "station weather", "next jump window"],
+        ),
+    }
 
 
 class RadioSettings(BaseModel):
@@ -181,6 +231,11 @@ class RadioSettings(BaseModel):
     bpm_max: float | None = Field(default=None, ge=30.0, le=300.0)
     bumper_topics: list[str] = Field(default_factory=list)
     llm_bumpers: bool = True
+    active_profile: str = ""
+    profiles: dict[str, RadioProfile] = Field(default_factory=_default_radio_profiles)
+    empty_channel_stop_sec: int = Field(default=10, ge=-1, le=3600)
+    youtube_seed_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    youtube_seed_queries: list[str] = Field(default_factory=list)
 
 
 class HudSettings(BaseModel):
@@ -222,6 +277,7 @@ class EconomySettings(BaseModel):
     sc_wiki_base_url: str = "https://api.star-citizen.wiki/api/v2"
     cache_ttl_minutes: int = Field(default=60, ge=5, le=1440)
     ship_list_filename: str = "Ship_List.md"
+    patch_diff_interval_hours: float = Field(default=24.0, ge=0.0, le=720.0)
 
 
 class RoastSettings(BaseModel):
@@ -245,11 +301,113 @@ class ValheimSettings(BaseModel):
     strata_model: str = ""
 
 
+def profile_vision_routes() -> dict[str, tuple[str, ...]]:
+    """Vision route labels owned by each built-in domain pack."""
+    return {name: tuple(profile.vision_routes) for name, profile in PROFILE_REGISTRY.items()}
+
+
+BUILTIN_PROFILES: tuple[str, ...] = tuple(PROFILE_REGISTRY)
+
+
+def classify_active_profiles(
+    active_profiles: list[str],
+    *,
+    vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
+) -> tuple[list[str], str | None]:
+    """Return the cleaned profile list and a rejection reason, or None when it is valid.
+
+    The reason is built from the submitted names so a caller can show it without
+    forwarding an exception object.
+    """
+    routes_map = vision_routes_by_profile if vision_routes_by_profile is not None else profile_vision_routes()
+    cleaned = [str(p).strip() for p in active_profiles if str(p).strip()]
+    unknown = [p for p in cleaned if p not in routes_map]
+    if unknown:
+        return cleaned, f"Unknown profile(s): {', '.join(unknown)}"
+
+    seen_profiles: set[str] = set()
+    route_owners: dict[str, str] = {}
+    for prof in cleaned:
+        if prof in seen_profiles:
+            return cleaned, f"Duplicate active profile: {prof}"
+        seen_profiles.add(prof)
+        for route in routes_map[prof]:
+            if route in route_owners:
+                return (
+                    cleaned,
+                    f"Duplicate OCR vision route '{route}' across profiles '{route_owners[route]}' and '{prof}'",
+                )
+            route_owners[route] = prof
+    return cleaned, None
+
+
+def validate_active_profiles(
+    active_profiles: list[str],
+    *,
+    vision_routes_by_profile: dict[str, tuple[str, ...] | list[str]] | None = None,
+) -> list[str]:
+    """Validate selected domain profiles and reject unknown names or duplicate OCR vision routes."""
+    cleaned, reason = classify_active_profiles(
+        active_profiles, vision_routes_by_profile=vision_routes_by_profile
+    )
+    if reason is not None:
+        raise ValueError(reason)
+    return cleaned
+
+
+def npu_hub_url_allowed(url: str) -> bool:
+    """True only for loopback/private addresses the NPU hub may run on (no DNS resolution).
+
+    Allowed: http/https URLs whose host is `localhost`, a literal IPv4 in
+    127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10,
+    or the literal IPv6 `::1`. Link-local (169.254.0.0/16) and fe80::/10 are
+    rejected even though Python marks them private.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    if host.casefold() == "localhost":
+        return True
+    try:
+        ipv4 = ipaddress.IPv4Address(host)
+    except ValueError:
+        try:
+            ipv6 = ipaddress.IPv6Address(host)
+        except ValueError:
+            return False  # non-IP hostnames are rejected
+        else:
+            return ipv6 == ipaddress.IPv6Address("::1")
+    allowed_v4 = (
+        ipaddress.IPv4Network("127.0.0.0/8"),
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv4Network("100.64.0.0/10"),
+    )
+    return any(ipv4 in net for net in allowed_v4)
+
+
 class AppSettings(BaseModel):
     bot_nickname: str = "Moneypenny"
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
-    auto_follow: bool = False
+    auto_follow: bool = True
     idle_channel: str = ""
+    runtime_tier: Literal["solo_legacy", "hybrid_npu", "org_full"] = "solo_legacy"
+    active_profiles: list[str] = Field(default_factory=lambda: ["star_citizen"])
+    npu_enabled: bool = False
+    npu_hub_url: str = "http://127.0.0.1:18095"
+    npu_timeout_s: float = Field(default=5.0, gt=0.0, le=60.0)
+    vision_triage_enabled: bool = False
+    music_radio_enabled: bool = True
+    vision_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
+    vision_vlm_model: str = ""
+    duplex_audit_tap_enabled: bool = False
     music: MusicSettings = Field(default_factory=MusicSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
     rag: RagSettings = Field(default_factory=RagSettings)
@@ -261,6 +419,24 @@ class AppSettings(BaseModel):
     roast: RoastSettings = Field(default_factory=RoastSettings)
     mcp: McpSettings = Field(default_factory=McpSettings)
     valheim: ValheimSettings = Field(default_factory=ValheimSettings)
+
+    @field_validator("active_profiles")
+    @classmethod
+    def _validate_profiles(cls, value: list[str]) -> list[str]:
+        return validate_active_profiles(value)
+
+    @field_validator("npu_hub_url")
+    @classmethod
+    def _validate_npu_hub_url(cls, value: str) -> str:
+        if not npu_hub_url_allowed(value):
+            raise ValueError("npu_hub_url is not a loopback or private address")
+        return value
+
+    @model_validator(mode="after")
+    def _org_full_selects_duplex(self) -> AppSettings:
+        if self.runtime_tier == "org_full" and self.voice.mode != "off":
+            self.voice = self.voice.model_copy(update={"mode": "duplex"})
+        return self
 
 
 @dataclass(frozen=True, slots=True)

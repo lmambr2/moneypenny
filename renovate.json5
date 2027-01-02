@@ -38,6 +38,13 @@
     {
       "matchDatasources": ["python-version"],
       "enabled": false
+    },
+    {
+      // Also covers app/.python-version (docker datasource) and the
+      // `constraints.python` tool constraint (containerbase prebuild):
+      // keep the interpreter on 3.12 while onnxruntime requires <3.15.
+      "matchDepNames": ["python"],
+      "enabled": false
     }
   ]
 }

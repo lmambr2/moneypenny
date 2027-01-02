@@ -71,6 +71,7 @@ pub struct LiveSession {
     config: TsConnectConfig,
     query: Option<QueryClient>,
     closing: AtomicBool,
+    whisper_target: Arc<std::sync::Mutex<Option<tsclient_rs::WhisperTarget>>>,
 }
 
 fn clear_connection_atomics(
@@ -86,7 +87,9 @@ fn clear_connection_atomics(
 impl LiveSession {
     pub fn new(config: TsConnectConfig) -> Self {
         let (tx, keep) = broadcast::channel(256);
-        let query = QueryClient::new(&config.query_host, config.query_port, &config.api_key).ok();
+        let query = (!config.api_key.trim().is_empty())
+            .then(|| QueryClient::new(&config.query_host, config.query_port, &config.api_key).ok())
+            .flatten();
         Self {
             tx,
             _keep: keep,
@@ -97,6 +100,7 @@ impl LiveSession {
             config,
             query,
             closing: AtomicBool::new(false),
+            whisper_target: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -231,7 +235,9 @@ impl LiveSession {
             let session_connected = Arc::clone(&self.connected);
             let self_clid = Arc::clone(&self.client_id);
             let self_cid = Arc::clone(&self.channel_id);
+            let whisper_target = Arc::clone(&self.whisper_target);
             client.on_disconnected(Arc::new(move |ev| {
+                *whisper_target.lock().expect("whisper") = None;
                 clear_connection_atomics(&session_connected, &self_clid, &self_cid);
                 let reason = format!("{ev:?}");
                 let _ = tx.send(TsEvent::Disconnected { reason });
@@ -270,6 +276,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
+        *self.whisper_target.lock().expect("whisper") = None;
         clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
         self.connect().await
     }
@@ -279,6 +286,7 @@ impl LiveSession {
         if let Some(c) = self.client.lock().await.take() {
             let _ = c.disconnect().await;
         }
+        *self.whisper_target.lock().expect("whisper") = None;
         clear_connection_atomics(&self.connected, &self.client_id, &self.channel_id);
     }
 
@@ -363,7 +371,10 @@ impl LiveSession {
                 Err(e) => tracing::debug!(error = %e, "query clientlist failed"),
             }
         }
-        match c.exec_command_with_response("clientlist -cid", 4000).await {
+        match c
+            .exec_command_with_response("clientlist -uid -groups -cid", 4000)
+            .await
+        {
             Ok(rows) => {
                 let mut list: Vec<PresenceClient> =
                     rows.into_iter().filter_map(row_to_presence).collect();
@@ -387,6 +398,56 @@ impl LiveSession {
 
     pub async fn list_clients(&self) -> Vec<PresenceClient> {
         self.list_clients_result().await.unwrap_or_default()
+    }
+
+    pub async fn list_channels(&self) -> Vec<(u64, u64, String)> {
+        if let Some(q) = self.query()
+            && let Ok(rows) = q.channel_list().await
+        {
+            return rows.into_iter().map(|c| (c.cid, 0, c.name)).collect();
+        }
+        let Some(c) = self.client_arc().await else {
+            return Vec::new();
+        };
+        match tsclient_rs::listChannels(&c).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|ch| (ch.id, ch.parent_id, ch.name))
+                .collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "UDP channellist failed");
+                Vec::new()
+            }
+        }
+    }
+
+    pub async fn list_server_groups(&self) -> Vec<crate::ts::QueryServerGroup> {
+        if let Some(q) = self.query()
+            && let Ok(rows) = q.server_group_list().await
+        {
+            return rows;
+        }
+        let Some(c) = self.client_arc().await else {
+            return Vec::new();
+        };
+        match c.exec_command_with_response("servergrouplist", 4000).await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|row| {
+                    let sgid = row.get("sgid")?.trim().to_string();
+                    let name = row.get("name")?.trim().to_string();
+                    if sgid.is_empty() || name.is_empty() {
+                        None
+                    } else {
+                        Some(crate::ts::QueryServerGroup { sgid, name })
+                    }
+                })
+                .collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "UDP servergrouplist failed");
+                Vec::new()
+            }
+        }
     }
 
     pub async fn join_channel(&self, cid: u64) -> bool {
@@ -474,11 +535,257 @@ impl LiveSession {
             .map_err(|e| TsError::Message(e.to_string()))
     }
 
+    pub async fn move_client(&self, clid: i32, cid: u64) -> Result<()> {
+        let mut last_err: Option<String> = None;
+        if let Some(q) = self.query() {
+            match q.client_move(clid, cid).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(client) = self.client_arc().await {
+            match tsclient_rs::clientMove(&client, clid, cid, "").await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("770") || msg.to_ascii_lowercase().contains("already") {
+                        return Ok(());
+                    }
+                    last_err = Some(msg);
+                }
+            }
+        }
+        Err(match last_err {
+            Some(e) => TsError::Message(e),
+            None => TsError::NotConnected,
+        })
+    }
+
+    pub async fn kick_client_with_scope(
+        &self,
+        clid: i32,
+        from_server: bool,
+        message: &str,
+    ) -> Result<()> {
+        let reason_id = if from_server { 5 } else { 4 };
+        let kick_reason = if from_server {
+            tsclient_rs::KickReason::Server
+        } else {
+            tsclient_rs::KickReason::Channel
+        };
+        let mut last_err: Option<String> = None;
+        if let Some(q) = self.query() {
+            match q.client_kick(clid, reason_id, message).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(client) = self.client_arc().await {
+            match tsclient_rs::clientKick(&client, clid, kick_reason, message).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        Err(match last_err {
+            Some(e) => TsError::Message(e),
+            None => TsError::NotConnected,
+        })
+    }
+
     pub async fn kick_client(&self, clid: i32, message: &str) -> Result<()> {
-        let client = self.client_arc().await.ok_or(TsError::NotConnected)?;
-        tsclient_rs::clientKick(&client, clid, tsclient_rs::KickReason::Channel, message)
-            .await
-            .map_err(|e| TsError::Message(e.to_string()))
+        self.kick_client_with_scope(clid, true, message).await
+    }
+
+    pub async fn ban_target(
+        &self,
+        clid: Option<i32>,
+        uid: Option<&str>,
+        duration_secs: u64,
+        reason: &str,
+    ) -> Result<Option<i64>> {
+        let mut last_err: Option<String> = None;
+        if let Some(id) = clid {
+            if let Some(q) = self.query() {
+                match q.ban_client(id, duration_secs, reason).await {
+                    Ok(ban_id) => return Ok(ban_id),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if let Some(client) = self.client_arc().await {
+                match tsclient_rs::banClient(&client, id, duration_secs, reason).await {
+                    Ok(()) => return Ok(None),
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+        } else if let Some(u) = uid.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(q) = self.query() {
+                match q.ban_add_uid(u, duration_secs, reason).await {
+                    Ok(ban_id) => return Ok(ban_id),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if let Some(client) = self.client_arc().await {
+                let cmd = format!(
+                    "banadd uid={} time={duration_secs} banreason={}",
+                    tsclient_rs::escape(u).0,
+                    tsclient_rs::escape(reason).0
+                );
+                match client.exec_command(&cmd, 10_000).await {
+                    Ok(()) => return Ok(None),
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+        } else {
+            return Err(TsError::Message("ban target clid or uid required".into()));
+        }
+        Err(match last_err {
+            Some(e) => TsError::Message(e),
+            None => TsError::NotConnected,
+        })
+    }
+
+    pub async fn unban(&self, ban_id: i64) -> Result<()> {
+        let mut last_err: Option<String> = None;
+        if let Some(q) = self.query() {
+            match q.ban_del(ban_id).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(client) = self.client_arc().await {
+            match client
+                .exec_command(&format!("bandel banid={ban_id}"), 10_000)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        Err(match last_err {
+            Some(e) => TsError::Message(e),
+            None => TsError::NotConnected,
+        })
+    }
+
+    pub async fn list_bans(&self) -> Result<Vec<crate::ts::QueryBanRow>> {
+        let mut last_err: Option<String> = None;
+        if let Some(q) = self.query() {
+            match q.ban_list().await {
+                Ok(rows) => return Ok(rows),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(client) = self.client_arc().await {
+            match client.exec_command_with_response("banlist", 5_000).await {
+                Ok(rows) => {
+                    let parsed = rows
+                        .into_iter()
+                        .filter_map(|row| {
+                            let ban_id = row.get("banid")?.parse::<i64>().ok()?;
+                            (ban_id > 0).then(|| crate::ts::QueryBanRow {
+                                ban_id,
+                                ip: row.get("ip").cloned().unwrap_or_default(),
+                                name: row.get("name").cloned().unwrap_or_default(),
+                                uid: row.get("uid").cloned().unwrap_or_default(),
+                                last_nickname: row.get("lastnickname").cloned().unwrap_or_default(),
+                                created: row
+                                    .get("created")
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0),
+                                duration: row
+                                    .get("duration")
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0),
+                                invoker_name: row.get("invokername").cloned().unwrap_or_default(),
+                                reason: row.get("reason").cloned().unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+                    return Ok(parsed);
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("1281") || msg.to_ascii_lowercase().contains("empty result") {
+                        return Ok(Vec::new());
+                    }
+                    last_err = Some(msg);
+                }
+            }
+        }
+        Err(match last_err {
+            Some(e) => TsError::Message(e),
+            None => TsError::NotConnected,
+        })
+    }
+
+    pub async fn modify_server_group(
+        &self,
+        sgid: i64,
+        cldbid: i64,
+        clid: Option<i32>,
+        add: bool,
+    ) -> Result<()> {
+        let mut dbid = cldbid;
+        if dbid <= 0
+            && let Some(id) = clid
+        {
+            if let Some(q) = self.query()
+                && let Ok(resolved) = q.client_db_id_for_clid(id).await
+            {
+                dbid = resolved;
+            }
+            if dbid <= 0
+                && let Some(client) = self.client_arc().await
+                && let Ok(info) = tsclient_rs::getClientInfo(&client, id).await
+            {
+                dbid = info
+                    .get("client_database_id")
+                    .or_else(|| info.get("cldbid"))
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        if dbid <= 0 {
+            return Err(TsError::Message(
+                "could not resolve client_database_id".into(),
+            ));
+        }
+
+        let mut last_err: Option<String> = None;
+        if let Some(q) = self.query() {
+            let res = if add {
+                q.server_group_add_client(sgid, dbid).await
+            } else {
+                q.server_group_del_client(sgid, dbid).await
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(client) = self.client_arc().await {
+            let verb = if add {
+                "servergroupaddclient"
+            } else {
+                "servergroupdelclient"
+            };
+            let cmd = format!("{verb} sgid={sgid} cldbid={dbid}");
+            match client.exec_command(&cmd, 10_000).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if add && (msg.contains("2561") || msg.to_ascii_lowercase().contains("duplicate"))
+                    {
+                        return Ok(());
+                    }
+                    last_err = Some(msg);
+                }
+            }
+        }
+        Err(match last_err {
+            Some(e) => TsError::Message(e),
+            None => TsError::NotConnected,
+        })
     }
 
     async fn channel_target_id(&self, client: &Client) -> Result<u64> {
@@ -531,6 +838,39 @@ fn load_or_create_identity(path: &Path) -> Result<tsclient_rs::Identity> {
 
 impl TsSession for LiveSession {
     async fn send_text(&self, target: Target, body: &str) -> Result<()> {
+        if matches!(target, Target::Server) {
+            let chunks = crate::ts::split_channel_text(body);
+            for (i, chunk) in chunks.iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                let mut last_err: Option<String> = None;
+                let mut sent = false;
+                if let Some(q) = self.query() {
+                    match q.send_server_message(chunk).await {
+                        Ok(()) => sent = true,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if !sent
+                    && let Some(client) = self.client_arc().await
+                {
+                    let msg = tsclient_rs::escape(chunk).0;
+                    let cmd = format!("sendtextmessage targetmode=3 target=1 msg={msg}");
+                    match client.exec_command(&cmd, 4000).await {
+                        Ok(()) => sent = true,
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+                if !sent {
+                    return Err(match last_err {
+                        Some(e) => TsError::Message(e),
+                        None => TsError::NotConnected,
+                    });
+                }
+            }
+            return Ok(());
+        }
         let client = self.client_arc().await.ok_or(TsError::NotConnected)?;
         let (mode, id) = match target {
             Target::Channel => (2, self.channel_target_id(&client).await?),
@@ -541,6 +881,7 @@ impl TsSession for LiveSession {
                     .map_err(|e| TsError::Message(e.to_string()))?;
                 return Ok(());
             }
+            Target::Server => unreachable!(),
         };
         let chunks = crate::ts::split_channel_text(body);
         for (i, chunk) in chunks.iter().enumerate() {
@@ -563,7 +904,12 @@ impl TsSession for LiveSession {
 
     async fn send_opus(&self, pkt: OpusPacket) -> Result<()> {
         let client = self.client_arc().await.ok_or(TsError::NotConnected)?;
-        client.send_voice(pkt.data, voice_codec(pkt.codec));
+        let whisper = self.whisper_target.lock().expect("whisper").clone();
+        if let Some(target) = whisper {
+            client.send_voice_whisper(pkt.data, voice_codec(pkt.codec), &target);
+        } else {
+            client.send_voice(pkt.data, voice_codec(pkt.codec));
+        }
         Ok(())
     }
 
@@ -572,7 +918,12 @@ impl TsSession for LiveSession {
         let Some(client) = client else {
             return Err(TsError::NotConnected);
         };
-        client.send_voice(pkt.data, voice_codec(pkt.codec));
+        let whisper = self.whisper_target.lock().expect("whisper").clone();
+        if let Some(target) = whisper {
+            client.send_voice_whisper(pkt.data, voice_codec(pkt.codec), &target);
+        } else {
+            client.send_voice(pkt.data, voice_codec(pkt.codec));
+        }
         Ok(())
     }
 }
@@ -582,6 +933,70 @@ fn voice_codec(codec: u8) -> i32 {
         i32::from(CODEC_OPUS_MUSIC)
     } else {
         i32::from(codec)
+    }
+}
+
+impl LiveSession {
+    pub async fn set_nickname(&self, nickname: &str) -> Result<()> {
+        let truncated: String = nickname.trim().chars().take(30).collect();
+        if truncated.is_empty() {
+            return Ok(());
+        }
+        if let Some(c) = self.client_arc().await {
+            let esc = tsclient_rs::escape(&truncated).0;
+            let cmd = format!("clientupdate client_nickname={esc}");
+            if c.exec_command(&cmd, 3000).await.is_ok() {
+                return Ok(());
+            }
+        }
+        if let Some(q) = self.query() {
+            return q
+                .client_update(&serde_json::json!({ "client_nickname": truncated }))
+                .await
+                .map_err(TsError::Message);
+        }
+        Ok(())
+    }
+
+    pub async fn set_whisper_target(&self, target: Option<crate::ts::WhisperSpec>) -> Result<()> {
+        let converted = target.filter(|s| !s.is_empty()).map(|s| {
+            if s.all_clients {
+                tsclient_rs::WhisperTarget {
+                    group: Some((3, 0, 0)),
+                    ..Default::default()
+                }
+            } else if let Some(sgid) = s.server_group_id {
+                tsclient_rs::WhisperTarget {
+                    group: Some((0, 0, sgid)),
+                    ..Default::default()
+                }
+            } else {
+                tsclient_rs::WhisperTarget {
+                    channels: s.channels,
+                    clients: s
+                        .clients
+                        .into_iter()
+                        .filter_map(|id| u16::try_from(id).ok())
+                        .collect(),
+                    group: None,
+                }
+            }
+        });
+        let prev = {
+            let mut slot = self.whisper_target.lock().expect("whisper");
+            std::mem::replace(&mut *slot, converted)
+        };
+        if let Some(prev_target) = prev
+            && self.whisper_target.lock().expect("whisper").is_none()
+            && let Some(c) = self.client_arc().await
+        {
+            c.send_voice_whisper(
+                Vec::new(),
+                i32::from(crate::ts::CODEC_OPUS_VOICE),
+                &prev_target,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -630,6 +1045,12 @@ impl crate::ts::TsSessionExt for LiveSession {
         };
         query.client_update(&body).await.map_err(TsError::Message)
     }
+    async fn set_nickname(&self, nickname: &str) -> Result<()> {
+        LiveSession::set_nickname(self, nickname).await
+    }
+    async fn set_whisper_target(&self, target: Option<crate::ts::WhisperSpec>) -> Result<()> {
+        LiveSession::set_whisper_target(self, target).await
+    }
 }
 
 fn row_to_presence(row: std::collections::HashMap<String, String>) -> Option<PresenceClient> {
@@ -670,8 +1091,14 @@ fn row_to_presence(row: std::collections::HashMap<String, String>) -> Option<Pre
                 .collect()
         })
         .unwrap_or_default();
+    let database_id = row
+        .get("client_database_id")
+        .or_else(|| row.get("cldbid"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     Some(PresenceClient {
         id,
+        database_id,
         channel_id,
         client_type,
         nickname,

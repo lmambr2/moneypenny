@@ -6,39 +6,28 @@ This project is developed with AI coding assistants; this log records **which
 assistant** authored each batch of work, since not every commit carries a
 `Co-Authored-By` trailer. Attribution here is the source of truth.
 
-## Unreleased (`feat/rust-bot-rewrite`)
+## Unreleased (Moneypenny v2 — `feat/v2-complete-backlog`)
 
-### Rust bot rewrite — Phases 0–4
-**Author: Grok (xAI), driven by Lane Ambrose.**
-
-Strangler of the Node bot process only. Vue, Whisper/Piper/Ollama, TurboVec,
-MemPalace, ACE-Step, stream bridges, `install.sh`, and compose overlays stay.
-Plan: [docs/rust-rewrite.md](./docs/rust-rewrite.md). Workspace: `crates/`.
-
-- **Phase 0+1** — Cargo workspace, identical sqlite schema, health/session/CSRF,
-  Vue first-run against Rust, OpenAPI catalog snapshot (147 ops)
-- **TS spike** — `tsclient-rs` on local TS6 6.0.0-beta12: connect, chat, Opus
-  music, inbound `voiceData`, HTTP Query groups, reconnect scheduler
-- **Phase 2** — `!play` / `!skip` / `!queue` rank-gated; LocalProvider + ffmpeg
-  PCM→Opus 48 kHz stereo 20 ms; Sequential-on-replace; skip never emits `!jump`
-- **Phase 3** — Vue `/api/*` parity (no console 404s after login); `/ws`
-  `init` + `stateChange`; local search/library/player; unported domains empty 200
-- **Phase 4** — `POST /v1/turn` (admin cookie): in-process OpenAI-compat or
-  `BRAIN_URL`; `executeTools:false` never mutates the queue; dispose after
-  harness policy + rights; `409 LLM_DISABLED`
-- **Phase 5** — embeddings HTTP (or hash-dev), TurboVec or in-memory vectors,
-  doctrine ingest/list/query/reindex, SQLite `!remember`/`!recall`/`!forget`,
-  `!ask` + turn `sources[]` (rank-gated `doctrine:<level>`)
-- **Phase 6** — inbound voice: Opus decode, energy VAD, HTTP STT (`POST /asr`)
-  + Piper TTS (`/v1/audio/speech`), watchword + 15s arm window, music duck,
-  `GET /api/bot/voice/status` + `POST /api/bot/voice/test`. Whisper out of process.
-- **Phase 7** — radio director (disabled = `play_next`), local-library seed,
-  `!radio` on/off/status/ops, every-N bumpers (station ID / time / now playing
-  when Piper is configured), `GET /api/bot/radio/status` + test-bumper.
-
-Not in this branch yet: MemPalace, org KG, Silero VAD, TTS park/restore into the
-channel, ACE-Step/Icecast/YouTube radio seed, economy, MCP. Dual-run overlay:
-`docker-compose.rust.yml` (`:3001`).
+### Backlog Completion Pass (PR #125 base, legacy v1 integrations excluded)
+- **Media Appliance & TeamSpeak Dispatch (`media/`, `ipc_client.py`):**
+  - TS6 `VoiceWhisper` C2S framing (`WhisperTarget`, direct & group whisper modes), `Target::Server` broadcast, live `set_nickname` sync, `SetNickname` / `SetWhisperTarget` IPC commands.
+  - Wired `!whisper <channel|client|group|all|clear>`, `!broadcast`, `!op broadcast`, and automatic `bot_nickname` sync.
+- **Local Full-Duplex S2S Server (`duplex_server.py`, `deploy/`):**
+  - Built-in stdlib RFC 6455 `DuplexServer` (`moneypenny serve-duplex`, `GET /health`, `GET /v1/duplex`) with Silero VAD, `WhisperServerClient`, `ResidentPiperTts` / HTTP TTS, optional `DUPLEX_AUDIO_NATIVE=1` WAV mode, tool-call bridging, and `<200 ms` `response.cancel` barge-in.
+  - Added `deploy/quadlets/duplex-s2s.Containerfile`, `deploy/quadlets/duplex-s2s.container`, `deploy/systemd/moneypenny-duplex.service`, and `--with-native-duplex` / `--with-quadlet-duplex` flags in `deploy/deploy-server.sh`.
+- **Doctrine, Economy & Patch Diffing (`db/`, `rag.py`, `economy.py`):**
+  - Persisted and enforced `valid_from` alongside `valid_until` across `doctrine_docs`, `doctrine_chunks`, FTS5 BM25, and `Float16VectorCache`.
+  - Wired `sc_trade_base_url` via `EconomyService.lookup_trade_routes` (`!trade routes`) with offline snapshot spread fallback; enriched `lookup_ship_specs` (`!ships specs`); added `economy_patch_baselines` and `run_patch_diff` (`!patchdiff`, scheduled background loop) expiring superseded `PatchDiff:*` KG facts.
+  - Added work order completion/clearing (`!workorder done <id>`, `!workorder clear`) and Console controls.
+- **Music, Spotify Web API, Radio & Roast (`music.py`, `radio.py`, `roast.py`):**
+  - Embedded ID3/Vorbis BPM and musical key extraction + non-destructive startup DB seeding (`sync_tags_to_db`).
+  - YouTube search (`search_youtube_tracks`), canonical `yt_saved/` Opus download & local cache (`!saveyt`, `music.save_youtube_to_library`), Spotify OAuth2 `client_credentials` track/album/playlist resolution with oEmbed fallback, and full in-process **Tidal HiFi parity** (`TidalSessionManager`, `0600` `.tidal-session.json` rotating refresh tokens, non-blocking `!tidal login` / `moneypenny tidal-login`, `LOSSLESS` default quality with `HI_RES_LOSSLESS` MPD step-down & `get_stream()` manifest fallback, canonical `tidal:<id>` queue/playlist entries with JIT stream URL resolution, album/playlist/mix expansion, `!tidal search|play|status|logout`, oEmbed fallback, and HTML-to-`ffmpeg` fallthrough fix).
+  - Queue & playback parity commands (`!playnext`, `!jump`, `!prev`, `!clear`, `!remove`, `!mode seq|loop|random|rloop`, `!album`, `!artist`, `!unrate`, `!vote`, `!karaoke`, `!test`, `!tags`, `!unban`, `!blacklist remove`, `!roastin`, `!roast status`).
+  - Radio profiles (`ops`, `mining`, `combat`, `chill`, `!radio ops <profile>`), recorded audio jingle bumpers (`bumper=1`), `youtube_seed_ratio`, cold-start on boot fix, and `empty_channel_stop_sec` presence gate.
+  - Heuristic quote scoring (`score_quote`) + `roast_meta` delivery counters.
+- **MCP & Operator Console (`mcp_server.py`, `web/`):**
+  - Expanded `/mcp` to **37 tools** (`tidal`, `valheim-mods`, `skills`, `tags`, `whisper`, `broadcast`, `patchdiff`), added JSON-RPC `ping` and `notifications/*` handlers, and kept `HIGH_IMPACT_TOOLS = {"kick", "moveall", "blacklist"}` unchanged.
+  - Added `/history` (plays + LRCLIB lyrics lookup), `/harness` (interactive prompt/RAG tester with dry-run tool recorder by default), YouTube Search & Save, Tidal HiFi Search & Device Login, inline Track Tag Editor, Blacklist Unblock, Radio Profile selector, Work Order Done/Clear, Run Patch Diff, Admin Reset Password, and collapsible Advanced Settings exposing all remaining `AppSettings` fields.
 
 ## 2026-07-25
 

@@ -5,16 +5,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import yaml
 
 from moneypenny.brain import LlmClient
-from moneypenny.config import RagSettings
+from moneypenny.config import AppSettings, RagSettings
 from moneypenny.db.hybrid import HybridHit
 from moneypenny.db.store import Database
 from moneypenny.music import AUDIO_EXTENSIONS
@@ -34,6 +36,7 @@ class ParsedDoc:
     tags: list[str]
     valid_until: str | None
     body: str
+    valid_from: str | None = None
 
 
 def safe_doctrine_name(name: str) -> str | None:
@@ -68,6 +71,8 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         title = hm.group(2).strip() if hm else ""
 
     classification = str(meta.get("classification") or default_classification).strip().lower()
+    if classification == "secret":
+        classification = "classified"
     raw_tags = meta.get("tags") or []
     if isinstance(raw_tags, str):
         tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
@@ -75,6 +80,7 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         tags = [str(t).strip() for t in raw_tags if str(t).strip()]
     else:
         tags = []
+    valid_from = str(meta["valid_from"]).strip() if meta.get("valid_from") else None
     valid_until = str(meta["valid_until"]).strip() if meta.get("valid_until") else None
     return ParsedDoc(
         title=title,
@@ -82,6 +88,7 @@ def parse_frontmatter(raw: str, default_classification: str = "unclassified") ->
         tags=tags,
         valid_until=valid_until,
         body=body.strip(),
+        valid_from=valid_from,
     )
 
 
@@ -135,6 +142,9 @@ class DoctrineStore:
         rights: RightsEvaluator,
         settings: RagSettings,
         llm: LlmClient | None = None,
+        *,
+        app_settings: AppSettings | None = None,
+        npu_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.doctrine_dir = Path(doctrine_dir).resolve()
         self.doctrine_dir.mkdir(parents=True, exist_ok=True)
@@ -142,6 +152,15 @@ class DoctrineStore:
         self.rights = rights
         self.settings = settings
         self.llm = llm
+        self.app_settings = app_settings
+        self._npu_client: httpx.AsyncClient | None = npu_client
+        self._owns_npu_client: bool = False
+
+    async def close(self) -> None:
+        if self._owns_npu_client and self._npu_client is not None:
+            await self._npu_client.aclose()
+            self._npu_client = None
+            self._owns_npu_client = False
 
     def safe_path(self, rel_name: str) -> Path | None:
         clean = safe_doctrine_name(rel_name)
@@ -180,6 +199,7 @@ class DoctrineStore:
             title=parsed.title or rel_source,
             classification=parsed.classification,
             tags=",".join(parsed.tags),
+            valid_from=parsed.valid_from,
             valid_until=parsed.valid_until,
             content_sha256=sha,
             total_bytes=len(raw_text.encode("utf-8")),
@@ -215,6 +235,81 @@ class DoctrineStore:
 
         return {"docs": indexed, "chunks": total_chunks}
 
+    def _npu_rerank_endpoint(self) -> str:
+        if self.app_settings is None or not self.app_settings.npu_enabled:
+            return ""
+        base = self.app_settings.npu_hub_url.strip().rstrip("/")
+        if not base:
+            return ""
+        if base.endswith("/rerank"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/rerank"
+        return f"{base}/v1/rerank"
+
+    def _get_npu_client(self) -> httpx.AsyncClient:
+        if self._npu_client is None:
+            timeout_s = float(self.app_settings.npu_timeout_s) if self.app_settings is not None else 5.0
+            self._npu_client = httpx.AsyncClient(timeout=timeout_s)
+            self._owns_npu_client = True
+        return self._npu_client
+
+    async def _npu_rerank(self, query: str, documents: list[str], top_n: int) -> list[int] | None:
+        endpoint = self._npu_rerank_endpoint()
+        if not endpoint or not documents or self.app_settings is None:
+            return None
+        timeout_s = float(self.app_settings.npu_timeout_s)
+        client = self._get_npu_client()
+        try:
+            res = await asyncio.wait_for(
+                client.post(
+                    endpoint,
+                    json={
+                        "query": query,
+                        "documents": documents,
+                        "top_n": min(top_n, len(documents)),
+                    },
+                    timeout=timeout_s,
+                ),
+                timeout=timeout_s,
+            )
+            if res.status_code != 200:
+                log.debug("NPU rerank returned status=%d from %s; using local RRF", res.status_code, endpoint)
+                return None
+            payload = res.json()
+            if not isinstance(payload, dict):
+                return None
+            results = payload.get("results")
+            if not isinstance(results, list) or not results:
+                return None
+            scored: list[tuple[float, int]] = []
+            for item in results:
+                if not isinstance(item, dict) or "index" not in item:
+                    return None
+                idx_raw = item["index"]
+                if isinstance(idx_raw, bool) or not isinstance(idx_raw, int):
+                    return None
+                if not (0 <= idx_raw < len(documents)):
+                    return None
+                score_raw = item.get("relevance_score", 0.0)
+                if isinstance(score_raw, bool):
+                    return None
+                score = float(score_raw)
+                if not math.isfinite(score):
+                    return None
+                scored.append((score, idx_raw))
+            scored.sort(key=lambda pair: -pair[0])
+            order: list[int] = []
+            seen: set[int] = set()
+            for _, idx in scored:
+                if idx not in seen:
+                    seen.add(idx)
+                    order.append(idx)
+            return order if order else None
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError) as exc:
+            log.debug("NPU rerank failed open (using local RRF): %s", exc)
+            return None
+
     async def search(self, query: str, identity: Identity, *, top_k: int | None = None) -> list[HybridHit]:
         allowed = self.rights.allowed_classifications(identity)
         if not allowed:
@@ -226,15 +321,22 @@ class DoctrineStore:
             if vecs:
                 q_vec = vecs[0]
 
+        use_npu_rerank = bool(self._npu_rerank_endpoint())
+        use_llm_rerank = bool(self.llm is not None and self.llm.settings.rerank_url)
         hits = self.db.search_doctrine_hybrid(
             query,
             allowed_classifications=allowed,
             query_embedding=q_vec,
-            top_k=k * 2 if (self.llm and self.llm.settings.rerank_url) else k,
+            top_k=k * 2 if (use_npu_rerank or use_llm_rerank) else k,
             rrf_k=self.settings.rrf_k,
         )
 
-        if hits and self.llm is not None and self.llm.settings.rerank_url:
+        if hits and use_npu_rerank:
+            docs = [f"{h.payload.get('heading', '')}\n{h.payload.get('content', '')}" for h in hits]
+            order = await self._npu_rerank(query, docs, k)
+            if order:
+                hits = [hits[i] for i in order if 0 <= i < len(hits)]
+        elif hits and use_llm_rerank and self.llm is not None:
             docs = [f"{h.payload.get('heading', '')}\n{h.payload.get('content', '')}" for h in hits]
             order = await self.llm.rerank(query, docs, k)
             if order:
@@ -403,6 +505,8 @@ class FileDropWatcher:
                 self.db.mark_ingested_file(file_key, name, "audio", str(dest.name))
                 processed.append({"name": name, "kind": "audio"})
             elif ext in IMAGE_MIME_TYPES and self.on_screenshot is not None:
+                if not (0 < stat.st_size <= 16 * 1024 * 1024):
+                    continue
                 img_bytes = resolved.read_bytes()
                 ocr_res = await self.on_screenshot(img_bytes, IMAGE_MIME_TYPES[ext], name)
                 if ocr_res:

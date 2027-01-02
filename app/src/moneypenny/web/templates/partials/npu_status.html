@@ -1,0 +1,4 @@
+<span id="npu-status-badge"
+      class="badge {{ npu_status.badge_class }}"
+      {% if npu_status.enabled %}hx-get="/partials/npu-status" hx-trigger="{{ npu_status.trigger }}" hx-swap="outerHTML"{% endif %}
+      {% if npu_status.detail %}title="{{ npu_status.detail }}"{% endif %}>{{ npu_status.label }}</span>
