@@ -30,6 +30,7 @@ use moneypenny_media::ipc::{
 };
 use moneypenny_media::player::ffmpeg::clamp_music_opus_bitrate_kbps;
 use moneypenny_media::player::{MediaEngine, PlayerEvent};
+use moneypenny_media::sync_lock::PoisonTolerant;
 use moneypenny_media::ts::{
     CODEC_OPUS_MUSIC, LiveSession, OpusPacket, Target, TsConnectConfig, TsEvent, TsSession,
     TsSessionExt, WhisperSpec, reconnect_delay_ms,
@@ -333,7 +334,7 @@ fn run_audio_clock(
 
     while !shutdown.load(Ordering::Relaxed) {
         let frame_opt = {
-            let mut m = mixer.lock().expect("mixer lock");
+            let mut m = mixer.lock_or_recover();
             m.next_frame()
         };
 

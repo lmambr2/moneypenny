@@ -7,4 +7,5 @@ pub mod audio;
 pub mod fallback;
 pub mod ipc;
 pub mod player;
+pub mod sync_lock;
 pub mod ts;
