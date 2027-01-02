@@ -113,10 +113,14 @@ class LlmSettings(BaseModel):
     analyst_model: str = "gemma-4-31b-it"
     vision_url: str = ""
     vision_model: str = ""
-    embedding_url: str = "http://127.0.0.1:11434/v1"
-    embedding_model: str = "BAAI/bge-large-en-v1.5"
-    rerank_url: str = ""
-    rerank_model: str = ""
+    embedding_url: str = "http://127.0.0.1:8081/v1"
+    embedding_model: str = "Qwen3-Embedding-0.6B-Q8_0"
+    # Prepended to search queries only. Empty stores and searches raw text.
+    embedding_query_prefix: str = (
+        "Instruct: Given a query, retrieve relevant memories, commands, or game knowledge\nQuery: "
+    )
+    rerank_url: str = "http://127.0.0.1:8082/v1"  # empty disables the cross-encoder
+    rerank_model: str = "Qwen3-Reranker-0.6B-Q8_0"
     cache_prompt: bool = True
     enable_tool_calling: bool = True
     temperature: float = Field(default=0.4, ge=0.0, le=2.0)

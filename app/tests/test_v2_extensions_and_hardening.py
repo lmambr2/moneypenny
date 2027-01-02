@@ -84,7 +84,8 @@ def test_uncapped_defaults_and_roast_pruning(tmp_path: Path) -> None:
     assert llm_cfg.max_tokens == 4096
     assert llm_cfg.analyst_max_tokens == 16384
     assert llm_cfg.num_ctx == 65536
-    assert llm_cfg.embedding_model == "BAAI/bge-large-en-v1.5"
+    assert llm_cfg.embedding_model == "Qwen3-Embedding-0.6B-Q8_0"
+    assert llm_cfg.rerank_model == "Qwen3-Reranker-0.6B-Q8_0"
 
     voice_cfg = VoiceSettings()
     assert voice_cfg.max_utterance_sec == 45.0

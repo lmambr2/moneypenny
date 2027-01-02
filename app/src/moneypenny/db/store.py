@@ -1168,6 +1168,53 @@ class Database:
             self._conn.commit()
             return int(cur.lastrowid)
 
+    def list_embedding_rows(self) -> list[tuple[str, int, str]]:
+        """Raw texts already stored for dense retrieval. Queries are not included."""
+        rows: list[tuple[str, int, str]] = []
+        with self._lock:
+            for record in self._conn.execute("SELECT id, heading, content FROM doctrine_chunks"):
+                heading = str(record["heading"] or "").strip()
+                content = str(record["content"] or "")
+                text = f"{heading}\n\n{content}" if heading else content
+                if text.strip():
+                    rows.append(("doctrine", int(record["id"]), text))
+            for record in self._conn.execute("SELECT id, fact FROM user_memory"):
+                fact = str(record["fact"] or "").strip()
+                if fact:
+                    rows.append(("memory", int(record["id"]), fact))
+            for record in self._conn.execute("SELECT id, subject, fact, diary FROM kg_facts"):
+                fact = str(record["fact"] or "").strip()
+                subject = str(record["subject"] or "").strip()
+                text = fact if record["diary"] else (f"{subject}: {fact}" if subject else fact)
+                if text.strip():
+                    rows.append(("kg", int(record["id"]), text))
+        return rows
+
+    def replace_embedding(self, kind: str, row_id: int, embedding: list[float]) -> bool:
+        """Replace one stored vector. A missing or empty vector is not written."""
+        blob, dim = pack_vector(embedding)
+        if blob is None:
+            return False
+        if kind == "doctrine":
+            sql = "UPDATE doctrine_chunks SET embedding = ?, embed_dim = ? WHERE id = ?"
+            cache = self._doctrine_vec_cache
+        elif kind == "memory":
+            sql = "UPDATE user_memory SET embedding = ?, embed_dim = ? WHERE id = ?"
+            cache = None
+        elif kind == "kg":
+            sql = "UPDATE kg_facts SET embedding = ?, embed_dim = ? WHERE id = ?"
+            cache = self._kg_vec_cache
+        else:
+            return False
+        with self._lock:
+            cur = self._conn.execute(sql, (blob, dim, row_id))
+            if cur.rowcount != 1:
+                return False
+            if cache is not None:
+                cache.invalidate()
+            self._conn.commit()
+        return True
+
     def delete_kg_fact(self, id_or_query: str) -> int:
         q = id_or_query.strip()
         if not q:

@@ -31,6 +31,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Qwen3-Embedding is asymmetric. This prefix is for search queries only.
+# Stored doctrine, memory, and KG rows stay raw text.
+QUERY_EMBED_PREFIX = (
+    "Instruct: Given a query, retrieve relevant memories, commands, or game knowledge\nQuery: "
+)
+
 
 @dataclass
 class _Turn:
@@ -642,15 +648,19 @@ class LlmClient:
             log.warning("Vision OCR call failed: %s", exc)
             return None
 
-    async def embed(self, texts: list[str]) -> list[list[float]] | None:
+    async def embed(self, texts: list[str], *, query: bool = False) -> list[list[float]] | None:
         base = self._base_v1(self.settings.embedding_url)
         if not base or not self.settings.embedding_model or not texts:
             return None
+        payload = texts
+        prefix = self.settings.embedding_query_prefix if query else ""
+        if prefix:
+            payload = [f"{prefix}{text}" for text in texts]
         try:
             res = await self._client.post(
                 f"{base}/embeddings",
                 headers=self._headers(),
-                json={"model": self.settings.embedding_model, "input": texts},
+                json={"model": self.settings.embedding_model, "input": payload},
                 timeout=20.0,
             )
             if res.status_code != 200:
