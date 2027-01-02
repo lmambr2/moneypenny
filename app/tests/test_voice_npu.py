@@ -255,9 +255,11 @@ async def test_duplex_audit_tap_survives_hailo_outage_without_blocking_barge_in(
         t0 = time.monotonic()
         await duplex.push_rx_pcm(5, False, _loud_pcm(0.6))
         await duplex.push_rx_pcm(5, True, b"")
-        # Immediately test <200 ms barge-in while audit tap task is in-flight against hung Hailo
+        # The floor owner has to hold speech for 160 ms. A hung audit tap must
+        # not delay that return.
+        duplex.note_transcript(5, "moneypenny")
         duplex._bot_speaking = True
-        await duplex.push_rx_pcm(5, False, _loud_pcm(0.1))
+        await duplex.push_rx_pcm(5, False, _loud_pcm(0.2))
         elapsed_ms = (time.monotonic() - t0) * 1000.0
 
         assert elapsed_ms < 200.0

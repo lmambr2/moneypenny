@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use crate::audio::pcm::{PLAYBACK_VOLUME_CURVE, resample_to_48k_stereo, soft_clip_i16};
+use crate::audio::pcm::{PLAYBACK_VOLUME_CURVE, StreamResampler, soft_clip_i16};
 use crate::audio::{FRAME_SAMPLES_STEREO, PCM_FRAME_BYTES, Result};
 
 /// 6 frames * 20 ms = 120 ms smooth duck ramp.
@@ -72,6 +72,8 @@ pub struct AudioMixer {
     duck_progress: f64,
     /// Current utterance id being mixed on Bus B.
     active_utterance: Option<u32>,
+    /// Fractional resample position for the active Bus B utterance.
+    voice_resample: StreamResampler,
 }
 
 impl Default for AudioMixer {
@@ -95,6 +97,7 @@ impl AudioMixer {
             explicit_duck: false,
             duck_progress: 0.0,
             active_utterance: None,
+            voice_resample: StreamResampler::default(),
         }
     }
 
@@ -179,15 +182,16 @@ impl AudioMixer {
         channels: u32,
         pcm: &[u8],
     ) -> Result<usize> {
-        let resampled = resample_to_48k_stereo(pcm, sample_rate, channels)?;
-        if resampled.is_empty() {
-            return Ok(0);
-        }
-
-        if self.bus_b_tail_utterance != utterance_id && !self.bus_b_tail.is_empty() {
-            self.flush_tail_padded();
+        if self.bus_b_tail_utterance != utterance_id {
+            self.append_resample_tail();
+            if !self.bus_b_tail.is_empty() {
+                self.flush_tail_padded();
+            }
+            self.voice_resample.reset();
         }
         self.bus_b_tail_utterance = utterance_id;
+
+        let resampled = self.voice_resample.push(pcm, sample_rate, channels)?;
 
         let mut queued = 0usize;
         for &s in &resampled {
@@ -212,9 +216,17 @@ impl AudioMixer {
 
     /// Pad any trailing partial samples of the current Bus B utterance into a final 20 ms frame.
     pub fn finish_voice_utterance(&mut self, utterance_id: u32) {
-        if self.bus_b_tail_utterance == utterance_id && !self.bus_b_tail.is_empty() {
-            self.flush_tail_padded();
+        if self.bus_b_tail_utterance == utterance_id {
+            self.append_resample_tail();
+            if !self.bus_b_tail.is_empty() {
+                self.flush_tail_padded();
+            }
         }
+    }
+
+    fn append_resample_tail(&mut self) {
+        let extra = self.voice_resample.finish();
+        self.bus_b_tail.extend(extra);
     }
 
     fn flush_tail_padded(&mut self) {
@@ -240,6 +252,7 @@ impl AudioMixer {
         self.bus_b.clear();
         self.bus_b_tail.clear();
         self.active_utterance = None;
+        self.voice_resample.reset();
     }
 
     pub fn stats(&self) -> MixerStats {
@@ -317,7 +330,7 @@ impl AudioMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::pcm::{pcm_peak, samples_to_bytes};
+    use crate::audio::pcm::{pcm_peak, samples_i16, samples_to_bytes};
 
     fn tone_frame(amplitude: i16) -> Vec<u8> {
         samples_to_bytes(&vec![amplitude; FRAME_SAMPLES_STEREO])
@@ -424,5 +437,46 @@ mod tests {
         let out = mixer.next_frame().unwrap();
         assert_eq!(out.len(), PCM_FRAME_BYTES);
         assert!(pcm_peak(&out).unwrap() > 5_000);
+    }
+
+    #[test]
+    fn chunked_24k_voice_does_not_repeat_the_chunk_edge() {
+        let mut mixer = AudioMixer::new(MixerConfig {
+            music_volume: 0.0,
+            duck_volume: 0.0,
+            voice_gain: 1.0,
+        });
+        let mono: Vec<i16> = (0..960).map(|i| (i * 30) as i16).collect();
+        let first = samples_to_bytes(&mono[..480]);
+        let second = samples_to_bytes(&mono[480..]);
+        mixer.push_voice_pcm(1, 24_000, 1, &first).unwrap();
+        mixer.push_voice_pcm(1, 24_000, 1, &second).unwrap();
+        let frame = mixer.next_frame().unwrap();
+        let samples = samples_i16(&frame).unwrap();
+        // Output frame 959 is the 24 kHz chunk boundary (source pos 479.5).
+        assert_eq!(samples[959 * 2], 14_385);
+        assert_eq!(samples[959 * 2 + 1], 14_385);
+    }
+
+    #[test]
+    fn flush_voice_drops_the_resampler_phase() {
+        let mut mixer = AudioMixer::new(MixerConfig {
+            music_volume: 0.0,
+            duck_volume: 0.0,
+            voice_gain: 1.0,
+        });
+        let mono: Vec<i16> = (0..960).map(|i| (i * 30) as i16).collect();
+        mixer
+            .push_voice_pcm(1, 24_000, 1, &samples_to_bytes(&mono[..480]))
+            .unwrap();
+        mixer.flush_voice();
+        mixer
+            .push_voice_pcm(1, 24_000, 1, &samples_to_bytes(&mono[480..]))
+            .unwrap();
+        mixer.finish_voice_utterance(1);
+        let frame = mixer.next_frame().unwrap();
+        let samples = samples_i16(&frame).unwrap();
+        assert_eq!(samples[0], 14_400);
+        assert_eq!(samples[1], 14_400);
     }
 }
