@@ -38,10 +38,10 @@ class _FakeIpc:
         sample_rate: int = 24000,
         channels: int = 1,
     ) -> None:
-        del utterance_id, pcm, sample_rate, channels
+        pass
 
     async def end_voice_utterance(self, utterance_id: int) -> None:
-        del utterance_id
+        pass
 
 
 def _loud_pcm(duration_s: float = 0.6, sample_rate: int = 16000) -> bytes:

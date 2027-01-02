@@ -1338,13 +1338,26 @@ def test_reupload_rewrites_missing_blob_for_live_job(tmp_path):
     assert stored.read_bytes() == _PNG_1X1
 
 
-def test_stage2_model_is_sent_and_triage_off_skips_classify(tmp_path: Path) -> None:
+def test_stage2_model_is_sent_and_triage_off_still_classifies(tmp_path: Path) -> None:
     img_path = tmp_path / "shot.png"
     img_path.write_bytes(_PNG_1X1)
     seen: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content.decode("utf-8")))
+        if len(seen) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"kind":"ASOP_HANGAR","environment":"LIVE","confidence":0.9}'
+                            }
+                        }
+                    ]
+                },
+            )
         return httpx.Response(
             200,
             json={"choices": [{"message": {"content": '{"ships": []}'}}]},
@@ -1362,14 +1375,17 @@ def test_stage2_model_is_sent_and_triage_off_skips_classify(tmp_path: Path) -> N
         client=client,
     )
 
-    async def _go() -> ScreenshotClassification:
+    async def _go() -> tuple[ScreenshotClassification, ScreenshotClassification]:
         try:
-            skipped = await runner.classify(img_path)
+            classified = await runner.classify(img_path)
             await runner.extract(img_path, ScreenshotKind.ASOP_HANGAR)
-            return skipped
+            forced = await runner.classify(img_path, forced_label=ScreenshotKind.COMMODITY_TERMINAL)
+            return classified, forced
         finally:
             await client.aclose()
 
-    skipped = asyncio.run(_go())
-    assert skipped.kind == ScreenshotKind.UNKNOWN
-    assert seen and seen[0]["model"] == "stage2-model"
+    classified, forced = asyncio.run(_go())
+    assert classified.kind == ScreenshotKind.ASOP_HANGAR
+    assert any(req.get("model") == "stage2-model" for req in seen)
+    assert forced.kind == ScreenshotKind.COMMODITY_TERMINAL
+    assert forced.confidence == 1.0

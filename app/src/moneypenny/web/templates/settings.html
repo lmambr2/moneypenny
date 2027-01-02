@@ -75,6 +75,11 @@
       <div class="row" style="gap:1.1rem;flex-wrap:wrap">
         <label class="row"><input type="checkbox" name="npu_enabled" {{ 'checked' if cfg.npu_enabled else '' }} style="width:auto"> NPU Enabled (Hailo-10H)</label>
         <label class="row"><input type="checkbox" name="vision_triage_enabled" {{ 'checked' if cfg.vision_triage_enabled else '' }} style="width:auto"> Stage-1 Vision Triage</label>
+        <label class="row"><input type="checkbox" name="music_radio_enabled" {{ 'checked' if cfg.music_radio_enabled else '' }} style="width:auto"> Music Radio Director</label>
+        <div>
+          <label>Vision Minimum Confidence (0-1)</label>
+          <input name="vision_min_confidence" type="number" min="0" max="1" step="0.01" value="{{ cfg.vision_min_confidence }}">
+        </div>
         <label class="row"><input type="checkbox" name="duplex_audit_tap_enabled" {{ 'checked' if cfg.duplex_audit_tap_enabled else '' }} style="width:auto"> Duplex Audit Tap</label>
       </div>
 
@@ -380,10 +385,6 @@
         <textarea name="rights_command_overrides" rows="3" placeholder="kick = admin | 8&#10;moveclient = analyst | 8, 9">{{ command_overrides_text }}</textarea>
       </div>
       <label class="row"><input type="checkbox" name="rights_default_deny" {{ 'checked' if cfg.rights.default_deny else '' }} style="width:auto"> Enforce Default-Deny Rank Gating</label>
-      <div>
-        <label>Per-Command Role Overrides (one <code>command = guest|member|dj|analyst|admin</code> per line)</label>
-        <textarea name="rights_command_overrides" rows="3" placeholder="play = member&#10;patchdiff = dj">{{ command_overrides_text }}</textarea>
-      </div>
       {% if is_admin %}
       <button type="submit" class="primary" style="width:fit-content">Save Rights Policy</button>
       {% endif %}

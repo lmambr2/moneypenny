@@ -434,10 +434,12 @@ class VisionOcrRunner:
             raise ValueError("Malformed or empty VLM completion response.")
         return response_model.model_validate_json(_extract_json_text(content))
 
-    async def classify(self, image_path: Path) -> ScreenshotClassification:
+    async def classify(
+        self, image_path: Path, forced_label: ScreenshotKind | None = None
+    ) -> ScreenshotClassification:
         """Stage 1: fast classification on a downscaled ~768px image."""
-        if not self._cfg.triage_enabled:
-            return ScreenshotClassification()
+        if forced_label is not None:
+            return ScreenshotClassification(kind=forced_label, confidence=1.0)
         return await self._call_structured_vlm(
             image_path=image_path,
             system_prompt=CLASSIFY_SYSTEM_PROMPT,

@@ -9,8 +9,10 @@ Strict security split:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -328,6 +330,44 @@ def validate_active_profiles(
     return cleaned
 
 
+def npu_hub_url_allowed(url: str) -> bool:
+    """True only for loopback/private addresses the NPU hub may run on (no DNS resolution).
+
+    Allowed: http/https URLs whose host is `localhost`, a literal IPv4 in
+    127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10,
+    or the literal IPv6 `::1`. Link-local (169.254.0.0/16) and fe80::/10 are
+    rejected even though Python marks them private.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    if host.casefold() == "localhost":
+        return True
+    try:
+        ipv4 = ipaddress.IPv4Address(host)
+    except ValueError:
+        try:
+            ipv6 = ipaddress.IPv6Address(host)
+        except ValueError:
+            return False  # non-IP hostnames are rejected
+        else:
+            return ipv6 == ipaddress.IPv6Address("::1")
+    allowed_v4 = (
+        ipaddress.IPv4Network("127.0.0.0/8"),
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv4Network("100.64.0.0/10"),
+    )
+    return any(ipv4 in net for net in allowed_v4)
+
+
 class AppSettings(BaseModel):
     bot_nickname: str = "Moneypenny"
     default_volume: float = Field(default=50.0, ge=0.0, le=100.0)
@@ -339,6 +379,8 @@ class AppSettings(BaseModel):
     npu_hub_url: str = "http://127.0.0.1:18095"
     npu_timeout_s: float = Field(default=5.0, gt=0.0, le=60.0)
     vision_triage_enabled: bool = False
+    music_radio_enabled: bool = True
+    vision_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
     vision_vlm_model: str = ""
     duplex_audit_tap_enabled: bool = False
     music: MusicSettings = Field(default_factory=MusicSettings)
@@ -357,6 +399,13 @@ class AppSettings(BaseModel):
     @classmethod
     def _validate_profiles(cls, value: list[str]) -> list[str]:
         return validate_active_profiles(value)
+
+    @field_validator("npu_hub_url")
+    @classmethod
+    def _validate_npu_hub_url(cls, value: str) -> str:
+        if not npu_hub_url_allowed(value):
+            raise ValueError("npu_hub_url is not a loopback or private address")
+        return value
 
     @model_validator(mode="after")
     def _org_full_selects_duplex(self) -> AppSettings:

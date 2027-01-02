@@ -35,7 +35,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from moneypenny import __version__
-from moneypenny.config import BUILTIN_PROFILES, AppSettings, RightsRule, validate_active_profiles
+from moneypenny.config import BUILTIN_PROFILES, AppSettings, RightsRule, npu_hub_url_allowed, validate_active_profiles
 from moneypenny.control import ALIASES, LLM_PROPOSABLE_COMMANDS, BrainDisposer, CommandResult
 from moneypenny.economy import ORE_CATALOG, REFINERY_METHODS, calculate_refinery, sync_ship_list_to_db
 from moneypenny.ingest_schemas import IngestReviewDecision
@@ -1490,6 +1490,15 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                 "detail": "Invalid NPU hub URL.",
                 "trigger": "every 15s",
             }
+        if not npu_hub_url_allowed(base):
+            return {
+                "enabled": True,
+                "online": False,
+                "badge_class": "warn",
+                "label": "NPU Offline (Fail-Open)",
+                "detail": "Invalid NPU hub URL.",
+                "trigger": "every 15s",
+            }
         timeout_s = max(0.05, min(2.0, float(cfg.npu_timeout_s)))
         try:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
@@ -1597,10 +1606,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
             try:
                 updated.active_profiles = validate_active_profiles(expanded)
             except ValueError as exc:
-                return HTMLResponse(
-                    f'<div class="flash error">{html.escape(str(exc), quote=True)}</div>',
-                    status_code=400,
-                )
+                log.warning("Rejected active profiles (%s)", type(exc).__name__)
+                return HTMLResponse('<div class="flash error">Invalid active profiles.</div>', status_code=400)
         updated.npu_enabled = _chk("npu_enabled", updated.npu_enabled)
         if "npu_hub_url" in form:
             updated.npu_hub_url = str(form.get("npu_hub_url") or "").strip()
@@ -1613,6 +1620,15 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
                     status_code=400,
                 )
         updated.vision_triage_enabled = _chk("vision_triage_enabled", updated.vision_triage_enabled)
+        updated.music_radio_enabled = _chk("music_radio_enabled", updated.music_radio_enabled)
+        if "vision_min_confidence" in form and str(form.get("vision_min_confidence")).strip():
+            try:
+                updated.vision_min_confidence = float(str(form.get("vision_min_confidence")))
+            except ValueError:
+                return HTMLResponse(
+                    '<div class="flash error">Vision minimum confidence must be a number from 0 to 1.</div>',
+                    status_code=400,
+                )
         if "vision_vlm_model" in form:
             updated.vision_vlm_model = str(form.get("vision_vlm_model") or "").strip()
         updated.duplex_audit_tap_enabled = _chk("duplex_audit_tap_enabled", updated.duplex_audit_tap_enabled)
@@ -1848,10 +1864,8 @@ def create_app(runtime: AppRuntime, *, manage_lifecycle: bool = True) -> FastAPI
         try:
             validated = AppSettings.model_validate(updated.model_dump())
         except (ValidationError, ValueError) as exc:
-            return HTMLResponse(
-                f'<div class="flash error">{html.escape(str(exc), quote=True)}</div>',
-                status_code=400,
-            )
+            log.warning("Settings validation failed (%s)", type(exc).__name__)
+            return HTMLResponse('<div class="flash error">Settings validation failed.</div>', status_code=400)
         ver = runtime.reload_settings(validated)
         return HTMLResponse(f'<div class="flash">Settings saved &amp; hot-reloaded (version {ver}).</div>')
 
