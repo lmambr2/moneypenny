@@ -211,7 +211,7 @@ async def test_streaming_sentence_splitter_and_piper_stream(tmp_path: Path) -> N
     async def fake_utterance(_spk: int, _txt: str) -> str | None:
         return None
 
-    engine = CascadedVoiceEngine(VoiceSettings(), ipc, fake_utterance)
+    engine = CascadedVoiceEngine(VoiceSettings(tts_url=""), ipc, fake_utterance)
     engine.tts._voice = object()  # mark resident Piper loaded
 
     def fake_synth(sentence: str) -> tuple[bytes, int]:

@@ -32,7 +32,7 @@ During org operations, Colonel Moneypenny passively taps per-speaker Whisper tra
 ## 3. Cascaded Voice
 
 Configure under **Settings -> Voice Pipeline** or via `!voice <off|cascaded>`. A saved `duplex` value loads as `cascaded`.
-- **`cascaded` (only speaking path):** Per-speaker 512-sample rolling buffer -> ONNX Silero VAD -> resident STT HTTP client supporting both `whisper.cpp` (`/inference`) and OpenAI `/v1/audio/transcriptions` (`max_utterance_sec=45.0`, optional `voice.whisper_model` + `STT_API_KEY`) -> wake-word guard (`moneypenny`, `penny`, `colonel`) -> deterministic transport command OR SSE sentence-streamed LLM tokens into resident `PiperVoice` on Mixer Bus B while Bus A music smoothly cosine-ducks. Playback does not barge in.
+- **`cascaded` (only speaking path):** Per-speaker 512-sample rolling buffer -> ONNX Silero VAD -> resident STT HTTP client supporting both `whisper.cpp` (`/inference`) and OpenAI `/v1/audio/transcriptions` (`max_utterance_sec=45.0`, optional `voice.whisper_model` + `STT_API_KEY`) -> wake-word guard (`moneypenny`, `penny`, `colonel`) -> deterministic transport command OR SSE sentence-streamed LLM tokens into resident CosyVoice3-RL on Mixer Bus B (Piper only if that process does not answer) while Bus A music smoothly cosine-ducks. Playback does not barge in.
 - **Operator Voice Macros (`voice.user_aliases`):** Optional `phrase = !command` mappings editable in Settings (never hardcoded in source).
 
 ---

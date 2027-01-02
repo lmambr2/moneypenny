@@ -5,8 +5,8 @@
 
 [Unit]
 Description=Moneypenny v2 Application Server & Operator Console
-After=network-online.target moneypenny-media.service moneypenny-whisper.service whisper-server.service neuralsplice.service hailo-usb-hub.service
-Wants=moneypenny-media.service neuralsplice.service hailo-usb-hub.service
+After=network-online.target moneypenny-media.service moneypenny-whisper.service whisper-server.service moneypenny-tts.service neuralsplice.service hailo-usb-hub.service
+Wants=moneypenny-media.service moneypenny-tts.service neuralsplice.service hailo-usb-hub.service
 
 [Service]
 Type=simple

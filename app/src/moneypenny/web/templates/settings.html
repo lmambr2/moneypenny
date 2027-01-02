@@ -274,6 +274,7 @@
           <div><label>RAG Default Classification</label><input name="rag_default_classification" value="{{ cfg.rag.default_classification }}"></div>
           <div><label>Voice Wake Words (CSV)</label><input name="voice_wake_words" value="{{ cfg.voice.wake_words | join(', ') }}"></div>
           <div><label>Piper Model Path</label><input name="voice_piper_model_path" value="{{ cfg.voice.piper_model_path }}"></div>
+          <div><label>TTS URL (empty uses Piper)</label><input name="voice_tts_url" value="{{ cfg.voice.tts_url }}"></div>
           <div><label>Silero VAD Path</label><input name="voice_silero_vad_path" value="{{ cfg.voice.silero_vad_path }}"></div>
           <div><label>VAD Threshold</label><input name="voice_vad_threshold" type="number" step="0.05" min="0.05" max="0.95" value="{{ cfg.voice.vad_threshold }}"></div>
           <div><label>VAD Silence (ms)</label><input name="voice_silence_ms" type="number" min="200" max="3000" value="{{ cfg.voice.silence_ms }}"></div>

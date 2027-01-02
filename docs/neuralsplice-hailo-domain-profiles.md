@@ -25,7 +25,7 @@
 
 | Layer | `solo_legacy` | `hybrid_npu` | `org_full` (`bigboi` RDNA 4 + Hailo-10H) |
 | :--- | :--- | :--- | :--- |
-| **Voice (`voice.py`)** | `CascadedVoiceEngine`: Silero VAD → `moneypenny-whisper.service` (or CPU) → `PiperVoice` Bus B | `CascadedVoiceEngine` backed by Hailo-10H Whisper + `PiperVoice` | Same cascaded path. `org_full` does not select a second speech model. |
+| **Voice (`voice.py`)** | `CascadedVoiceEngine`: Silero VAD → `moneypenny-whisper.service` (or CPU) → CosyVoice3-RL on Bus B, Piper if that process is down | `CascadedVoiceEngine` backed by Hailo-10H Whisper + the same TTS path | Same cascaded path. `org_full` does not select a second speech model. |
 | **LLM (`brain.py`)** | Direct `llama-server` or `Ollama` | NeuralSplice (`:18092`) → Strata over Tailscale | NeuralSplice (`:18092`) → Strata on RDNA 4 (0-ULP parity) |
 | **NPU (`hailo-usb-hub`)** | Disabled (`npu_enabled = False`) | Enabled (2.5 W always-on): Shield, Cache, Compactor, Pruner, Reranker, Whisper | Enabled (all 11 subsystems, 15 resident models, 0 GB GPU VRAM) |
 | **Vision OCR (`ocr.py`)** | Direct `vision_extract_json` (`vision_triage_enabled = False`, explicit `forced_label`) | Hailo-10H `/v1/vision/scene` triage → queues valid shots for desktop VLM | Hailo-10H `/v1/vision/scene` (~56 ms) → model-agnostic GPU VLM |

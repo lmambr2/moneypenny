@@ -12,8 +12,8 @@ Moneypenny v2 replaces both the legacy TypeScript bot (`archive/node-bot-final`)
   - Master 2-bus 48 kHz stereo PCM mixer: dual-deck 2-second cosine Bus A crossfades, EBU R128 `loudnorm`, smooth 120 ms voice ducking, Bus B arbitrary-rate resampler, soft-clip limiter, Ogg/Opus Icecast publisher, and live browser `MixPcm` (`0x05`) tee.
   - Priority-separated UDS IPC (`ctrl_tx` vs. lossy `voice_tx`) + fail-open emergency transport commands (`!stop`, `!pause`, `!resume`, `!vol`) when Python restarts.
 - **Voice Orchestration (`app/src/moneypenny/voice.py`):**
-  - `CascadedVoiceEngine`: 512-sample buffered ONNX Silero VAD -> resident Vulkan `whisper-server` (`ggml-large-v3-turbo.bin`) -> SSE sentence-streamed resident `PiperVoice` (~450 ms time-to-first-audio).
-  - Utterances run `Whisper -> BrainDisposer -> TTS`. There is no second speech model.
+  - `CascadedVoiceEngine`: 512-sample buffered ONNX Silero VAD -> resident Vulkan `whisper-server` (`ggml-large-v3-turbo.bin`) -> sentence-streamed resident CosyVoice3-RL, with `PiperVoice` only when that process does not answer.
+  - Utterances run `Whisper -> BrainDisposer -> TTS`. The speaking voice is resident CosyVoice3-RL. Piper stays loaded and speaks only when that process does not answer.
 - **Rank-Gated Doctrine, Memory & Ops Scribe (`rag.py`, `db/`, `ops.py`):**
   - Single-SQLite `FTS5` BM25 + `Float16VectorCache` dense cosine Reciprocal Rank Fusion (`BAAI/bge-large-en-v1.5` + optional `/rerank`), SQL-filtered by clearance before scoring, with temporal validity (`valid_from` / `valid_until`) and `!forget`.
   - Linux `inotify` watcher on `TS6_FILES_DIR` ingesting Markdown doctrine, `Ship_List.md`, audio drops, and Star Citizen terminal screenshots.

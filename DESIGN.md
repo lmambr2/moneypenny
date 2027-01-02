@@ -39,7 +39,7 @@ Doctrine chunks, personal memories (`user_memory`), and temporal knowledge graph
 
 All RX/TX voice traffic runs through `VoiceEngine` (`app/src/moneypenny/voice.py`):
 
-- **`CascadedVoiceEngine`:** Per-speaker 512-sample rolling buffer into ONNX Silero VAD -> persistent HTTP call to resident GPU `whisper-server` (`ggml-large-v3-turbo.bin` on Vulkan `renderD129`) -> wake-word & command-shape guard + passive `OpsScribe` tap -> deterministic command OR SSE-streamed LLM tokens split on sentence boundaries directly into resident `PiperVoice` (~450 ms first audio) -> Rust Mixer Bus B.
+- **`CascadedVoiceEngine`:** Per-speaker 512-sample rolling buffer into ONNX Silero VAD -> persistent HTTP call to resident GPU `whisper-server` (`ggml-large-v3-turbo.bin` on Vulkan `renderD129`) -> wake-word & command-shape guard + passive `OpsScribe` tap -> deterministic command OR SSE-streamed LLM tokens split on sentence boundaries into resident CosyVoice3-RL (Piper only if that process does not answer) -> Rust Mixer Bus B.
 
 ---
 

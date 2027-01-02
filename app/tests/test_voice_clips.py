@@ -96,6 +96,7 @@ def _settings(mode: Literal["off", "cascaded"] = "cascaded") -> VoiceSettings:
         "whisper_url": WHISPER,
         "silence_ms": 650,
         "reply_in_voice": False,
+        "tts_url": "",
     }
     if PIPER is not None:
         fields["piper_model_path"] = str(PIPER)

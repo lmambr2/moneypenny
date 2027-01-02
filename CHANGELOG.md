@@ -10,6 +10,7 @@ assistant** authored each batch of work, since not every commit carries a
 
 ### Voice
 - Retired the full-duplex S2S path (`DuplexVoiceEngine`, `serve-duplex`, the duplex systemd unit, and the duplex Quadlet). Every utterance is `Whisper -> BrainDisposer -> TTS`. A saved `voice.mode` of `duplex` loads as `cascaded`.
+- Speech is a resident CosyVoice3-RL process (`moneypenny-tts.service` on `127.0.0.1:8804`, idle GPU). The app posts one sentence at a time and resamples 24 kHz mono to 48 kHz stereo before Bus B. Piper remains the in-process fallback when that process does not answer. `deploy/deploy-server.sh --with-tts` installs the unit and does not start it.
 
 ### Backlog Completion Pass (PR #125 base, legacy v1 integrations excluded)
 - **Media Appliance & TeamSpeak Dispatch (`media/`, `ipc_client.py`):**

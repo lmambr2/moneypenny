@@ -12,6 +12,7 @@
 #   ./deploy/deploy-server.sh --with-quadlet-stt   # also build/install Podman whisper-server Quadlet (alias: --build-stt)
 #   ./deploy/deploy-server.sh --with-hailo-hub     # also install optional hailo-usb-hub.service
 #   ./deploy/deploy-server.sh --with-neuralsplice  # also install optional neuralsplice.service
+#   ./deploy/deploy-server.sh --with-tts           # install moneypenny-tts.service; does not start it
 #   ./deploy/deploy-server.sh --verify             # post-deploy assertions only
 #   ./deploy/deploy-server.sh --no-pull            # deploy working tree as-is
 set -euo pipefail
@@ -29,6 +30,7 @@ WITH_NATIVE_STT=0
 WITH_QUADLET_STT=0
 WITH_HAILO_HUB=0
 WITH_NEURALSPLICE=0
+WITH_TTS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,7 +42,8 @@ while [[ $# -gt 0 ]]; do
     --with-quadlet-stt|--build-stt) WITH_QUADLET_STT=1 ;;
     --with-hailo-hub) WITH_HAILO_HUB=1 ;;
     --with-neuralsplice) WITH_NEURALSPLICE=1 ;;
-    -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --with-tts) WITH_TTS=1 ;;
+    -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "deploy: unknown argument: $1" >&2; exit 1 ;;
   esac
   shift
@@ -200,6 +203,12 @@ if [[ $WITH_NEURALSPLICE -eq 1 ]]; then
   echo "==> Installing optional neuralsplice.service"
   install_unit "neuralsplice.service"
   run_target "systemctl --user daemon-reload && systemctl --user enable neuralsplice.service && systemctl --user restart neuralsplice.service"
+fi
+
+if [[ $WITH_TTS -eq 1 ]]; then
+  echo "==> Installing moneypenny-tts.service (left stopped until the binary, model, and reference wav exist)"
+  install_unit "moneypenny-tts.service"
+  run_target "systemctl --user daemon-reload && systemctl --user enable moneypenny-tts.service"
 fi
 
 echo "==> Installing/preserving user systemd units & restarting services"
